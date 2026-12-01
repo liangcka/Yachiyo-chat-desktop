@@ -480,10 +480,7 @@ async fn shell_side_effects_are_snapshotted_once_per_turn() {
         if let LoopEmit::Event(ClientStreamEvent::PermissionRequest { request_id, .. }) = event {
             callback_gate.resolve(
                 &request_id,
-                ApprovalDecision {
-                    approved: true,
-                    session_scope: false,
-                },
+                ApprovalDecision::once(true),
             );
         }
     });
@@ -581,9 +578,10 @@ async fn remembered_command_permission_matches_across_runs_but_once_does_not() {
                 callback_count.fetch_add(1, Ordering::Relaxed);
                 callback_gate.resolve(
                     &request_id,
-                    ApprovalDecision {
-                        approved: true,
-                        session_scope: remember,
+                    if remember {
+                        ApprovalDecision::session()
+                    } else {
+                        ApprovalDecision::once(true)
                     },
                 );
             }
@@ -780,4 +778,62 @@ fn checkpoints_reject_symlinks_in_workspace_and_storage() {
         .is_err());
         assert!(!outside.path().join("forbidden").exists());
     }
+}
+
+#[test]
+fn session_approvals_stay_in_memory_and_isolate_by_conversation() {
+    use yachiyo_desktop_lib::gateway::agent::permission::ApprovalRuleMeta;
+
+    let dir = temp_workspace();
+    let storage = dir.path().join("config/agent-approvals.json");
+    let key = approval_key(
+        "run_command",
+        &json!({ "command": "echo secret-session" }),
+        Some(dir.path()),
+    )
+    .unwrap();
+
+    let registry = ApprovalRegistry::with_storage(storage.clone());
+    registry
+        .remember_session(Some("conv-a"), &key)
+        .unwrap();
+
+    assert!(registry.is_allowed_for(Some("conv-a"), &key));
+    assert!(!registry.is_allowed_for(Some("conv-b"), &key), "会话授权不得跨会话串扰");
+    assert!(!registry.is_allowed(&key), "纯内存会话授权不得算作持久授权");
+    assert!(!storage.exists(), "本会话允许不得写盘生成 agent-approvals.json");
+    assert!(registry.list_persistent_rules().is_empty());
+
+    drop(registry);
+    let restarted = ApprovalRegistry::with_storage(storage.clone());
+    assert!(!restarted.is_allowed_for(Some("conv-a"), &key), "重启后会话授权必须清空");
+
+    // 显式永久记住才落盘，且磁盘不存明文命令，并支持读取与撤销
+    let meta = ApprovalRuleMeta::from_tool(
+        "run_command",
+        &json!({ "command": "echo secret-persistent" }),
+        Some(dir.path()),
+    );
+    let persistent_key = approval_key(
+        "run_command",
+        &json!({ "command": "echo secret-persistent" }),
+        Some(dir.path()),
+    )
+    .unwrap();
+    restarted
+        .remember_persistent(persistent_key.clone(), Some(meta))
+        .unwrap();
+    let disk_json = std::fs::read_to_string(&storage).unwrap();
+    assert!(!disk_json.contains("secret-persistent"), "落盘审批不得包含明文命令");
+
+    let after_restart = ApprovalRegistry::with_storage(storage);
+    assert!(after_restart.is_allowed(&persistent_key));
+    let rules = after_restart.list_persistent_rules();
+    assert_eq!(rules.len(), 1);
+    assert_eq!(rules[0].tool_name, "run_command");
+    assert_eq!(rules[0].summary, "echo secret-persistent");
+
+    assert!(after_restart.revoke_persistent(&rules[0].id).unwrap());
+    assert!(!after_restart.is_allowed(&persistent_key));
+    assert!(after_restart.list_persistent_rules().is_empty());
 }

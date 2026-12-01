@@ -401,10 +401,19 @@ async fn handle_agent_approval(
         );
     }
     let decision = match payload.decision {
-        Some(ApprovalChoice::Once) => ApprovalDecision { approved: true, session_scope: false },
-        Some(ApprovalChoice::Always) => ApprovalDecision { approved: true, session_scope: true },
-        Some(ApprovalChoice::Deny) => ApprovalDecision { approved: false, session_scope: false },
-        None => ApprovalDecision { approved: payload.approved, session_scope: payload.approved && payload.session_scope },
+        Some(ApprovalChoice::Once) => ApprovalDecision::once(true),
+        Some(ApprovalChoice::Session) => ApprovalDecision::session(),
+        Some(ApprovalChoice::Always) => ApprovalDecision::persistent(),
+        Some(ApprovalChoice::Deny) => ApprovalDecision::deny(),
+        None => {
+            if !payload.approved {
+                ApprovalDecision::deny()
+            } else if payload.session_scope {
+                ApprovalDecision::session()
+            } else {
+                ApprovalDecision::once(true)
+            }
+        }
     };
     if state.approvals.resolve(&payload.request_id, decision) {
         (StatusCode::OK, Json(serde_json::json!({ "success": true })))
@@ -413,6 +422,47 @@ async fn handle_agent_approval(
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": "Unknown or expired requestId" })),
         )
+    }
+}
+
+async fn handle_list_agent_approvals(State(state): State<AppState>) -> impl IntoResponse {
+    let rules = state.approvals.list_persistent_rules();
+    Json(serde_json::json!({ "rules": rules }))
+}
+
+async fn handle_revoke_agent_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> impl IntoResponse {
+    if !crate::gateway::agent::permission::is_valid_scope_digest(&id) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid approval rule id" })),
+        );
+    }
+    match state.approvals.revoke_persistent(&id) {
+        Ok(true) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Ok(false) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": "Approval rule not found" })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        ),
+    }
+}
+
+async fn handle_clear_agent_approvals(State(state): State<AppState>) -> impl IntoResponse {
+    match state.approvals.clear_persistent() {
+        Ok(removed) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "success": true, "removed": removed })),
+        ),
+        Err(error) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": error })),
+        ),
     }
 }
 
@@ -670,6 +720,11 @@ pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
         )
         .route("/api/chat", post(handle_chat))
         .route("/api/agent/approval", post(handle_agent_approval))
+        .route(
+            "/api/agent/approvals",
+            get(handle_list_agent_approvals).delete(handle_clear_agent_approvals),
+        )
+        .route("/api/agent/approvals/{id}", delete(handle_revoke_agent_approval))
         .route("/api/agent/runs", get(handle_list_agent_runs))
         .route("/api/agent/runs/{run_id}", get(handle_agent_run_state))
         .route("/api/agent/runs/{run_id}/events", get(handle_agent_run_events))
@@ -835,5 +890,164 @@ mod tests {
         assert!(!is_domestic_provider(ProviderId::Openai));
         assert!(!is_domestic_provider(ProviderId::Claude));
         assert!(!is_domestic_provider(ProviderId::Gemini));
+    }
+
+    #[tokio::test]
+    async fn approval_routes_enforce_auth_scopes_and_revocation() {
+        use crate::gateway::agent::permission::{
+            approval_key, ApprovalRegistry, ApprovalRuleMeta, ApprovalScope,
+        };
+        use crate::gateway::agent::run_registry::{RunInfo, RunRegistry};
+        use crate::types::{AgentExecutionMode, ProviderId};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("proj");
+        std::fs::create_dir(&workspace).unwrap();
+        let approvals_path = dir.path().join("agent-approvals.json");
+        let approvals = Arc::new(ApprovalRegistry::with_storage(approvals_path.clone()));
+        let runs = Arc::new(RunRegistry::default());
+        let token = generate_gateway_token();
+
+        let key = approval_key(
+            "run_command",
+            &serde_json::json!({ "command": "cargo check" }),
+            Some(&workspace),
+        )
+        .unwrap();
+        let meta = ApprovalRuleMeta::from_tool(
+            "run_command",
+            &serde_json::json!({ "command": "cargo check" }),
+            Some(&workspace),
+        );
+        approvals
+            .remember_persistent(key.clone(), Some(meta))
+            .unwrap();
+
+        let state = AppState {
+            key_store: Arc::new(KeyStore::at_path(dir.path().join("keys.dat"))),
+            workspace_manager: Arc::new(WorkspaceManager::new(None)),
+            http_client: reqwest::Client::new(),
+            direct_client: reqwest::Client::new(),
+            port: 0,
+            token: token.clone(),
+            approvals: Arc::clone(&approvals),
+            mcp_manager: Arc::new(crate::mcp::McpManager::new(
+                Some(dir.path().join("mcp.json")),
+                reqwest::Client::new(),
+            )),
+            runs: Arc::clone(&runs),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = create_router(state, dir.path().join("dist"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        // 未携带 token 时返回 401
+        let unauth = client.get(format!("{base}/api/agent/approvals")).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        // 列出已持久化规则
+        let listed: serde_json::Value = client
+            .get(format!("{base}/api/agent/approvals"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let rules = listed["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1);
+        let rule_id = rules[0]["id"].as_str().unwrap().to_string();
+        assert_eq!(rules[0]["summary"], "cargo check");
+
+        // 校验 session / always / legacy sessionScope 三类决定映射
+        let _run_handle = runs
+            .begin(RunInfo {
+                run_id: "run-http-scope".to_string(),
+                conversation_id: Some("conv-1".to_string()),
+                workspace: Some(workspace.clone()),
+                provider: ProviderId::Openai,
+                model: "gpt-4o".to_string(),
+                execution_mode: AgentExecutionMode::Confirm,
+                started_at: 1,
+            })
+            .unwrap();
+
+        let rx_legacy_session = approvals.register("run-http-scope-c1");
+        let resp = client
+            .post(format!("{base}/api/agent/approval"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .json(&serde_json::json!({
+                "runId": "run-http-scope",
+                "requestId": "run-http-scope-c1",
+                "approved": true,
+                "sessionScope": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(rx_legacy_session.await.unwrap().scope, ApprovalScope::Session);
+
+        let rx_always = approvals.register("run-http-scope-c2");
+        let resp = client
+            .post(format!("{base}/api/agent/approval"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .json(&serde_json::json!({
+                "runId": "run-http-scope",
+                "requestId": "run-http-scope-c2",
+                "decision": "always"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        assert_eq!(rx_always.await.unwrap().scope, ApprovalScope::Persistent);
+
+        // 单条撤销与非法/未知 id 校验
+        let bad_del = client
+            .delete(format!("{base}/api/agent/approvals/bad-id"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_del.status(), reqwest::StatusCode::BAD_REQUEST);
+
+        let del_ok = client
+            .delete(format!("{base}/api/agent/approvals/{rule_id}"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), reqwest::StatusCode::OK);
+        assert!(!approvals.is_allowed(&key));
+
+        let del_missing = client
+            .delete(format!("{base}/api/agent/approvals/{rule_id}"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(del_missing.status(), reqwest::StatusCode::NOT_FOUND);
+
+        // 全量清空
+        approvals.remember_persistent(key.clone(), None).unwrap();
+        let clear_res = client
+            .delete(format!("{base}/api/agent/approvals"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(clear_res.status(), reqwest::StatusCode::OK);
+        assert!(!approvals.is_allowed(&key));
+        assert!(approvals.list_persistent_rules().is_empty());
+
+        server.abort();
     }
 }

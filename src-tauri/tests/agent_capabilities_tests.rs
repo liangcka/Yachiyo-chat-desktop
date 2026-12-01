@@ -170,7 +170,7 @@ async fn edit_file_loop_shares_approval_and_checkpoint_protection() {
         let sink: EventSink = Arc::new(move |emitted| {
             if let LoopEmit::Event(event) = emitted {
                 if let ClientStreamEvent::PermissionRequest { ref request_id, .. } = event {
-                    assert!(approval.resolve(request_id, ApprovalDecision { approved: decision.unwrap(), session_scope: false }));
+                    assert!(approval.resolve(request_id, ApprovalDecision::once(decision.unwrap())));
                 }
                 collected.lock().unwrap().push(event);
             }

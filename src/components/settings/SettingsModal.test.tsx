@@ -1,12 +1,38 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useChatController } from "../../app/use-chat-controller";
 import type { Conversation } from "../../domain/chat";
 import { copyFor } from "../../i18n/messages";
+import type { PersistedApprovalRule } from "../../services/desktop-bridge";
 import { defaultWebSearchSettings } from "../../services/web-search-settings";
 import type { SharedViewProps } from "../../views/layout-types";
 import { SettingsModal } from "./SettingsModal";
+
+const desktopBridgeMock = vi.hoisted(() => ({
+  desktop: false,
+  listPersistedApprovals: vi.fn<() => Promise<PersistedApprovalRule[] | { error: string }>>(async () => []),
+  revokePersistedApproval: vi.fn<(id: string) => Promise<boolean>>(async () => true),
+  clearPersistedApprovals: vi.fn<() => Promise<boolean>>(async () => true),
+}));
+
+vi.mock("../../services/app-platform", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../services/app-platform")>();
+  return {
+    ...original,
+    isDesktopApp: () => desktopBridgeMock.desktop,
+  };
+});
+
+vi.mock("../../services/desktop-bridge", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../services/desktop-bridge")>();
+  return {
+    ...original,
+    listPersistedApprovals: () => desktopBridgeMock.listPersistedApprovals(),
+    revokePersistedApproval: (id: string) => desktopBridgeMock.revokePersistedApproval(id),
+    clearPersistedApprovals: () => desktopBridgeMock.clearPersistedApprovals(),
+  };
+});
 
 describe("SettingsModal", () => {
   const copy = copyFor("zh-CN");
@@ -104,6 +130,10 @@ describe("SettingsModal", () => {
 
   beforeEach(() => {
     localStorage.clear();
+    desktopBridgeMock.desktop = false;
+    desktopBridgeMock.listPersistedApprovals.mockReset().mockResolvedValue([]);
+    desktopBridgeMock.revokePersistedApproval.mockReset().mockResolvedValue(true);
+    desktopBridgeMock.clearPersistedApprovals.mockReset().mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -282,5 +312,50 @@ describe("SettingsModal", () => {
     expect(screen.getByRole("radio", { name: "深色" })).toHaveAttribute("aria-checked", "true");
     fireEvent.click(screen.getByRole("radio", { name: "跟随系统" }));
     expect(onThemeChange).toHaveBeenCalledWith("system");
+  });
+
+  it("桌面端应用标签页展示已授权持久化规则并支持单条与全部撤销", async () => {
+    desktopBridgeMock.desktop = true;
+    desktopBridgeMock.listPersistedApprovals.mockResolvedValue([
+      {
+        id: "a".repeat(64),
+        toolName: "run_command",
+        workspace: "D:/demo",
+        summary: "npm test",
+        createdAt: 1700000000000,
+      },
+      {
+        id: "b".repeat(64),
+        toolName: "write_file",
+        workspace: "D:/demo",
+        summary: "src/app.ts",
+        createdAt: 1700000001000,
+      },
+    ]);
+
+    const user = userEvent.setup();
+    const shared = createMockSharedProps();
+    render(
+      <SettingsModal
+        open={true}
+        onClose={vi.fn()}
+        shared={shared}
+        initialTab="app"
+      />
+    );
+
+    expect(await screen.findByText("npm test")).toBeInTheDocument();
+    expect(screen.getByText("src/app.ts")).toBeInTheDocument();
+
+    const revokeButtons = screen.getAllByRole("button", { name: "撤销" });
+    await user.click(revokeButtons[0]!);
+    await waitFor(() => expect(desktopBridgeMock.revokePersistedApproval).toHaveBeenCalledWith("a".repeat(64)));
+    expect(screen.queryByText("npm test")).not.toBeInTheDocument();
+    expect(screen.getByText("src/app.ts")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "全部撤销" }));
+    await user.click(screen.getByRole("button", { name: "确认全部撤销" }));
+    await waitFor(() => expect(desktopBridgeMock.clearPersistedApprovals).toHaveBeenCalledTimes(1));
+    expect(await screen.findByText("暂无永久授权规则。")).toBeInTheDocument();
   });
 });

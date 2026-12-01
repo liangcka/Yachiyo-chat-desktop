@@ -3368,6 +3368,7 @@
 /* 底部操作区 */
 .permission-card__actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 6px;
@@ -4625,6 +4626,16 @@
   font-weight: 500;
   background: var(--dsw-alias-bg-layer-3);
   color: var(--dsw-alias-label-secondary);
+}
+
+.settings-approval-summary {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  color: var(--dsw-alias-label-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 360px;
 }
 
 .settings-tag--active {

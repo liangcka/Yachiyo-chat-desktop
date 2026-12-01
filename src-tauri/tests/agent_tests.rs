@@ -155,9 +155,10 @@ fn test_openai_tool_call_delta_extraction_and_aggregation() {
     agg.push(&delta3.tool_calls[0]);
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call-1");
-    assert_eq!(calls[0].name, "write_file");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "call-1");
+    assert_eq!(calls[0].call.name, "write_file");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 }
 
 #[test]
@@ -173,7 +174,8 @@ fn test_aggregator_assigns_id_for_gemini_calls() {
     });
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert!(!calls[0].id.is_empty());
+    assert_eq!(calls[0].parse_error, None);
+    assert!(!calls[0].call.id.is_empty());
 }
 
 #[test]
@@ -237,9 +239,10 @@ fn test_anthropic_tool_use_stream_extraction() {
     }
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "toolu_1");
-    assert_eq!(calls[0].name, "write_file");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "toolu_1");
+    assert_eq!(calls[0].call.name, "write_file");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 }
 
 #[test]
@@ -308,12 +311,12 @@ async fn test_approval_registry_flow() {
     let rx = registry.register("req-1");
     assert!(registry.resolve(
         "req-1",
-        ApprovalDecision { approved: true, session_scope: false }
+        ApprovalDecision::once(true)
     ));
     let decision = rx.await.expect("should receive decision");
     assert!(decision.approved);
-    assert!(!registry.resolve("req-1", ApprovalDecision { approved: false, session_scope: false }));
-    assert!(!registry.resolve("req-404", ApprovalDecision { approved: true, session_scope: false }));
+    assert!(!registry.resolve("req-1", ApprovalDecision::deny()));
+    assert!(!registry.resolve("req-404", ApprovalDecision::once(true)));
 }
 
 #[tokio::test]
@@ -673,7 +676,7 @@ async fn test_loop_write_permission_denied() {
     let gate_ref = Arc::clone(&gate);
     let handle = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        gate_ref.resolve("run-3-call-w", ApprovalDecision { approved: false, session_scope: false });
+        gate_ref.resolve("run-3-call-w", ApprovalDecision::deny());
     });
 
     let outcome = run_agent_loop(
@@ -727,8 +730,8 @@ async fn test_loop_remembered_file_permission_does_not_approve_other_paths() {
     let approver = tokio::spawn(async move {
         for _ in 0..2 {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            gate_ref.resolve("run-4-w1", ApprovalDecision { approved: true, session_scope: true });
-            gate_ref.resolve("run-4-w2", ApprovalDecision { approved: true, session_scope: true });
+            gate_ref.resolve("run-4-w1", ApprovalDecision::session());
+            gate_ref.resolve("run-4-w2", ApprovalDecision::session());
         }
     });
 
@@ -1081,8 +1084,9 @@ fn test_anthropic_turn_collector_rebuilds_blocks_and_drops_pre_fallback_reasonin
     assert_eq!(blocks[1]["text"], "我看看");
     assert_eq!(blocks[2]["input"]["path"], "a.rs");
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "toolu_1");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "toolu_1");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 
     let mut collector = AnthropicTurnCollector::new();
     for event in [
@@ -1199,8 +1203,9 @@ fn test_openai_responses_stream_extraction_and_collection() {
     assert_eq!(usage.and_then(|u| u.total_tokens), Some(150));
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call_1");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "call_1");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
     let items = collector.finish().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["encrypted_content"], "enc");
@@ -1743,4 +1748,115 @@ async fn test_custom_model_agent_turn_uses_selected_anthropic_format() {
     assert!(body.get("temperature").is_none());
     assert!(body.get("output_config").is_none());
     assert!(body.get("fallbacks").is_none());
+}
+
+#[test]
+fn test_malformed_tool_json_rejected_without_silent_empty_fallback() {
+    use yachiyo_desktop_lib::gateway::providers::anthropic::AnthropicTurnCollector;
+    use yachiyo_desktop_lib::types::ToolCallStreamDelta;
+
+    // 1. ToolCallAggregator 对残缺 JSON 与非对象 JSON 显式返回 parse_error
+    let mut agg = ToolCallAggregator::new();
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 0,
+        id: Some("call-bad".to_string()),
+        name: Some("write_file".to_string()),
+        arguments_fragment: Some("{\"path\":\"a.rs\"".to_string()),
+    });
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 1,
+        id: Some("call-array".to_string()),
+        name: Some("list_directory".to_string()),
+        arguments_fragment: Some("[1,2]".to_string()),
+    });
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 2,
+        id: Some("call-empty".to_string()),
+        name: Some("git_status".to_string()),
+        arguments_fragment: Some(String::new()),
+    });
+    let calls = agg.finish();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].parse_error.is_some());
+    assert!(calls[1].parse_error.is_some());
+    assert_eq!(calls[2].parse_error, None);
+    assert_eq!(calls[2].call.arguments, serde_json::json!({}));
+
+    // 2. AnthropicTurnCollector 对断流未收到 stop 的残缺 JSON 同样显式报错，且 native 保留合法对象外壳
+    let mut collector = AnthropicTurnCollector::new();
+    collector.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bad","name":"write_file","input":{}}}"#);
+    collector.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"x"}}"#);
+    let (blocks, anthropic_calls) = collector.finish();
+    assert_eq!(anthropic_calls.len(), 1);
+    assert!(anthropic_calls[0].parse_error.is_some());
+    assert!(blocks[0]["input"].is_object());
+}
+
+#[tokio::test]
+async fn test_loop_returns_json_error_without_executing_and_melts_down() {
+    use yachiyo_desktop_lib::gateway::agent::runtime::CheckedTurnOutcome;
+
+    struct MalformedExecutor;
+    impl TurnExecutor for MalformedExecutor {
+        fn execute(
+            &self,
+            _: &[AgentMessage],
+            _: &yachiyo_desktop_lib::gateway::agent::runtime::EventSink,
+        ) -> futures::future::BoxFuture<'_, Result<TurnOutcome, String>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn execute_checked(
+            &self,
+            _: &[AgentMessage],
+            _: &yachiyo_desktop_lib::gateway::agent::runtime::EventSink,
+        ) -> futures::future::BoxFuture<'_, Result<CheckedTurnOutcome, String>> {
+            Box::pin(async {
+                let mut tool_errors = std::collections::HashMap::new();
+                tool_errors.insert(0, "工具参数 JSON 解析失败: EOF".to_string());
+                Ok(CheckedTurnOutcome {
+                    outcome: TurnOutcome {
+                        text: String::new(),
+                        reasoning: String::new(),
+                        tool_calls: vec![ToolInvocation {
+                            id: "bad-write".to_string(),
+                            name: "write_file".to_string(),
+                            arguments: serde_json::json!({}),
+                        }],
+                        usage: None,
+                        native: Vec::new(),
+                    },
+                    tool_errors,
+                })
+            })
+        }
+    }
+
+    let dir = temp_workspace();
+    let (sink, events) = collector();
+    let gate = ApprovalRegistry::new();
+    let mut checkpoint = Some(checkpoint_store(dir.path(), "run-bad-json"));
+    let cancelled = AtomicBool::new(false);
+    let http = reqwest::Client::new();
+
+    let outcome = run_agent_loop(
+        vec![AgentMessage::User { text: "写文件".to_string(), image_data_url: None }],
+        get_agent_tools_schema(),
+        AgentLoopConfig { max_turns: Some(10), ..AgentLoopConfig::default() },
+        &MalformedExecutor,
+        &gate,
+        &mut checkpoint,
+        &cancelled,
+        &sink,
+        Some(dir.path()),
+        &http,
+    )
+    .await
+    .unwrap();
+
+    // 连续 3 轮触发 Nudge，再次连续 3 轮触发 LoopDetected 熔断
+    assert!(matches!(outcome, LoopOutcome::LoopDetected { .. }));
+    let all = events.lock().unwrap();
+    assert!(!all.iter().any(|ev| matches!(ev, ClientStreamEvent::PermissionRequest { .. })), "参数 JSON 失败不得触发权限弹窗");
+    assert!(all.iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, output, .. } if output.contains("参数 JSON 校验失败"))));
 }

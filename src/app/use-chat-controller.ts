@@ -185,7 +185,11 @@ export interface ChatController extends ChatState {
   agentEnabled: boolean;
   toggleAgent(): void;
   setExecutionMode(mode: "readonly" | "confirm" | "full_auto"): void;
-  approvePermission(requestId: string, approved: boolean, sessionScope?: boolean): Promise<boolean>;
+  approvePermission(
+    requestId: string,
+    approved: boolean,
+    scopeOrSessionScope?: boolean | "once" | "session" | "always",
+  ): Promise<boolean>;
   /** 所有正在运行的会话（含后台），键为会话 id */
   runningConversations: ReadonlyMap<string, RunActivity>;
   /** 停止指定会话的运行（不要求是当前会话） */
@@ -2349,12 +2353,31 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   );
 
   const approvePermission = useCallback(
-    async (requestId: string, approved: boolean, sessionScope = false): Promise<boolean> => {
+    async (
+      requestId: string,
+      approved: boolean,
+      scopeOrSessionScope: boolean | "once" | "session" | "always" = false,
+    ): Promise<boolean> => {
       // 审批绑定所属运行：取消中或已结束的运行不再回填决定
       const run = [...runsRef.current.values()].find((item) => item.pendingPermission?.requestId === requestId);
       const runId = run?.assistant.run?.id;
       if (run === undefined || runId === undefined || run.cancelling === true) return false;
-      return await submitAgentApproval({ runId, requestId, approved, ...(sessionScope ? { sessionScope: true } : {}) });
+      if (!approved) {
+        return await submitAgentApproval({ runId, requestId, approved: false });
+      }
+      if (scopeOrSessionScope === "always") {
+        return await submitAgentApproval({ runId, requestId, approved: true, decision: "always" });
+      }
+      if (scopeOrSessionScope === true || scopeOrSessionScope === "session") {
+        return await submitAgentApproval({
+          runId,
+          requestId,
+          approved: true,
+          sessionScope: true,
+          decision: "session",
+        });
+      }
+      return await submitAgentApproval({ runId, requestId, approved: true });
     },
     [],
   );

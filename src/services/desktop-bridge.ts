@@ -1,4 +1,5 @@
 import { isDesktopApp } from "./app-platform";
+import { apiFetch } from "./api-origins";
 
 export interface ToolExecutionResult {
   output: string;
@@ -542,4 +543,64 @@ export function keepRunChange(workspace: string, runId: string, path: string, ex
 /** 撤销之后反悔：恢复为运行写入的版本 */
 export function restoreRunChange(workspace: string, runId: string, path: string, expectedDigest: string | undefined): Promise<RunChangeResult> {
   return runChangeAction("restore_run_change", { workspace, runId, path, expectedDigest: expectedDigest ?? null });
+}
+
+/** 已持久化保存的永久工具授权规则（对应 Rust `PersistedApprovalRule`） */
+export interface PersistedApprovalRule {
+  id: string;
+  toolName: string;
+  workspace?: string | null;
+  summary: string;
+  createdAt: number;
+}
+
+function isPersistedApprovalRule(value: unknown): value is PersistedApprovalRule {
+  if (value === null || typeof value !== "object") return false;
+  const record = value as Record<string, unknown>;
+  return (
+    typeof record.id === "string" &&
+    typeof record.toolName === "string" &&
+    typeof record.summary === "string" &&
+    typeof record.createdAt === "number" &&
+    (record.workspace === undefined || record.workspace === null || typeof record.workspace === "string")
+  );
+}
+
+/** 读取桌面网关已持久化的永久授权规则列表 */
+export async function listPersistedApprovals(): Promise<PersistedApprovalRule[] | { error: string }> {
+  if (!isDesktopApp()) return [];
+  try {
+    const res = await apiFetch("/api/agent/approvals", { method: "GET" });
+    if (!res.ok) return { error: `HTTP ${res.status}` };
+    const body: unknown = await res.json();
+    const rawRules =
+      body !== null && typeof body === "object" && "rules" in body && Array.isArray(body.rules)
+        ? body.rules
+        : [];
+    return rawRules.filter(isPersistedApprovalRule);
+  } catch (error) {
+    return { error: String(error) };
+  }
+}
+
+/** 撤销单条已持久化的永久授权规则 */
+export async function revokePersistedApproval(id: string): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const res = await apiFetch(`/api/agent/approvals/${encodeURIComponent(id)}`, { method: "DELETE" });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 清空所有已持久化的永久授权规则 */
+export async function clearPersistedApprovals(): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const res = await apiFetch("/api/agent/approvals", { method: "DELETE" });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }

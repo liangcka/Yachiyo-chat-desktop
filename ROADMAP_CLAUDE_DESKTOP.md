@@ -1,0 +1,222 @@
+# Yachiyo Chat Desktop 架构审计与 Claude Desktop 对标改造路线图
+
+> **文档性质**：基于当前仓库 HEAD 状态的冷峻工程审计基线与分阶段改造施工图。
+> **目标产品形态**：对标生产级 **Claude Desktop**，并将具备工业级安全闭环的 **本地屏幕操控（Computer Use / GUI Agent）** 作为核心一等能力落地。
+> **硬性架构边界**：严格遵循 `AGENTS.md` 移动端隔离铁律——全流程严禁修改 `android/` 与 `capacitor.config.ts`，全部改造聚焦 PC 桌面端（Tauri v2 + Rust Gateway + React 19）。
+
+---
+
+## 0. 严苛审计结论与基线评分
+
+### 0.1 总体判定
+
+**【仅个人凑合用】**
+
+仓库在 Rust 本地 Gateway（`src-tauri/src/server/http.rs`）、SSE 运行态重连（`RunRegistry` / `RunEventLog`）、Win32 进程树回收（`ProcessTree` Job Object）及敏感凭据 DPAPI 加密（`src-tauri/src/crypto/keys.rs`）上具备可观的工程底座，但核心执行闭环、沙箱安全、上下文预算与电脑控制通路均存在**不可接受的静默失败与安全破洞**，距离 Claude Desktop / Codex 生产级标准存在代差，严禁在未完成 P0 清零前向任何外部或日常主力编码场景推广。
+
+### 0.2 五维度量化审计（1-10 分）
+
+| 审计维度 | 得分 | 核心致命短板（绑定具体文件与符号） |
+|---|---|---|
+| **1. 核心闭环稳定性** | **4 / 10** | ① `ToolCallAggregator`（`src-tauri/src/gateway/agent/stream_agg.rs:80`）与 `AnthropicTurnCollector`（`src-tauri/src/gateway/providers/anthropic.rs:375`）对残缺/非法工具参数 JSON 静默降级为 `.unwrap_or(json!({}))`，导致无必填参数工具直接按空参数误执行；② `HttpTurnExecutor`（`src-tauri/src/gateway/agent/runtime.rs:1007`）只要在流式阶段已吐出任意字节（含 `thought`），遇到瞬断直接放弃重试并整轮失败；③ `edit_file_guarded`（`src-tauri/src/tools/fs.rs:275-314,427-456`）在精确匹配失败后强行剥离 `old`/`new` 中的 `<digits>[:|]` 行号前缀，会误伤合法源码/YAML/Markdown；④ 单行压缩文件（>64KB）与 `read_file` 按 `2000` 行分页（`tools/mod.rs:149-200,633`）及 `CheckpointStore`（`checkpoint.rs:206-223`）遇到符号链接或 256MiB 上限即阻断写入，导致 Agent 在真实大项目中频繁卡死。 |
+| **2. 安全性与可回滚性** | **4 / 10** | ① 未提交的 `codex::perform_action`（`src-tauri/src/computer/mod.rs:243-248`、`codex.rs`）在 `win::perform` 之前抢先执行外挂 `codex-computer-use-swift.exe`，**完全绕过** `win.rs` 的 `is_own_window` 与 `ensure_point_not_self` 自窗口隔离防护，且无超时、无 `id` 校验、`Action::Shortcut` 透传原始 `label`；② `PermissionCard.tsx`（L313-320）将 `sessionScope=true` 标注为“本会话允许”，后端 `ApprovalRegistry::remember`（`permission.rs:126-169`、`http.rs:746`）却将 SHA-256 审批指纹**永久持久化**到 `agent-approvals.json`（上限 65,536 条），且前端无撤销管理入口；③ `run_command` 仅靠 `shell.rs:20` 的静态分词黑名单 `is_dangerous_command` 防护，无任何 OS 文件系统/网络沙箱，命令可直接读写 `.yachiyo/checkpoints`、`keys.enc` 与 `~/.ssh`；④ `subagent.rs` 向子智能体暴露 `run_command` 却只依赖提示词约束只读，无执行层写拦截。 |
+| **3. 上下文与大项目适配** | **3 / 10** | ① 前端 `REQUEST_CHARACTER_BUDGET = 24_000`（`src/domain/context-budget.ts:4`）与 `maximumRequestMessages = 20`（`src/app/request-history.ts:6`）硬截断历史，且不计入 `toolSteps` 与 `@file`（单文件最大 32KB）展开体积；② `ContextMeter.tsx:27,36-37` 硬编码 `systemTokens = 1200`、`toolsTokens = 600`，完全无视仅 `角色提示词.txt` 即占 `56,930` 字节及 MCP/工作区上下文的真实负载；③ `conversation-compression.ts:23-54` 使用二次元角色扮演 `<conversation_memory>` 模板摘要，且 `compressConversation`（`use-chat-controller.ts:1702-1706`）直接丢弃全部 `toolSteps`（清空改过的文件与命令验证记忆）；④ 跨轮回放 `history_to_agent_messages`（`messages.rs:27-47`）使用 2KB 截断预览且清空 `reasoning` 与 `native`，触发 Gemini 3/4 `thoughtSignature` 400 报错（`gemini.rs:170`）；⑤ 所有内置模型在 `context_budget.rs:12` 均回退至 `DEFAULT_CONTEXT_WINDOW_TOKENS = 64_000`；⑥ `walk_files`（`search.rs:114-144`）忽略 `.gitignore`/`.ignore`，仅硬编码 12 个目录并在 20,000 文件处硬停止。 |
+| **4. 工程体验与边界处理** | **5 / 10** | ① Windows `shell_command`（`process.rs:237-260`）固定用 PowerShell 5.1 执行，Model 生成的 `&&`/`||` 链式命令直接语法报错；未注入 `$ErrorActionPreference = 'Stop'` 导致 cmdlet 失败仍返回退出码 0；原生 GBK/CP936 工具输出按 UTF-8 解码成 `\u{fffd}` 乱码；② `git.rs:16,39,62` 调用 `Command::new("git")` 未设置 `CREATE_NO_WINDOW` 也无超时，Windows 下闪烁黑框且可永久挂起；③ `write_file_guarded`（`fs.rs:496`）无视原文件编码，将 GBK/GB18030/UTF-16LE 文件静默改写为 UTF-8；④ `StdioSession`（`mcp/client.rs:442-479`）每次 `fetch_server_tools` / `execute_server_tool` 均重新冷启动并杀死子进程，彻底破坏有状态 MCP 工具；⑤ 缺少真正的 Artifacts 实时沙箱与全局快捷键 Quick Entry 入口。 |
+| **5. 分发与运维就绪度** | **3 / 10** | ① `tauri.conf.json:90-92` 打包 `bin/codex-computer-use-swift.exe`（56.5MB 未跟踪二进制），clean git 环境下 `.github/workflows/release.yml` 直接构建失败，且安装包无 Windows 代码签名；② `registry.ts`、`domain/llm.ts`、`LlmSettingsPanel.tsx` 内置虚构/前瞻模型 ID（如 `gpt-6-astra`、`claude-fable-5-1`）；③ 429/529 退避仅用 `1500 * attempt` ms 线性等待，不解析 `Retry-After` 响应头，无抖动与熔断；④ 无前端日志查看与脱敏诊断导出面板；⑤ `server/http.rs:708-710` 按 `current_dir().join("dist")` 找静态资源，在非仓库根目录拉起 HTTP 模式时直接失效；⑥ Vitest 在 SMB UNC 路径下加载 Rollup 原生 `.node` 报错阻断单测。 |
+
+### 0.3 最易打崩当前软件的 5 个端到端冒烟测试用例
+
+请在当前工作区基准下直接执行以下 5 个高危用例，用于复核上述缺陷边界：
+
+1. **T1｜大仓库 + 符号链接 Checkpoint 硬锁死测试**
+   - **前置**：打开含 `pnpm` 硬链/符号链接或体积 >256MB（非 `node_modules`/`target` 内）资源目录的工作区。
+   - **动作**：要求 Agent 对任意源码文件执行 `edit_file` 修改 1 行。
+   - **预期崩点**：`CheckpointStore::capture_turn`（`checkpoint.rs:206-223`）遇到符号链接或体积超限直接报错，`runtime.rs:578-586` 拦截全部写/命令工具执行，Agent 彻底丧失写能力。
+2. **T2｜“仅本会话允许”跨重启永久越权测试**
+   - **前置**：切至手动审批模式；在终端窗口确认当前提示词会让 Agent 调用 `run_command`。
+   - **动作**：触发一条可疑命令审批，在 `PermissionCard.tsx` 选择**“本会话允许”**；随后**完全关闭应用进程并重启**，再次触发完全相同的命令调用。
+   - **预期崩点**：`ApprovalRegistry::remember`（`permission.rs:126-169`）将其写入磁盘 `agent-approvals.json`，重启后命令不再弹窗直接放行，且设置界面中没有任何地方可查看或撤销该永久授权。
+3. **T3｜Windows PowerShell 5.1 链式命令 + 中文 GBK 工具输出双杀测试**
+   - **前置**：Windows 默认简体中文系统环境（OEM CP936）。
+   - **动作**：在对话中要求 Agent“用一条命令同时列出不存在路径并检查 Git 状态，同时运行一个输出中文报错的 `cmd /c dir 不存在`”。
+   - **预期崩点**：若模型输出 `cmd1 && cmd2`，PowerShell 5.1 直接报 token `'&&'` 语法错误；若运行原生 GBK 命令，`process.rs:260` `Utf8Decoder` 输出满屏 `\u{fffd}` 替换符，模型误判路径继续乱试；同时 `git.rs` 触发桌面短暂闪烁黑框。
+4. **T4｜编码触发自动压缩后的跨轮失忆与 Gemini 400 崩溃测试**
+   - **前置**：在一次长对话中让 Agent 连续执行 6 次以上 `read_file` + `edit_file` + `run_command`，触发 `compressConversation`（`use-chat-controller.ts:1702`）；随后切换或继续使用带推理签名的 Gemini / Anthropic Thinking 模型发送追问。
+   - **预期崩点**：`compressConversation` 按二次元剧情模板（`conversation-compression.ts`）重写记忆并剥离所有 `toolSteps`，模型当场遗忘刚改过哪些文件与测试是否通过；跨轮重放 `messages.rs:27-47` 丢失 `native.thoughtSignature`，Gemini 接口直接返回 400 参数缺失错误。
+5. **T5｜屏幕操控自点击循环与外挂进程抢占挂死测试**
+   - **前置**：开启桌面端电脑操控，保持主窗口（或任意含“发送/停止”按钮的区域）在屏幕上可见，触发 `codex` 分支未清理状态。
+   - **动作**：让 Agent 识别并点击屏幕上半区靠近自身主窗口的位置，或在执行期间快速用物理鼠标移走光标抢占焦点。
+   - **预期崩点**：`computer/mod.rs:243-248` 优先走 `codex::perform_action` 绕开 `is_own_window` 与 `ensure_point_not_self`，可直接点击自身窗口按钮触发死循环或吞噬异常；物理鼠标移开时 `control_overlay.rs` 无接管检测，Agent 与人手持续抢夺光标直至强制 `Esc` 急停。
+
+---
+
+## 1. 现有资产复用与重构边界
+
+在接入任何 Claude Desktop 新体验与增强 Computer Use 前，必须明确“保留复用层”与“先拆雷重构层”的硬边界。
+
+### 1.1 可直接复用（或局部微调复用）的达标资产
+
+| 现有模块 / 文件 | 当前工程价值 | 后续定位与复用边界 |
+|---|---|---|
+| `src-tauri/src/gateway/agent/run_registry.rs`<br>`src-tauri/src/gateway/agent/run_events.rs`<br>`src/components/chat/RunRecoveryNotice.tsx` | 完整的服务端运行生命周期注册、断线重连 SSE 日志回放（`MAX_EVENTS = 20_000`）与刷新恢复提示。 | **直接复用**。只需为 Computer Use 补充 `paused_takeover` / `resumed` 事件状态，供前端实时同步接管状态。 |
+| `src-tauri/src/gateway/agent/changes.rs`<br>`src/components/editor/TaskReviewPanel.tsx`<br>`src/components/desktop/WorkspacePanel.tsx` | `ChangeLedger` 已实现基于内容寻址 Blob（`.yachiyo/checkpoints/.../runs/<run_id>/`）的变更追踪、冲突检测与单文件/整轮回滚；`TaskReviewPanel` 与 `WorkspacePanel` 已打通 Diff 审阅。 | **直接复用为核心基石**。将全盘同步复制的 `CheckpointStore` 逐步并入基于 Blob + Git/增量的统一回滚体系，保留两处前端审阅 UI 契约不变。 |
+| `src-tauri/src/crypto/keys.rs` | Windows DPAPI 密钥槽位加密与 `endpoint` 绑定校验逻辑完备。 | **直接复用**。禁止重写或绕过密钥加密路径；MCP 鉴权凭据亦可复用同等 DPAPI 加密存储。 |
+| `src-tauri/src/gateway/agent/loop_guard.rs`<br>`src-tauri/src/gateway/agent/delivery_check.rs` | 已具备 1-3 周期死循环纠偏/熔断及交付前验证提醒。 | **保留主框架**，补充“工具 JSON 解析失败计数”进熔断权重，避免格式错误无限重试。 |
+| `src/components/desktop/CheckpointPanel.tsx` | 展示检查点列表与恢复入口的 UI 外壳已对齐后端 IPC（`list_checkpoints` / `restore_checkpoint`）。 | **复用 UI 外壳与恢复调用链**，底层数据改为展示增量快照信息与安全失败降级态。 |
+| `src/services/desktop-bridge.ts` | 已集中封装 `x-yachiyo-gateway-token` 鉴权头、Tauri Invoke 与 Axum HTTP Gateway 双通道桥接。 | **保留为唯一前端跨端桥接入口，但须去耦拆层**：拆分“运行控制 / 审批撤销 / MCP 状态 / 电脑控制安全指令”四组强类型子接口，禁止散落裸 `invoke`。 |
+
+### 1.2 存在硬伤、必须优先重构的阻断层
+
+| 缺陷模块 | 硬伤表现 | 加新功能前必须完成的重构动作 |
+|---|---|---|
+| `src-tauri/src/computer/codex.rs` + `computer/mod.rs` + `tauri.conf.json` | 未经审批旁路挂载 56.5MB 外挂二进制；绕过 `is_own_window` / `ensure_point_not_self`；阻塞读无超时；破坏 clean git CI。 | **彻底移除 `codex.rs` 与 `bin/codex-computer-use-swift.exe`**，删除 `tauri.conf.json` 中失效 `bundle.resources` 引用；收拢所有屏幕动作至经统一守卫拦截的 Rust 控制内核。 |
+| `PermissionCard.tsx` + `permission.rs` | “本会话允许”实际写盘永久生效，前后端契约欺骗；无已授权策略管理界面。 | **严格区分两级作用域**：① `session` 仅驻留内存 Map（按 `conversation_id` / 应用进程生命周期隔离，重启必清空）；② `workspace_always` 才显式写盘，并在 `SettingsModal.tsx` 暴露权限审计与一键撤销列表。 |
+| `stream_agg.rs` + `anthropic.rs` | 流式工具 JSON 损坏静默变 `{}`，触发不可逆的错参工具调用。 | 废除 `.unwrap_or(json!({}))`；JSON 反序列化失败时返回显式工具校验错误消息给模型自纠（同一轮计入循环检测），禁止触达实际执行器。 |
+| `checkpoint.rs` | 遇非排除符号链接或 >256MB/>20k 文件即硬阻断写操作；全量重复拷字节膨胀磁盘；无 GC。 | 改为 **按需目标快照 + CAS 内容寻址去重 + Git 感知**：写入仅备份受影响路径及新增追踪集；跳过符号链接并记录告警而非阻断；建立最近 N 次/空间上限（如 1GB）LRU 自动清理。 |
+| `request-history.ts` + `conversation-compression.ts` + `ContextMeter.tsx` + `messages.rs` | 前端假定 24K 字符/12.7K 上限与服务端 64K 脱节；压缩丢弃 `toolSteps` 且注入角色扮演字段；`ContextMeter` 显示假数据；丢失 `native` 推理块。 | 下放上下文预算真值到 Rust Gateway 统一按“模型真实窗口 + 系统提示/工具 Schema/历史 Token 实测”计算；重写 `conversation-compression.ts` 为工程态结构化摘要（保留：当前目标、已改文件清单、命令结果、未完成项、关键约束）；重放保留完整工具交互摘要与可选 `native` 块并淘汰失效 `thoughtSignature` 时的降级兼容策略。 |
+| `process.rs` + `shell.rs` + `git.rs` + `fs.rs` + `search.rs` | PowerShell 5.1 不认 `&&`、吞报错、GBK 乱码；Git 弹黑框无超时；`edit_file` 误删行号前缀；`search` 忽略 `.gitignore`。 | 为命令执行注入统一 UTF-8/OEM 自适应解码、失败传播脚手架（或显式多语句提示与报错指引）及超时/工作区边界强约束；为 `git.rs` 全面补齐 `CREATE_NO_WINDOW` 与超时；`search.rs` 接入真实 `.gitignore` 解析器；取消 `edit_file` 盲目剥离 `new` 字符串行号的行为，只保留带严格行号模式检出的只读对齐容错；`FsObservationTracker` 升级为 `mtime + size + SHA-256` 校验并保留源文件原始编码。 |
+
+---
+
+## 2. 对标 Claude 桌面端的体验缺口与最小可行补齐方案
+
+对标生产级 Claude Desktop，当前缺失三大决定日常高频打开率的核心能力：
+
+| 能力域 | 当前仓库现状 | 最小可行补齐方案（MVP Scope） |
+|---|---|---|
+| **1. Quick Entry（全局快捷键速启窗）** | `DesktopLayout.tsx:216-280` 仅主窗口聚焦时响应 `Ctrl+K`，唤起 `CommandPalette.tsx` 仅能搜历史对话/切换模型/打开设置；无系统级全局热键、无独立轻量化浮动输入框、无一键带入当前前景窗口上下文。 | ① **系统全局热键**：接入 `tauri-plugin-global-shortcut`，默认注册 `Alt+Space`（支持用户在设置页自定义与冲突提示），按下即刻呼出/隐藏独立置顶无边框 `quick_entry` 小窗（约 `640x180` 动态增高，毛玻璃悬浮）。<br>② **零切换上下文附加**：快捷键触发瞬间自动捕获两项可选上下文（用户可在浮窗一键切换胶囊开关）：**当前剪贴板文本/图片** + **当前失焦前窗口标题与可选快速截图**。<br>③ **平滑流转主工作台**：提交后在当前活跃会话直接启动后台 Run，小窗内实时流式展示前几行响应或“在主窗口继续展开”，按 `Esc` 收回不影响原窗口焦点。 |
+| **2. Artifacts（独立实时沙箱预览）** | `ArtifactsPaneView.tsx:1-255` 实际只是“动作流水看板”（列举图片生成、文件编辑、终端命令步骤）；`MarkdownContent.tsx` 仅做基础语法高亮与复制按钮；`tauri.conf.json:54` 设为 `"frame-src": "'none'"`，**完全无法实时运行与交互预览前端/图表/原型代码**。 | ① **流式结构化解析**：扩展 `artifact-parser.ts`，支持标准代码块标注及 `<antArtifact id="..." type="..." title="...">`（重点优先支持 4 类高频生产产物：`text/html`、`image/svg+xml`、`application/vnd.ant.mermaid`、`text/markdown` 及单文件 React/HTML Bundle）。<br>② **最小权限实时沙箱**：在不放宽主窗口 CSP 规则的前提下，于右侧栏新增 **Artifact 预览容器**，采用独立无状态 `iframe sandbox="allow-scripts"`（禁止 `allow-same-origin` 防读写主应用 IndexedDB/Gateway Token，搭配 `tauri.conf.json` 对特定沙箱方案的最小放行策略）通过 `srcdoc` 渲染；注入轻量错误捕获 `postMessage` 将运行时报错一键回传给模型“一键修复”。<br>③ **产品双视图共存**：重构 `ArtifactsPaneView.tsx`，保留既有“变更/步骤”为「执行记录」Tab，新增默认优先激活的「实时产物 / Preview」Tab（支持源码/预览切换、版本切换、复制与导出单文件）。 |
+| **3. 标准本地持久 MCP Host** | `mcp/client.rs` 每次工具调用都冷启动-握手-杀死 stdio 进程；`SseSession` 缺少后台常驻流；`manager.rs:325-333` 静默吞错误；`runtime.rs:1285` 在每次 `/api/chat` 前同步扫全部 MCP。 | ① **持久化连接池（Connection Pooling）**：以 `server_id + config_hash` 为键缓存长连接 `StdioSession`（托管异步 Reader Task 处理 `notifications/tools/list_changed`、`stderr` 日志环形缓冲、断线退避自愈、随 `RunEvent::Exit` 统一清理）；新增对 MCP **Streamable HTTP** 规范及长驻 SSE 通道的支持。<br>② **非阻塞工具目录缓存**：应用启动后异步预热 MCP 工具清单并缓存至内存，`/api/chat` 直接读取已就绪缓存，将“首字响应前卡死”降为 0。<br>③ **可视运维诊断**：在 `SettingsModal.tsx` MCP 设置页显示每个 Server 的真实状态灯（`Connected / Connecting / Error / Disabled`）、暴露工具数量、最近 50 行 `stderr` 诊断日志与“手动重连”按钮。 |
+
+---
+
+## 3. 本地屏幕操控（Computer Use / GUI Agent）落地方案
+
+### 3.1 执行层选型决策：坚持 Rust Tauri 进程内核化，废弃外挂 Sidecar
+
+**架构拍板**：**直接基于现有 `src-tauri/src/computer/` 与 `control_overlay.rs` 在 Rust 主后端进程内深化演进，坚决移除 `codex-computer-use-swift.exe` 独立 Sidecar，并在 `mcp/manager.rs` 内建适配器继续向 Agent 暴露统一的 `windows_mcp` 工具契约。**
+
+核心工程依据如下：
+1. **消除安全隔离盲区**：屏幕操控的最高危故障是“模型操控点击/键盘击中本应用的停止/发送按钮导致失控”。内核化共享同一进程内存内的 `AppHandle`、`main`/`quick_entry`/`control_overlay` 的原生 `HWND` 句柄集合及原子态 `INPUT_GUARD_UNTIL_MS`，在**每次鼠标/键盘硬件注入前 <0.1ms 完成同进程句柄与坐标校验**，不存在跨进程窗口状态漂移或外挂进程不受控的问题。
+2. **共享急停与接管状态机**：`control_overlay.rs` 的 30ms `VK_ESCAPE` 急停轮询与用户鼠标接管检测必须直接与输入执行器同步（共享程序合成移动标记与运行取消令牌）。若拆为独立 Sidecar 进程，额外 IPC 往返会在急停瞬间产生竞争窗口（人已按 Esc 或抢走鼠标，Sidecar 仍刚发出下一个点击）。
+3. **分发体积与原生性能**：`src-tauri` 仓库已直接引入 `windows-sys` 与 `uiautomation = "0.25"`；消除 56.5MB 无源码可控性的外挂 EXE 后，安装包体积立减半数以上，且 Windows UIA COM 遍历与 GDI/DXGI 截屏均保持毫秒级零序列化开销。
+4. **开放生态兼容**：若未来用户需要把本地 GUI 能力提供给外部 IDE，仅需补薄薄一层 MCP Loopback 暴露现有内部服务，不必让自家主产品自缚手脚去走阻塞的 stdio 管道。
+
+### 3.2 结合现有资产的安全闭环设计
+
+打通 **`PermissionCard.tsx`（交互审批与风险分层） ↔ `desktop-bridge.ts`（前后端状态桥接） ↔ `use-computer-control-session.ts`（会话级节流与暂停状态机） ↔ `control_overlay.rs` & `ControlOverlayWindow.tsx`（物理急停、接管感知与 HUD 反馈）** 的五段式安全闭环：
+
+```text
+[模型发起 GUI Action]
+   │
+   ▼ 1. 参数与自窗口前置门禁 (computer/mod.rs + win.rs)
+   ├─ 校验 element_id / 坐标合法性 & 目标 HWND/点位绝不落入本应用主窗/悬浮窗
+   │
+   ▼ 2. 风险分级与审批闸门 (PermissionCard.tsx + desktop-bridge.ts)
+   ├─ 低风险观察 (look / wait / scroll / 非敏感区域激活): 运行中会期已批准“桌面控制托管”后自动放行
+   ├─ 中高风险动作 (向提权窗口输入 / 文件保存对话框确认 / UAC / 终端执行 / 系统设置) 或 首轮启动:
+   │    └─ 暂停 Overlay 写入 → 弹出 PermissionCard（展示 SoM 裁切高亮缩略图 + 操作意图）
+   │
+   ▼ 3. 状态机确认与写入防误判窗口 (use-computer-control-session.ts + control_overlay.rs)
+   ├─ 若状态为 paused_takeover / emergency_stopped → 拒绝执行，直接向模型返回状态要求等待恢复
+   ├─ 设置原子 INPUT_GUARD 期望坐标窗 → 执行输入动作
+   │
+   ▼ 4. 并行物理刹车监控 (control_overlay.rs 30ms Tick)
+   ├─ 检测 VK_ESCAPE → 瞬时中止当前 Run + 恢复光标 + 关闭控制态
+   └─ 检测物理鼠标位移偏离程序轨迹 > 阈值 或 人类按下物理鼠标键 → 切入 paused_takeover
+   │
+   ▼ 5. 动作回执与视觉对齐 (ControlOverlayWindow.tsx + vision.rs)
+   └─ HUD 顶栏实时更新动作摘要 → 等待 UI 稳定窗口 (120ms-250ms) → 回传新截图 + SoM 树供模型校验
+```
+
+### 3.3 四项关键核心能力实现规格
+
+#### ① Windows UIA 控件树 + 编号标框（Set-of-Mark, SoM）混合定位
+* **现状问题**：`uia.rs` 仅打印前 40 条文本坐标且无画面视觉标记；`vision.rs` 只发裸截图，VLM 对密集小图标极易产生像素幻觉，且 `mod.rs` 未对齐 `control-tools.ts` 期望的 `scroll`/`move` 动作。
+* **改造设计**：
+  1. `uia.rs` 对当前前台窗口及桌面任务栏执行有界深度遍历，过滤掉不可见、`offscreen`、零面积及自身应用节点，按交互语义（`Button`, `Edit`, `CheckBox`, `ComboBox`, `MenuItem`, `TabItem`, `Hyperlink`, `ListItem`）提取最多 80 个候选控件的 **物理屏幕 `RECT`、可点击中心点、控件类型、`Name` 与 `AutomationId`**，分配自增整数编号 `1..N`。
+  2. `vision.rs` 在生成发送给模型的缩放图后，直接在图像缓冲层绘制**高对比度抗遮挡半透明编号徽章 `[12]` 与细边框**（避开彼此重叠），同时返回结构化 SoM 索引表给模型上下文。
+  3. 统一交互工具参数支持 **`element_id`（优先）与物理归一化/图像像素坐标（兜底）** 双模式：当模型传入 `click(element_id=12)` 时，Rust 直接读取实时 UIA 缓存矩形中心点执行点击，将 VLM 坐标误差归零；对于无 UIA 节点的自绘 Canvas / 游戏 / Electron 顽固区域，退化为模型视觉坐标点击。
+
+#### ② 高分屏 DPI 坐标换算与多显示器 Virtual Screen 对齐
+* **现状问题**：Windows 混合缩放（如主屏 150%、副屏 100%）下，GDI/DXGI 截屏尺寸、图像缩给 VLM 的降采样尺寸、UIA `BoundingRectangle` 以及 `SendInput(MOUSEEVENTF_ABSOLUTE)` 的 `[0..65535]` 归一化空间极易混淆，导致点偏数十上百像素。
+* **改造设计**：
+  1. 在 Rust 控制初始化阶段强制确保进程具备 **Per-Monitor V2 DPI Awareness**（检查并兜底设置，不依赖 Webview 默认缩放行为影响后端采集）。
+  2. 明确定义三级坐标系转换函数（全部集中于 `computer/vision.rs` 与 `computer/win.rs`）：
+     * **模型图像坐标 `(img_x, img_y)`** ↔ **物理虚拟桌面坐标 `(phys_x, phys_y)`**：记录每次 `look` 截图时的实际虚拟屏原点 `(vs_left, vs_top)`、原始物理宽高 `(vs_w, vs_h)` 与发给模型的缩放比 `(scale_x, scale_y)`，保存于当轮 `ScreenCaptureMeta`（仅在未超过期/分辨率未变时有效）；换算公式为 `phys_x = vs_left + round(img_x / scale_x)`。
+     * **物理坐标 `(phys_x, phys_y)`** → **`SendInput` 绝对坐标 `[0..65535]`**：必须带 `MOUSEEVENTF_VIRTUALDESK` 标志并严格按主系统指标 `SM_XVIRTUALSCREEN` / `SM_CXVIRTUALSCREEN` 计算偏移映射，避免副屏负坐标失效。
+     * **前端 `ControlOverlayWindow` 渲染光标位置**：将物理坐标按 Overlay 窗口所在显示器逻辑 DPI 比例反向换算为 CSS 逻辑像素传送给 `.fullscreen-control-window__cursor`。
+
+#### ③ 剪贴板快照恢复型中文（UTF-8）输入
+* **现状问题**：`win.rs:364-384` 采用 `KEYEVENTF_UNICODE` 逐字 `SendInput`，在中文输入法激活态、现代 Chromium/Electron 文本框、终端及某些游戏引擎中极易吞字、变调或完全丢失非 ASCII 字符。
+* **改造设计**：
+  1. `type_text` 增加参数 `mode: "auto" | "paste" | "keystrokes"`（默认 `auto`）。
+  2. **Windows `auto` 默认策略（当文本含非 ASCII 或长度 > 8 字符且非密码框时）**：
+     * **加锁并快照当前剪贴板**：备份当前 `CF_UNICODETEXT`（若含图片/文件流仅备份文本并在无法无损保留富对象时记录/快速还原）；
+     * **写入目标 UTF-8 文本**：通过 `OpenClipboard` + `GlobalAlloc(GMEM_MOVEABLE)` + `SetClipboardData(CF_UNICODETEXT)` 写入带 `\0` 结尾的 UTF-16 串；
+     * **激活输入防护窗并发送粘贴**：置位 `INPUT_GUARD`，发送 `Ctrl+V`（若目标识别为标准 Windows Console `ConsoleWindowClass`，自动降级为 `Shift+Insert` 或右键/逐键流）；
+     * **延迟恢复原剪贴板**：等待目标进程读取完成后（120ms-180ms）还原旧剪贴板文本并释放句柄，避免污染用户个人剪贴板历史。
+  3. 对明确标注为密码/单字符快捷键场景保留 `KEYEVENTF_UNICODE` / 虚拟键码发送。
+
+#### ④ 全局急停热键 + 鼠标接管自动暂停 + 悬浮 HUD 边框
+* **现状问题**：`control_overlay.rs` 已有 `VK_ESCAPE` 30ms 轮询与基础浅蓝边框/状态条，但**无人类鼠标接管判定**、光标被强隐藏后若人机争抢极不直观、且按 `Esc` 后运行流清理不够干脆。
+* **改造设计**：
+  1. **人机碰撞与鼠标接管检测（Mouse Takeover Auto-Pause）**：
+     * Rust 维护共享原子状态：`EXPECTED_CURSOR_POS: (i32, i32)`、`SYNTHETIC_INPUT_DEADLINE_MS` 与 `SESSION_PAUSE_STATE`。
+     * 每 30ms 在 `control_overlay.rs` 读取 `GetCursorPos` 以及左/右键物理按键状态；当系统处于**非合成输入窗口期**时，若检测到物理光标位移超过 `24px`（防微小手抖）或用户按下真实鼠标键，**立即置位 `paused_takeover`**，冻结后续 Agent 动作入队，瞬间恢复系统默认光标，向 `RunRegistry` 与前端推送接管事件。
+     * 用户在接管完成后，既可通过 HUD 顶部**可点击的微小恢复/停止胶囊**（局部切换该胶囊 `WS_EX_TRANSPARENT` 穿透属性，或直接使用热键 `Ctrl+Shift+Space`）继续托管或彻底终止。
+  2. **升级 `ControlOverlayWindow.tsx` 与 `fullscreen-control-overlay.css` 状态视觉**：
+     * **运行中**：浅蓝 `#60a5fa` 脉冲细边框 + 顶部单行胶囊（显示当前步骤如 `正在点击 [12] 保存按钮 · Esc 急停 / 动鼠标暂停`）+ 平滑目标光标圆环点击涟漪动画。
+     * **人类接管暂停中 (`paused_takeover`)**：边框转为琥珀黄 `#f59e0b` 呼吸态，状态条明确提示 `已由用户接管并暂停 · 按 Ctrl+Shift+Space 恢复 / Esc 结束`。
+  3. **零延迟急停与收尾保底**：按下 `Esc` 后，后端立刻调用 `RunRegistry` 取消当前活跃 Run Token、清零合成按键状态（防止 `Ctrl/Shift/Alt` 修饰键物理卡死）、恢复 Cursor 并在 100ms 内隐藏 Overlay。
+
+---
+
+## 4. 分阶段施工图（精确到文件路径）
+
+以下工程计划严格按 **`P0` → `P1` → `P2`** 顺序推进；每阶段完成后需依据 `AGENTS.md §5` 执行对应精准验证命令，凡涉及架构契约或状态生命周期变更的任务均需同步在 `.agents/notes/` 下补齐对应记录。
+
+### Phase P0：现有致命缺陷修补（阻断清零，先止血再扩展）
+
+> **阶段目标**：消除静默损坏文件、旁路自点击、永久越权假象与上下文截断失忆问题，保证项目可干净编译与稳定运行基础编码 Agent 闭环。
+
+| 任务包 | 精确文件路径（修改 / 删除） | 核心工程动作 |
+|---|---|---|
+| **P0-1 清理旁路外挂控制进程** | **删除**：`src-tauri/src/computer/codex.rs`、`src-tauri/bin/codex-computer-use-swift.exe`<br>**修改**：`src-tauri/src/computer/mod.rs`、`src-tauri/tauri.conf.json` | 彻底移除 `codex::perform_action` 调用分流与 `bundle.resources` 中未受控的 `codex-computer-use-swift.exe`；统一归口 `win::perform` 与自窗口校验；恢复 clean git 下 `tauri build` 可复现构建。 |
+| **P0-2 工具参数与流式重试止血** | **修改**：`src-tauri/src/gateway/agent/stream_agg.rs`、`src-tauri/src/gateway/providers/anthropic.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/providers/registry.rs` | 废除工具参数 `.unwrap_or(json!({}))`，将合法性解析失败显式转为错误回执反馈模型重试；`runtime.rs` 解析 `429 Retry-After` 并增加指数抖动退避；允许仅在输出过 `thought` 且尚未产生 `text`/写副作用前进行可控重试。 |
+| **P0-3 权限作用域真实语义修复** | **修改**：`src-tauri/src/gateway/agent/permission.rs`、`src-tauri/src/server/http.rs`、`src/components/tools/PermissionCard.tsx`、`src/services/desktop-bridge.ts`、`src/components/settings/SettingsModal.tsx` | 将“本会话允许”收口为纯内存态 `session_scopes`（不落 `agent-approvals.json`）；另设显式“永久记住规则”；新增权限读取/撤销接口，在 `SettingsModal.tsx` 挂载“已授权持久化命令列表”并支持单条/全部撤销。 |
+| **P0-4 Checkpoint CAS 去重与不阻断降级** | **修改**：`src-tauri/src/gateway/agent/checkpoint.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/agent/subagent.rs` | 改造 `CheckpointStore` 使用基于文件哈希的增量去重存储与空间 LRU 清理；遇到非核心符号链接记录告警跳过而非硬报错锁死工具；执行器层强制拦截 `subagent.rs` 下的 `run_command` 写操作或要求独立审批。 |
+| **P0-5 Windows 终端、文件与检索基线** | **修改**：`src-tauri/src/tools/process.rs`、`src-tauri/src/tools/shell.rs`、`src-tauri/src/tools/git.rs`、`src-tauri/src/tools/fs.rs`、`src-tauri/src/tools/mod.rs`、`src-tauri/src/tools/search.rs` | ① `git.rs` 增加 `CREATE_NO_WINDOW` 与 15s 默认超时；② `process.rs` 支持自动解码 UTF-8 / OEM CP936 防乱码、修复 PowerShell 报错退出码传播及在工具文档明确提示 Windows Shell 语法并针对 `&&` 给出安全拆分/适配包装，补充 `.yachiyo`/`keys.enc`/`~/.ssh` 敏感路径写读保护；③ `fs.rs` `FsObservationTracker` 补充大小+哈希校验、保留原文件非 UTF-8 编码写回、移除 `edit_file_guarded` 对 `new` 文本的危险行号剥离；④ `tools/mod.rs` 对单行长文本改用字符偏移分片而非死循环按行分页；⑤ `search.rs` 接入真实 `.gitignore` 规则并扩大并发扫描覆盖。 |
+| **P0-6 上下文预算与工程态压缩重建** | **修改**：`src/domain/context-budget.ts`、`src/app/request-history.ts`、`src/app/conversation-compression.ts`、`src/app/use-chat-controller.ts`、`src/components/ContextMeter.tsx`、`src-tauri/src/gateway/agent/messages.rs`、`src-tauri/src/gateway/agent/context_budget.rs`、`src/domain/llm.ts`、`src/components/LlmSettingsPanel.tsx` | ① 对齐真实模型上下文窗口表（清除硬编码 `64_000` 与虚构模型名占位符）；② 重构 `conversation-compression.ts` 为工程研发态结构化摘要并强制保留近期关键 `toolSteps` 结论；③ `ContextMeter.tsx` 接入后端返回的真实 Token 估算（含 `角色提示词.txt`、工具 Schema 与工作区上下文）；④ 修正跨轮重放 `messages.rs` 缺省 `native` 导致的 Gemini `thoughtSignature` 400 崩溃；⑤ 修复 Vitest Windows UNC 路径兼容或记录本地构建约束与 CI 对齐。 |
+
+**P0 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions && cargo test --manifest-path src-tauri/Cargo.toml`，并手工复测第 0.3 节 T1-T4 全部通过。
+
+---
+
+### Phase P1：Claude 桌面核心体验与标准本地 MCP Host
+
+> **阶段目标**：补齐 Quick Entry 全局速启、真沙箱 Artifacts 预览、以及真正持久化的 MCP Host 生态底座，达到日常主流桌面 AI 工作台体感。
+
+| 任务包 | 精确文件路径（新建 / 修改） | 核心工程动作 |
+|---|---|---|
+| **P1-1 Quick Entry 全局快捷键与轻浮窗** | **修改**：`src-tauri/Cargo.toml`、`src-tauri/src/lib.rs`、`src-tauri/tauri.conf.json`、`src-tauri/capabilities/default.json`、`src/App.tsx`、`src/components/settings/SettingsModal.tsx`<br>**新建**：`src-tauri/capabilities/quick-entry.json`、`src/features/quick-entry/QuickEntryWindow.tsx`、`src/styles/quick-entry.css` | 注册 `tauri-plugin-global-shortcut`（默认 `Alt+Space` 可配置）；新增轻量 `quick_entry` 窗口与启动路由；唤起瞬间异步嗅探剪贴板内容、前景窗口标题及可选快捷截图挂载为输入胶囊；支持提交后即时流式回显与一键跳转主工作区展开。 |
+| **P1-2 Artifacts 实时沙箱预览** | **修改**：`src/components/desktop/ArtifactsPaneView.tsx`、`src/components/chat/MarkdownContent.tsx`、`src/views/desktop/DesktopRightPane.tsx`、`src-tauri/tauri.conf.json`<br>**新建**：`src/features/artifacts/artifact-parser.ts`、`src/features/artifacts/ArtifactSandboxPreview.tsx` | 新增 `artifact-parser.ts` 识别 HTML/SVG/Mermaid/单文件 React 产物并支持多版本索引；构建 `ArtifactSandboxPreview.tsx` 基于强隔离子框架 `sandbox="allow-scripts"` + `srcdoc` 渲染（同步调整最小安全 `tauri.conf.json` CSP）；`ArtifactsPaneView.tsx` 拆分为「实时产物 / 执行记录」双标签页，提供运行时报错捕获一键回填对话修复闭环；`MarkdownContent.tsx` 将大型产物折叠为精致可点击卡片。 |
+| **P1-3 标准持久化本地 MCP Host** | **修改**：`src-tauri/src/mcp/client.rs`、`src-tauri/src/mcp/manager.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/server/http.rs`、`src-tauri/src/lib.rs`、`src/services/desktop-bridge.ts`、`src/components/settings/SettingsModal.tsx` | 将 `StdioSession` 改为跨调用常驻连接池并自动清理；为 `SseSession` 补全长驻流及 **Streamable HTTP** 规范传输；应用启动后非阻塞异步预热并响应 `tools/list_changed`，移除 `/api/chat` 同步阻塞拉取；暴露每台 Server 的连接态、工具计数、最后 50 行 `stderr` 日志与重连操作到 `SettingsModal.tsx`。 |
+| **P1-4 运维日志与诊断面板** | **修改**：`src-tauri/src/lib.rs`、`src-tauri/src/server/http.rs`、`src/components/settings/SettingsModal.tsx`、`src/services/desktop-bridge.ts` | 增加 `tauri-plugin-log` 目录脱敏检索与“一键导出诊断包”命令（自动剔除 API Key / `gateway_token`）；核查 `http.rs` 静态目录解析策略，增强非开发根目录启动鲁棒性。 |
+
+**P1 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions && cargo test --manifest-path src-tauri/Cargo.toml`，人工端到端验证全局快捷键带上下文速启、HTML/SVG/Mermaid 实时渲染且无法访问 `window.parent`、以及有状态 MCP（如 filesystem/playwright/memory）多步连续调用状态保持。
+
+---
+
+### Phase P2：带完整安全刹车的本地屏幕操控（Computer Use MVP）
+
+> **阶段目标**：基于内核化 Rust 控制层与五段式安全闭环，交付支持高精度 UIA+SoM 混合定位、高分屏多屏兼容、稳定中文输入及零延迟物理刹车接管的 Computer Use 核心能力。
+
+| 任务包 | 精确文件路径（新建 / 修改） | 核心工程动作 |
+|---|---|---|
+| **P2-1 UIA + SoM 混合定位与完整工具契约** | **修改**：`src-tauri/src/computer/mod.rs`、`src-tauri/src/computer/uia.rs`、`src-tauri/src/computer/vision.rs`、`src/features/computer-control/control-tools.ts` | ① 对齐后端 `Action` 枚举与前端 `control-tools.ts` 契约，补齐 `move`、`scroll`、`drag`、`right_click`、`wait`；② `uia.rs` 采集屏幕所有可见非本应用可交互控件与精确物理边界；③ `vision.rs` 绘制高对比度防重叠 `[1]..[N]` SoM 徽章并输出控件元数据摘要，使点击与输入工具优先支持 `element_id` 直达解析。 |
+| **P2-2 多屏 HiDPI 与剪贴板中文输入重构** | **修改**：`src-tauri/src/computer/win.rs`、`src-tauri/src/computer/input.rs`、`src-tauri/src/computer/vision.rs` | ① 实现 Per-Monitor V2 DPI 与虚拟桌面全屏（含副屏负坐标 `MOUSEEVENTF_VIRTUALDESK`）三层坐标严格换算，并将换算后逻辑坐标实时回传前端 HUD；② 重构 `type_text` 实现“剪贴板旧文本快照 → 写入 `CF_UNICODETEXT` → 触发 `Ctrl+V` / `Shift+Insert` → 延迟还原原剪贴板”，彻底解决中文及 IME 输入丢字乱码，保留关键按键序列兜底。 |
+| **P2-3 人机接管暂停状态机与物理刹车闭环** | **修改**：`src-tauri/src/control_overlay.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/gateway/agent/run_registry.rs`、`src/features/computer-control/ControlOverlayWindow.tsx`、`src/styles/fullscreen-control-overlay.css`、`src/features/computer-control/use-computer-control-session.ts` | ① 在 `control_overlay.rs` 30ms Tick 中叠加非程序窗口期的物理光标位移与按键嗅探，人手干预瞬间自动切入 `paused_takeover` 并恢复光标，冻结后续输入入队；② 升级 HUD 状态条支持“蓝/琥珀黄”状态切换、可局部去穿透点击的暂停/恢复/终止胶囊与点击圆环涟漪动画；③ 确保 `Esc` 瞬时终止当前 Run 并强制释放全部修饰键防卡键。 |
+| **P2-4 分级确认与危险区强制接管弹窗** | **修改**：`src/services/desktop-bridge.ts`、`src/components/tools/PermissionCard.tsx`、`src-tauri/src/gateway/agent/permission.rs`、`src-tauri/src/computer/mod.rs` | 为屏幕操控定义细粒度风控分级：读取截图允许无感执行，普通 UI 点击接入会话内“桌面控制托管”开关，而**点击/输入命中密码输入框、管理员 UAC 提示窗、终端执行、文件删除确认框或浏览器支付/登录敏感页面标题**时，强制暂停托管并弹出附带目标裁切预览图的 `PermissionCard` 确认；完成后执行第 0.3 节 **T5 冒烟复测** 与长期稳定性回归。 |
+
+**P2 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions && cargo test --manifest-path src-tauri/Cargo.toml`，并执行混合缩放多显示器下的 `T5` 压测（验证自窗口绝对零误触、中文复杂长文本无乱码粘贴、人手抢鼠标毫秒级自动暂停、物理 `Esc` 无条件刹停与修饰键清理）。

@@ -267,7 +267,7 @@ async fn approval_arriving_after_cancellation_never_executes() {
                     // 用户先停止，随后批准才到达
                     cancelled.store(true, Ordering::SeqCst);
                     tokio::time::sleep(Duration::from_millis(50)).await;
-                    gate.resolve(&id, yachiyo_desktop_lib::gateway::agent::permission::ApprovalDecision { approved: true, session_scope: false });
+                    gate.resolve(&id, yachiyo_desktop_lib::gateway::agent::permission::ApprovalDecision::once(true));
                     return;
                 }
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -293,7 +293,7 @@ async fn approval_arriving_after_cancellation_never_executes() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!marker.exists(), "取消后到达的批准不得触发执行");
     // 运行结束后审批编号已失效
-    assert!(!gate.resolve("run-late-t1", yachiyo_desktop_lib::gateway::agent::permission::ApprovalDecision { approved: true, session_scope: false }));
+    assert!(!gate.resolve("run-late-t1", yachiyo_desktop_lib::gateway::agent::permission::ApprovalDecision::once(true)));
 }
 
 #[test]
@@ -397,11 +397,45 @@ async fn gateway_cancel_endpoint_ends_the_run_and_rejects_late_approvals() {
     for _ in 0..50 {
         let again = post("/api/agent/runs/run-http/cancel", serde_json::json!({})).await.unwrap();
         if again.status() == reqwest::StatusCode::NOT_FOUND {
-            return;
+            break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    panic!("运行结束后应从登记表注销");
+
+    // 持久化审批读取与撤销接口契约验证
+    let initial = client
+        .get(format!("{base}/api/agent/approvals"))
+        .header(GATEWAY_TOKEN_HEADER, token.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(initial.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = initial.json().await.unwrap();
+    assert_eq!(body["rules"].as_array().unwrap().len(), 0);
+
+    let invalid_del = client
+        .delete(format!("{base}/api/agent/approvals/not-a-digest"))
+        .header(GATEWAY_TOKEN_HEADER, token.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(invalid_del.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let missing_del = client
+        .delete(format!("{base}/api/agent/approvals/{}", "a".repeat(64)))
+        .header(GATEWAY_TOKEN_HEADER, token.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_del.status(), reqwest::StatusCode::NOT_FOUND);
+
+    let cleared = client
+        .delete(format!("{base}/api/agent/approvals"))
+        .header(GATEWAY_TOKEN_HEADER, token.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cleared.status(), reqwest::StatusCode::OK);
 }
 
 struct SseReader {

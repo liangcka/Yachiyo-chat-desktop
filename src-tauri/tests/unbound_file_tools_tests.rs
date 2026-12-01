@@ -45,7 +45,7 @@ async fn unbound_reads_follow_permission_mode_and_denials() {
                 Arc::new(move |event| match event {
                     LoopEmit::Event(ClientStreamEvent::PermissionRequest { request_id, .. }) => {
                         *requests.lock().unwrap() += 1;
-                        assert!(gate.resolve(&request_id, ApprovalDecision { approved, session_scope: false }));
+                        assert!(gate.resolve(&request_id, ApprovalDecision::once(approved)));
                     }
                     LoopEmit::Event(ClientStreamEvent::ToolResult { output, is_error, .. }) => {
                         results.lock().unwrap().push((output, is_error));
@@ -82,7 +82,7 @@ async fn run_unbound(mode: AgentExecutionMode, approved: bool, calls: Vec<ToolIn
         Arc::new(move |event| match event {
             LoopEmit::Event(ClientStreamEvent::PermissionRequest { request_id, .. }) => {
                 *requests.lock().unwrap() += 1;
-                assert!(gate.resolve(&request_id, ApprovalDecision { approved, session_scope: false }));
+                assert!(gate.resolve(&request_id, ApprovalDecision::once(approved)));
             }
             LoopEmit::Event(ClientStreamEvent::ToolResult { output, is_error, .. }) => results.lock().unwrap().push((output, is_error)),
             _ => {}

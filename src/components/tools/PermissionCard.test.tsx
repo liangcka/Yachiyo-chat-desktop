@@ -98,6 +98,14 @@ describe("PermissionCard", () => {
     expect(onApprove).toHaveBeenCalledWith(true);
   });
 
+  it("点击永久记住触发 onApprove(false, 'always')", () => {
+    const onApprove = vi.fn();
+    render(<PermissionCard {...defaultProps} onApprove={onApprove} />);
+
+    fireEvent.click(screen.getByRole("button", { name: /永久记住/ }));
+    expect(onApprove).toHaveBeenCalledWith(false, "always");
+  });
+
   it("焦点在卡片内部时按下 Esc 键触发 onDeny", () => {
     const onDeny = vi.fn();
     render(<PermissionCard {...defaultProps} onDeny={onDeny} />);
@@ -189,6 +197,7 @@ describe("PermissionCard", () => {
     expect(screen.getByText("ターミナル")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /1回のみ許可/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /このセッション中許可/ })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /常に許可/ })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: /拒否/ })).toBeInTheDocument();
   });
 

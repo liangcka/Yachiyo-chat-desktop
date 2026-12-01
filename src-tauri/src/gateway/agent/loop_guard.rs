@@ -37,6 +37,7 @@ pub enum ToolLoopVerdict {
 pub struct ToolLoopDetector {
     with_results: Vec<u64>,
     calls_only: Vec<u64>,
+    consecutive_parse_failures: usize,
     nudged: bool,
 }
 
@@ -66,10 +67,26 @@ fn ends_with_cycle(history: &[u64], repeats: usize) -> bool {
 impl ToolLoopDetector {
     /// 记录一轮的工具调用及其回填给模型的结果
     pub fn record(&mut self, calls: &[ToolInvocation], outputs: &[String]) -> ToolLoopVerdict {
+        self.record_turn(calls, outputs, 0)
+    }
+
+    /// 记录一轮工具调用并计入本轮参数 JSON 解析失败次数；连续多轮格式损坏时纳入循环熔断
+    pub fn record_turn(
+        &mut self,
+        calls: &[ToolInvocation],
+        outputs: &[String],
+        parse_failures: usize,
+    ) -> ToolLoopVerdict {
+        if parse_failures > 0 {
+            self.consecutive_parse_failures += 1;
+        } else {
+            self.consecutive_parse_failures = 0;
+        }
         self.with_results.push(fingerprint(calls, Some(outputs)));
         self.calls_only.push(fingerprint(calls, None));
         let looping = ends_with_cycle(&self.with_results, REPEATS_WITH_SAME_RESULT)
-            || ends_with_cycle(&self.calls_only, REPEATS_CALL_ONLY);
+            || ends_with_cycle(&self.calls_only, REPEATS_CALL_ONLY)
+            || self.consecutive_parse_failures >= REPEATS_WITH_SAME_RESULT;
         if !looping {
             return ToolLoopVerdict::Progressing;
         }
@@ -79,6 +96,7 @@ impl ToolLoopDetector {
         self.nudged = true;
         self.with_results.clear();
         self.calls_only.clear();
+        self.consecutive_parse_failures = 0;
         ToolLoopVerdict::Nudge
     }
 }

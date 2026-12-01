@@ -7,7 +7,7 @@ use crate::gateway::agent::loop_guard::{
     TOOL_LOOP_NUDGE,
 };
 use crate::gateway::agent::messages::{history_to_agent_messages, AgentMessage};
-use crate::gateway::agent::permission::{approval_key, ApprovalRegistry};
+use crate::gateway::agent::permission::{approval_key, ApprovalRegistry, ApprovalRuleMeta, ApprovalScope};
 use crate::gateway::agent::context_budget::{compact_to_budget, estimate_messages, estimate_tokens, ContextBudget, RunProgress};
 use crate::gateway::agent::delivery_check::{DeliveryCheck, DeliveryReminder};
 use crate::gateway::agent::run_records::RunEndStatus;
@@ -56,6 +56,8 @@ pub struct AgentLoopConfig {
     pub execution_mode: AgentExecutionMode,
     /// 运行编号：审批编号以它为前缀，只对所属运行有效；缺省时取检查点的运行编号
     pub run_id: Option<String>,
+    /// 所属会话编号：用于隔离纯内存的本会话授权，缺省时归入进程级默认会话桶
+    pub conversation_id: Option<String>,
     /// 运行内的受管命令表，供查询与单独停止；缺省时命令不登记
     pub processes: Option<Arc<ProcessTable>>,
     /// 工作区写入锁：同一项目中的运行轮流执行有副作用的工具
@@ -77,6 +79,7 @@ impl Default for AgentLoopConfig {
             permission_timeout_secs: 300,
             execution_mode: AgentExecutionMode::Confirm,
             run_id: None,
+            conversation_id: None,
             processes: None,
             workspace_lock: None,
             ledger: None,
@@ -97,12 +100,32 @@ pub struct TurnOutcome {
     pub native: Vec<serde_json::Value>,
 }
 
+/// 携带工具参数解析错误索引的执行结果，防止非法 JSON 静默变成 `{}` 后触达实际工具执行器
+pub struct CheckedTurnOutcome {
+    pub outcome: TurnOutcome,
+    pub tool_errors: std::collections::HashMap<usize, String>,
+}
+
 pub trait TurnExecutor: Send + Sync {
     fn execute(
         &self,
         messages: &[AgentMessage],
         sink: &EventSink,
     ) -> futures::future::BoxFuture<'_, Result<TurnOutcome, String>>;
+
+    fn execute_checked(
+        &self,
+        messages: &[AgentMessage],
+        sink: &EventSink,
+    ) -> futures::future::BoxFuture<'_, Result<CheckedTurnOutcome, String>> {
+        let fut = self.execute(messages, sink);
+        Box::pin(async move {
+            Ok(CheckedTurnOutcome {
+                outcome: fut.await?,
+                tool_errors: std::collections::HashMap::new(),
+            })
+        })
+    }
 
     /// 以独立的系统提示词与工具集派生同一模型通道的执行器，供子 Agent 使用；不支持时返回 None
     fn fork(&self, _system_prompt: String, _tools_schema: Vec<serde_json::Value>) -> Option<Box<dyn TurnExecutor>> {
@@ -351,11 +374,11 @@ pub async fn run_agent_loop_ext(
         }
         // 用户停止时丢弃进行中的上游请求 Future 即断开 HTTP 连接，厂商随之停止生成与计费，
         // 而不是等这一轮（可能是长时间思考或数万 token 的输出）完整跑完
-        let outcome = tokio::select! {
-            outcome = executor.execute(&messages, sink) => outcome,
+        let checked = tokio::select! {
+            outcome = executor.execute_checked(&messages, sink) => outcome,
             _ = wait_cancelled(cancelled) => return cancelled_outcome(),
         };
-        let outcome = match outcome {
+        let CheckedTurnOutcome { outcome, tool_errors } = match checked {
             Err(error) if error == REPETITION_LOOP_DETECTED => return Ok(LoopOutcome::LoopDetected { usage }),
             Err(error) if error == OUTPUT_TRUNCATED => return Ok(LoopOutcome::Truncated { usage }),
             other => other?,
@@ -435,11 +458,19 @@ pub async fn run_agent_loop_ext(
             });
         };
         let calls = &outcome.tool_calls;
+        let mut turn_parse_errors = 0usize;
         let mut index = 0;
         while index < calls.len() {
             if cancelled.load(Ordering::Relaxed) { return cancelled_outcome(); }
-            // 连续的免审批只读调用互不依赖，整段并发执行，结果仍按调用顺序回填
-            let concurrent = calls[index..].iter().take_while(|call| runs_concurrently(call, workspace_root)).count();
+            // 连续的免审批只读调用互不依赖，整段并发执行，结果仍按调用顺序回填；参数校验失败的调用不参与并发执行
+            let concurrent = calls[index..]
+                .iter()
+                .enumerate()
+                .take_while(|(offset, call)| {
+                    !tool_errors.contains_key(&(index + offset))
+                        && runs_concurrently(call, workspace_root)
+                })
+                .count();
             if concurrent > 1 {
                 let batch = &calls[index..index + concurrent];
                 index += concurrent;
@@ -461,13 +492,24 @@ pub async fn run_agent_loop_ext(
                 }
                 continue;
             }
-            let call = &calls[index];
+            let call_index = index;
+            let call = &calls[call_index];
             index += 1;
             sink(LoopEmit::Event(ClientStreamEvent::ToolCall {
                 id: call.id.clone(),
                 name: call.name.clone(),
                 arguments: call.arguments.clone(),
             }));
+
+            if let Some(parse_error) = tool_errors.get(&call_index) {
+                turn_parse_errors += 1;
+                let feedback = format!(
+                    "工具 '{}' 的参数 JSON 校验失败，未执行该工具。请检查并输出合法的 JSON 对象参数后重试。（{}）",
+                    call.name, parse_error
+                );
+                record_result(call, feedback, true, 0, None);
+                continue;
+            }
 
             // 无项目的无效路径不进入批准等待；执行边界仍会重新校验实际路径。
             let path_arg = call.arguments.get("path").and_then(|value| value.as_str());
@@ -481,76 +523,91 @@ pub async fn run_agent_loop_ext(
                 None
             };
             let mut approval_timed_out = false;
+            let mut key_error: Option<String> = None;
             let approved = match tool_risk(&call.name) {
                 _ if path_error.is_some() => false,
                 Some(ToolRisk::Read) if !external_read => true,
                 None => true,
                 Some(ToolRisk::Write) if config.execution_mode == AgentExecutionMode::Readonly => false,
                 _ if config.execution_mode == AgentExecutionMode::FullAuto => true,
-                _ => {
-                    let key = approval_key(&call.name, &call.arguments, workspace_root)?;
-                    if gate.is_allowed(&key) {
-                        true
-                    } else {
-                        let request_id = approval_request_id(&run_id, &call.id);
-                        let mut rx = gate.register(&request_id);
-                        sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
-                            request_id: request_id.clone(),
-                            tool_name: call.name.clone(),
-                            arguments: call.arguments.clone(),
-                            call_id: call.id.clone(),
-                        }));
-                        let deadline = Instant::now() + Duration::from_secs(config.permission_timeout_secs);
-                        let mut last_ping = Instant::now();
-                        let decision = loop {
-                            let remaining = deadline.saturating_duration_since(Instant::now());
-                            if remaining.is_zero() {
-                                break None;
-                            }
-                            tokio::select! {
-                                decided = &mut rx => break decided.ok(),
-                                _ = tokio::time::sleep(remaining) => break None,
-                                _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                                    if cancelled.load(Ordering::Relaxed) {
-                                        gate.cancel(&request_id);
-                                        return cancelled_outcome();
+                _ => match approval_key(&call.name, &call.arguments, workspace_root) {
+                    Err(error) => {
+                        key_error = Some(error);
+                        false
+                    }
+                    Ok(key) => {
+                        if gate.is_allowed_for(config.conversation_id.as_deref(), &key) {
+                            true
+                        } else {
+                            let request_id = approval_request_id(&run_id, &call.id);
+                            let mut rx = gate.register(&request_id);
+                            sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
+                                request_id: request_id.clone(),
+                                tool_name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                                call_id: call.id.clone(),
+                            }));
+                            let deadline = Instant::now() + Duration::from_secs(config.permission_timeout_secs);
+                            let mut last_ping = Instant::now();
+                            let decision = loop {
+                                let remaining = deadline.saturating_duration_since(Instant::now());
+                                if remaining.is_zero() {
+                                    break None;
+                                }
+                                tokio::select! {
+                                    decided = &mut rx => break decided.ok(),
+                                    _ = tokio::time::sleep(remaining) => break None,
+                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                                        if cancelled.load(Ordering::Relaxed) {
+                                            gate.cancel(&request_id);
+                                            return cancelled_outcome();
+                                        }
+                                        if last_ping.elapsed() >= Duration::from_secs(5) {
+                                            sink(LoopEmit::Ping);
+                                            last_ping = Instant::now();
+                                        }
                                     }
-                                    if last_ping.elapsed() >= Duration::from_secs(5) {
-                                        sink(LoopEmit::Ping);
-                                        last_ping = Instant::now();
+                                }
+                            };
+                            let approved = decision.as_ref().map(|d| d.approved).unwrap_or(false);
+                            gate.cancel(&request_id);
+                            // 审批期间运行被取消：即使批准与取消几乎同时到达，也不执行
+                            if cancelled.load(Ordering::Relaxed) {
+                                return cancelled_outcome();
+                            }
+                            let reason = match decision {
+                                None => PermissionOutcome::Timeout,
+                                Some(d) if d.approved => PermissionOutcome::Approved,
+                                Some(_) => PermissionOutcome::Denied,
+                            };
+                            if reason == PermissionOutcome::Timeout {
+                                approval_timed_out = true;
+                            }
+                            sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
+                                request_id,
+                                approved,
+                                reason,
+                            }));
+                            if approved {
+                                if let Some(d) = decision {
+                                    match d.scope {
+                                        ApprovalScope::Once => {}
+                                        ApprovalScope::Session => {
+                                            if let Err(error) = gate.remember_session(config.conversation_id.as_deref(), &key) {
+                                                tracing::warn!("会话授权记录失败，本次调用仍按单次批准执行: {}", error);
+                                            }
+                                        }
+                                        ApprovalScope::Persistent => {
+                                            let meta = ApprovalRuleMeta::from_tool(&call.name, &call.arguments, workspace_root);
+                                            if let Err(error) = gate.remember_persistent(key, Some(meta)) {
+                                                tracing::warn!("长期授权保存失败，本次调用仍按单次批准执行: {}", error);
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        };
-                        let approved = decision.as_ref().map(|d| d.approved).unwrap_or(false);
-                        gate.cancel(&request_id);
-                        // 审批期间运行被取消：即使批准与取消几乎同时到达，也不执行
-                        if cancelled.load(Ordering::Relaxed) {
-                            return cancelled_outcome();
+                            approved
                         }
-                        let reason = match decision {
-                            None => PermissionOutcome::Timeout,
-                            Some(d) if d.approved => PermissionOutcome::Approved,
-                            Some(_) => PermissionOutcome::Denied,
-                        };
-                        if reason == PermissionOutcome::Timeout {
-                            approval_timed_out = true;
-                        }
-                        sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
-                            request_id,
-                            approved,
-                            reason,
-                        }));
-                        if approved {
-                            if let Some(d) = decision {
-                                if d.session_scope {
-                                    if let Err(error) = gate.remember(key) {
-                                        tracing::warn!("长期授权保存失败，本次调用仍按单次批准执行: {}", error);
-                                    }
-                                }
-                            }
-                        }
-                        approved
                     }
                 }
             };
@@ -682,7 +739,7 @@ pub async fn run_agent_loop_ext(
                     }
                 }
             } else {
-                (if let Some(error) = path_error.as_deref() {
+                (if let Some(error) = path_error.as_deref().or(key_error.as_deref()) {
                     error.to_string()
                 } else if config.execution_mode == AgentExecutionMode::Readonly && tool_risk(&call.name) == Some(ToolRisk::Write) {
                     "当前为只读模式，该操作不会执行。请用户显式切换执行模式后再操作。".to_string()
@@ -710,7 +767,7 @@ pub async fn run_agent_loop_ext(
             attach_screenshot(&mut messages, image);
         }
 
-        match loop_detector.record(&outcome.tool_calls, &turn_outputs) {
+        match loop_detector.record_turn(&outcome.tool_calls, &turn_outputs, turn_parse_errors) {
             ToolLoopVerdict::Progressing => {}
             ToolLoopVerdict::Nudge => {
                 // 提醒附在工具结果末尾而不是另起一条用户消息，各家协议的消息交替约束都不受影响
@@ -832,6 +889,15 @@ impl TurnExecutor for HttpTurnExecutor {
         messages: &[AgentMessage],
         sink: &EventSink,
     ) -> futures::future::BoxFuture<'_, Result<TurnOutcome, String>> {
+        let fut = self.execute_checked(messages, sink);
+        Box::pin(async move { Ok(fut.await?.outcome) })
+    }
+
+    fn execute_checked(
+        &self,
+        messages: &[AgentMessage],
+        sink: &EventSink,
+    ) -> futures::future::BoxFuture<'_, Result<CheckedTurnOutcome, String>> {
         let client = self.client.clone();
         let fallback_client = self.fallback_client.clone();
         let provider_id = self.provider_id;
@@ -1066,8 +1132,19 @@ impl TurnExecutor for HttpTurnExecutor {
                 if truncated {
                     return Err(OUTPUT_TRUNCATED.to_string());
                 }
-                let (native, tool_calls) = native.finish(agg)?;
-                return Ok(TurnOutcome { text: full_text, reasoning, tool_calls, usage, native });
+                let (native, collected_calls) = native.finish(agg)?;
+                let mut tool_calls = Vec::with_capacity(collected_calls.len());
+                let mut tool_errors = std::collections::HashMap::new();
+                for (idx, item) in collected_calls.into_iter().enumerate() {
+                    tool_calls.push(item.call);
+                    if let Some(error) = item.parse_error {
+                        tool_errors.insert(idx, error);
+                    }
+                }
+                return Ok(CheckedTurnOutcome {
+                    outcome: TurnOutcome { text: full_text, reasoning, tool_calls, usage, native },
+                    tool_errors,
+                });
             }
         })
     }
@@ -1184,7 +1261,7 @@ impl NativeTurnCollector {
     fn finish(
         self,
         agg: crate::gateway::agent::stream_agg::ToolCallAggregator,
-    ) -> Result<(Vec<serde_json::Value>, Vec<ToolInvocation>), String> {
+    ) -> Result<(Vec<serde_json::Value>, Vec<crate::gateway::agent::stream_agg::CollectedToolCall>), String> {
         match self {
             Self::None => Ok((Vec::new(), agg.finish())),
             Self::Anthropic(collector) => Ok(collector.finish()),
@@ -1358,6 +1435,7 @@ pub fn run_agent_chat_stream(
             permission_timeout_secs: 300,
             execution_mode,
             run_id: Some(run_id.clone()),
+            conversation_id: run_info.conversation_id.clone(),
             processes: Some(Arc::clone(&run_handle.control().processes)),
             workspace_lock: root.as_deref().map(|root| workspace_manager.write_lock(root)),
             ledger,

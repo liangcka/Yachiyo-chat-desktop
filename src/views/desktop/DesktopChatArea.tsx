@@ -523,8 +523,8 @@ export function DesktopChatArea({
           argumentsJson={pendingPermission.argumentsJson}
           toolName={pendingPermission.toolName}
           locale={controller.locale}
-          onApprove={(sessionScope) => {
-            return controller.approvePermission(pendingPermission.requestId, true, sessionScope);
+          onApprove={(sessionScope, scope) => {
+            return controller.approvePermission(pendingPermission.requestId, true, scope ?? sessionScope);
           }}
           onDeny={() => {
             return controller.approvePermission(pendingPermission.requestId, false);

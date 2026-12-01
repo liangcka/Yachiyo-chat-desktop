@@ -157,9 +157,26 @@ describe("取消与命令执行状态", () => {
     await act(async () => { expect(await result.current.approvePermission("run-2-t1", true)).toBe(true); });
     expect(client.submitAgentApproval).toHaveBeenCalledWith({ runId: "run-2", requestId: "run-2-t1", approved: true });
 
+    await act(async () => { expect(await result.current.approvePermission("run-2-t1", true, "session")).toBe(true); });
+    expect(client.submitAgentApproval).toHaveBeenLastCalledWith({
+      runId: "run-2",
+      requestId: "run-2-t1",
+      approved: true,
+      sessionScope: true,
+      decision: "session",
+    });
+
+    await act(async () => { expect(await result.current.approvePermission("run-2-t1", true, "always")).toBe(true); });
+    expect(client.submitAgentApproval).toHaveBeenLastCalledWith({
+      runId: "run-2",
+      requestId: "run-2-t1",
+      approved: true,
+      decision: "always",
+    });
+
     await act(async () => { await result.current.stop(); await sending; });
     await act(async () => { expect(await result.current.approvePermission("run-2-t1", true)).toBe(false); });
-    expect(client.submitAgentApproval).toHaveBeenCalledTimes(1);
+    expect(client.submitAgentApproval).toHaveBeenCalledTimes(3);
   });
 
   it("命令增量输出只保留末尾，结果到达后以结构化记录取代", async () => {
