@@ -216,9 +216,7 @@ impl KeyStore {
     fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         #[cfg(target_os = "windows")]
         {
-            let mut output = DPAPI_MAGIC.to_vec();
-            output.extend(dpapi::protect(plaintext)?);
-            Ok(output)
+            seal_local_blob(plaintext)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -236,27 +234,58 @@ impl KeyStore {
 
     #[cfg_attr(target_os = "windows", allow(dead_code))]
     fn seal_legacy(&self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
-        let mut nonce_bytes = [0u8; NONCE_SIZE];
-        rand::thread_rng().fill_bytes(&mut nonce_bytes);
-        let nonce = Nonce::from_slice(&nonce_bytes);
-
-        let cipher = Aes256Gcm::new_from_slice(&self.key).map_err(|e| e.to_string())?;
-        let ciphertext = cipher.encrypt(nonce, plaintext).map_err(|e| e.to_string())?;
-
-        let mut output = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
-        output.extend_from_slice(&nonce_bytes);
-        output.extend_from_slice(&ciphertext);
-        Ok(output)
+        seal_with_key(&self.key, plaintext)
     }
 
     fn open_legacy(&self, bytes: &[u8]) -> Option<Vec<u8>> {
-        if bytes.len() < NONCE_SIZE {
-            return None;
-        }
-        let (nonce_bytes, ciphertext) = bytes.split_at(NONCE_SIZE);
-        let cipher = Aes256Gcm::new_from_slice(&self.key).ok()?;
-        cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext).ok()
+        open_with_key(&self.key, bytes)
     }
+}
+
+fn seal_with_key(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    let mut nonce_bytes = [0u8; NONCE_SIZE];
+    rand::thread_rng().fill_bytes(&mut nonce_bytes);
+    let nonce = Nonce::from_slice(&nonce_bytes);
+
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|e| e.to_string())?;
+    let ciphertext = cipher.encrypt(nonce, plaintext).map_err(|e| e.to_string())?;
+
+    let mut output = Vec::with_capacity(NONCE_SIZE + ciphertext.len());
+    output.extend_from_slice(&nonce_bytes);
+    output.extend_from_slice(&ciphertext);
+    Ok(output)
+}
+
+fn open_with_key(key: &[u8; 32], bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.len() < NONCE_SIZE {
+        return None;
+    }
+    let (nonce_bytes, ciphertext) = bytes.split_at(NONCE_SIZE);
+    let cipher = Aes256Gcm::new_from_slice(key).ok()?;
+    cipher.decrypt(Nonce::from_slice(nonce_bytes), ciphertext).ok()
+}
+
+/// 按当前系统用户（Windows DPAPI）或机器派生密钥密封本地敏感字节块
+pub(crate) fn seal_local_blob(plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut output = DPAPI_MAGIC.to_vec();
+        output.extend(dpapi::protect(plaintext)?);
+        Ok(output)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        seal_with_key(&derive_machine_key(), plaintext)
+    }
+}
+
+/// 解封由 `seal_local_blob` 生成的本地密文块
+pub(crate) fn open_local_blob(bytes: &[u8]) -> Option<Vec<u8>> {
+    #[cfg(target_os = "windows")]
+    if let Some(blob) = bytes.strip_prefix(DPAPI_MAGIC.as_slice()) {
+        return dpapi::unprotect(blob).ok();
+    }
+    open_with_key(&derive_machine_key(), bytes)
 }
 
 /// Windows 密文文件头，其后为 DPAPI 输出；无此文件头的文件按旧版 AES-GCM 格式解析

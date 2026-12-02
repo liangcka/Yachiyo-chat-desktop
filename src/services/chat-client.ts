@@ -657,12 +657,15 @@ export async function resumeAgentRun(runId: string, afterSeq: number, options: S
   return { kind: "resumed", result: await readEventStream(response, { ...options, afterSeq }) };
 }
 
+export type AgentApprovalDecision = "once" | "session" | "always" | "deny";
+
 /** 桌面端 Agent 权限批准回传（与 /api/chat 同 origin 路由规则）；只对仍在执行的所属运行有效 */
 export async function submitAgentApproval(payload: {
   runId: string;
   requestId: string;
   approved: boolean;
   sessionScope?: boolean;
+  decision?: AgentApprovalDecision;
 }): Promise<boolean> {
   try {
     const res = await apiFetch("/api/agent/approval", {

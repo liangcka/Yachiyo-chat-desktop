@@ -1,4 +1,7 @@
 use crate::gateway::agent::messages::AgentMessage;
+use crate::gateway::agent::stream_agg::{
+    parse_tool_arguments, validate_tool_arguments_value, CollectedToolCall,
+};
 use crate::gateway::prompt::build_system_prompt;
 use crate::types::{ChatLocale, ClientChatRequest, ClientHistoryMessage, ExtractedDelta, TokenUsage, ToolInvocation};
 use serde_json::json;
@@ -321,11 +324,34 @@ pub fn build_anthropic_agent_body(
 pub struct AnthropicTurnCollector {
     blocks: Vec<(usize, serde_json::Value)>,
     partial_json: std::collections::HashMap<usize, String>,
+    input_errors: std::collections::HashMap<usize, String>,
 }
 
 impl AnthropicTurnCollector {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    fn finalize_tool_input(&mut self, index: usize) {
+        let Some(raw) = self.partial_json.remove(&index) else {
+            return;
+        };
+        let Some((_, block)) = self.blocks.iter_mut().find(|(i, _)| *i == index) else {
+            return;
+        };
+        match parse_tool_arguments(&raw) {
+            Ok(val) => {
+                block["input"] = val;
+                self.input_errors.remove(&index);
+            }
+            Err(error) => {
+                self.input_errors.insert(index, error);
+                // 原生消息块在后续回传给 Anthropic API 时要求 tool_use.input 必须为 object
+                if !block.get("input").is_some_and(serde_json::Value::is_object) {
+                    block["input"] = json!({});
+                }
+            }
+        }
     }
 
     pub fn push(&mut self, data: &str) {
@@ -338,6 +364,7 @@ impl AnthropicTurnCollector {
                     // 拒答回退边界之前的思考块与工具调用不得回传，文本块作为续写上下文保留
                     self.blocks.retain(|(_, b)| b.get("type").and_then(|v| v.as_str()) == Some("text"));
                     self.partial_json.clear();
+                    self.input_errors.clear();
                     return;
                 }
                 self.blocks.push((index, block.clone()));
@@ -370,38 +397,61 @@ impl AnthropicTurnCollector {
                 }
             }
             Some("content_block_stop") => {
-                if let Some(raw) = self.partial_json.remove(&index) {
-                    if let Some((_, block)) = self.blocks.iter_mut().find(|(i, _)| *i == index) {
-                        block["input"] = serde_json::from_str(&raw).unwrap_or(json!({}));
-                    }
-                }
+                self.finalize_tool_input(index);
             }
             _ => {}
         }
     }
 
-    /// 收尾：返回可回传的内容块（上游拒绝空文本块，一并剔除）与其中的工具调用
-    pub fn finish(self) -> (Vec<serde_json::Value>, Vec<ToolInvocation>) {
-        let blocks: Vec<serde_json::Value> = self
+    /// 收尾：返回可回传的内容块（上游拒绝空文本块，一并剔除）与严格校验后的工具调用
+    pub fn finish(mut self) -> (Vec<serde_json::Value>, Vec<CollectedToolCall>) {
+        // 断流或缺失 content_block_stop 时仍需收敛未结束的 partial_json，避免漏检残缺 JSON
+        let pending_indices: Vec<usize> = self.partial_json.keys().copied().collect();
+        for index in pending_indices {
+            self.finalize_tool_input(index);
+        }
+
+        let mut indexed_blocks: Vec<(usize, serde_json::Value)> = self
             .blocks
             .into_iter()
-            .map(|(_, block)| block)
-            .filter(|block| {
+            .filter(|(_, block)| {
                 block.get("type").and_then(|v| v.as_str()) != Some("text")
                     || block.get("text").and_then(|v| v.as_str()).is_some_and(|t| !t.is_empty())
             })
             .collect();
-        let tool_calls = blocks
-            .iter()
-            .filter(|block| block.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
-            .filter_map(|block| {
-                Some(ToolInvocation {
-                    id: block.get("id")?.as_str()?.to_string(),
-                    name: block.get("name")?.as_str()?.to_string(),
-                    arguments: block.get("input").cloned().unwrap_or(json!({})),
-                })
-            })
-            .collect();
+
+        let mut tool_calls = Vec::new();
+        for (index, block) in &mut indexed_blocks {
+            if block.get("type").and_then(|v| v.as_str()) != Some("tool_use") {
+                continue;
+            }
+            let Some(id) = block.get("id").and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            let Some(name) = block.get("name").and_then(|v| v.as_str()).map(str::to_string) else {
+                continue;
+            };
+            let (arguments, parse_error) = if let Some(error) = self.input_errors.remove(index) {
+                (json!({}), Some(error))
+            } else {
+                match block.get("input").cloned() {
+                    None => (json!({}), None),
+                    Some(raw_input) => match validate_tool_arguments_value(raw_input) {
+                        Ok(val) => (val, None),
+                        Err(error) => {
+                            block["input"] = json!({});
+                            (json!({}), Some(error))
+                        }
+                    },
+                }
+            };
+            tool_calls.push(CollectedToolCall {
+                call: ToolInvocation { id, name, arguments },
+                parse_error,
+            });
+        }
+
+        let blocks = indexed_blocks.into_iter().map(|(_, block)| block).collect();
         (blocks, tool_calls)
     }
 }

@@ -22,9 +22,56 @@ pub fn is_dangerous_command(command: &str) -> bool {
     let tokens: Vec<&str> = normalized.split(' ').collect();
 
     has_indirect_execution(&tokens, &normalized)
+        || has_sensitive_path_access(&tokens, &normalized)
         || has_destructive_delete(&tokens)
         || has_root_overwrite(&tokens)
         || has_host_level_destruction(&tokens)
+}
+
+/// 敏感凭据与恢复元数据路径保护：拦截命令串直接访问 `.yachiyo/checkpoints`、`keys.enc`、
+/// `agent-approvals.json` 及 `~/.ssh` 密钥目录，避免绕过文件工具边界读写私密数据。
+fn has_sensitive_path_access(tokens: &[&str], normalized: &str) -> bool {
+    let unified = normalized.replace('\\', "/");
+    if unified.contains(".yachiyo/checkpoints") {
+        return true;
+    }
+
+    // 检查各路径片段或绝对目录匹配
+    let sensitive_dirs: Vec<String> = [
+        Some(crate::crypto::keys::dirs_storage_path()),
+        Some(crate::gateway::agent::checkpoint::default_storage_base()),
+        dirs::home_dir().map(|h| h.join(".ssh")),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|p| dunce::simplified(&p).to_string_lossy().replace('\\', "/").to_lowercase())
+    .filter(|s| !s.is_empty())
+    .collect();
+
+    for raw_token in tokens {
+        for token in raw_token.split(['=', '<', '>']).filter(|s| !s.is_empty()) {
+            let t = token.replace('\\', "/");
+            let trimmed = t.trim_end_matches('/');
+            // 检查文件名或目录段
+            let file_name = trimmed.rsplit('/').next().unwrap_or(trimmed);
+            if matches!(file_name, "keys.enc" | "keys.dat" | "agent-approvals.json") {
+                return true;
+            }
+            // `.ssh` 目录及内部文件（如 ~/.ssh、$HOME/.ssh/id_rsa、%USERPROFILE%\.ssh、C:\Users\x\.ssh）
+            if trimmed == ".ssh"
+                || trimmed.ends_with("/.ssh")
+                || trimmed.contains("/.ssh/")
+                || trimmed.starts_with(".ssh/")
+            {
+                return true;
+            }
+            if sensitive_dirs.iter().any(|dir| trimmed == dir || trimmed.starts_with(&format!("{dir}/"))) {
+                return true;
+            }
+        }
+    }
+
+    false
 }
 
 /// 归一化：小写、剥离引号字符、把 shell 与 PowerShell 的结构标点视作分隔符并折叠连续空白。

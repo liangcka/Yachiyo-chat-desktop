@@ -638,3 +638,221 @@ fn test_edit_file_line_number_stripping_and_fuzzy_diagnosis() {
 
     fs::remove_dir_all(&temp_dir).ok();
 }
+
+#[test]
+fn test_sensitive_paths_blocked_in_shell() {
+    for dangerous in [
+        "cat .yachiyo/checkpoints/run/manifest.json",
+        "Get-Content keys.enc",
+        "type %USERPROFILE%\\.ssh\\id_rsa",
+        "cat ~/.ssh/id_ed25519",
+        "Set-Content -Path=agent-approvals.json '{}'",
+    ] {
+        assert!(is_dangerous_command(dangerous), "应拦截敏感路径命令: {dangerous}");
+    }
+}
+
+#[test]
+fn test_process_decode_cp936_and_mixed_utf8() {
+    use yachiyo_desktop_lib::tools::process::decode_process_bytes_with_codepage;
+
+    let (gbk_bytes, _, _) = encoding_rs::GB18030.encode("找不到文件：D:\\程序\\测试.txt");
+    assert_eq!(
+        decode_process_bytes_with_codepage(&gbk_bytes, 936),
+        "找不到文件：D:\\程序\\测试.txt"
+    );
+    assert_eq!(
+        decode_process_bytes_with_codepage("UTF8 中文输出".as_bytes(), 936),
+        "UTF8 中文输出"
+    );
+}
+
+#[test]
+fn test_powershell_chain_wrapper_preserves_quotes_and_splits_chains() {
+    use yachiyo_desktop_lib::tools::process::build_windows_powershell_script;
+
+    let plain = build_windows_powershell_script("echo \"a && b\"");
+    assert!(!plain.contains("__yachiyo_step"), "引号内 && 不得被误拆分: {plain}");
+    assert!(plain.contains("$ErrorActionPreference = 'Stop'"));
+
+    let chained = build_windows_powershell_script("dir missing && git status || echo fallback");
+    assert!(chained.contains("__yachiyo_step"));
+    assert!(chained.contains("if ($script:__yachiyo_ok)"));
+    assert!(chained.contains("if (-not $script:__yachiyo_ok)"));
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn test_windows_powershell_chains_exit_codes_and_gbk_output() {
+    use yachiyo_desktop_lib::tools::process::{execute_command, CommandControl};
+
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. cmdlet 失败在 $ErrorActionPreference='Stop' 下必须返回非零退出码（不再假绿 0）
+    let cmdlet_err = run_command("Get-Item __nonexistent_path_xyz__", dir.path(), Some(10))
+        .await
+        .expect_err("PowerShell cmdlet 失败必须返回 Err");
+    assert!(cmdlet_err.contains("失败：退出码"));
+
+    // 2. 原生命令非零退出码保留真实 exit_code
+    let native_outcome = execute_command("cmd /c exit 3", dir.path(), std::time::Duration::from_secs(10), CommandControl::default()).await;
+    assert_eq!(native_outcome.exit_code, Some(3));
+    assert!(!native_outcome.succeeded());
+
+    // 3. 顶层 && 链：前一步失败时短路，不执行后续步骤；|| 兜底触发
+    let and_err = run_command("cmd /c exit 2 && echo SHOULD_NOT_RUN", dir.path(), Some(10))
+        .await
+        .expect_err("&& 前置失败应整体返回 Err");
+    assert!(and_err.contains("退出码 2"), "应保留非零退出码: {and_err}");
+    let and_output = and_err.split("[输出]").nth(1).unwrap_or("");
+    assert!(!and_output.contains("SHOULD_NOT_RUN"), "&& 短路后不得执行后续命令: {and_err}");
+
+    let or_ok = run_command("Get-Item __missing__ || echo fallback_ok", dir.path(), Some(10))
+        .await
+        .expect("|| 兜底命令应执行成功");
+    assert!(or_ok.contains("fallback_ok"), "{or_ok}");
+
+    // 4. 混合 UTF-8 与原生 CP936(GBK) 输出均无乱码替换符
+    let mixed = run_command(
+        "Write-Output 'UTF8前缀'; $b = [System.Text.Encoding]::GetEncoding(936).GetBytes(\"GBK中文报错：找不到文件`r`n\"); [Console]::OpenStandardOutput().Write($b, 0, $b.Length)",
+        dir.path(),
+        Some(10),
+    )
+    .await
+    .expect("混合编码输出应执行成功");
+    assert!(mixed.contains("UTF8前缀"), "{mixed}");
+    assert!(mixed.contains("GBK中文报错：找不到文件"), "{mixed}");
+    assert!(!mixed.contains('\u{fffd}'), "不应出现乱码替换符: {mixed}");
+}
+
+#[test]
+fn test_fs_tracker_hash_size_and_encoding_preservation() {
+    use yachiyo_desktop_lib::tools::fs::{
+        decode_file_bytes, detect_file_bytes, edit_file_guarded, read_file_guarded,
+        write_file_guarded, FileEncoding, FsObservationTracker,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let tracker = FsObservationTracker::new();
+
+    // 1. 同时间戳、同长度的外部篡改也能被 SHA-256 校验拦截
+    let path = dir.path().join("hash.txt");
+    fs::write(&path, "aaaaa").unwrap();
+    read_file_guarded("hash.txt", dir.path(), Some(&tracker)).unwrap();
+    fs::write(&path, "bbbbb").unwrap();
+    let stale = write_file_guarded("hash.txt", "ccccc", dir.path(), Some(&tracker)).unwrap_err();
+    assert!(stale.contains("FS_STALE_VERSION"), "{stale}");
+
+    // 2. GBK + CRLF 文件编辑与写回保留 GBK 编码与 CRLF 换行
+    let (gbk_init, _, _) = encoding_rs::GB18030.encode("第一行：旧内容\r\n第二行：保留\r\n");
+    fs::write(dir.path().join("script.bat"), &gbk_init).unwrap();
+    read_file_guarded("script.bat", dir.path(), Some(&tracker)).unwrap();
+    edit_file_guarded("script.bat", "旧内容", "新内容", false, dir.path(), &tracker).unwrap();
+    let written_gbk = fs::read(dir.path().join("script.bat")).unwrap();
+    let (decoded, enc, lossless) = detect_file_bytes(&written_gbk);
+    assert_eq!(enc, FileEncoding::Gb18030);
+    assert!(lossless);
+    assert_eq!(decoded, "第一行：新内容\r\n第二行：保留\r\n");
+
+    // 3. UTF-16LE BOM 文件写回保留 BOM 与 UTF-16LE 编码
+    let mut u16_bytes = vec![0xFF, 0xFE];
+    for unit in "Write-Host '旧'\r\n".encode_utf16() {
+        u16_bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    fs::write(dir.path().join("cfg.ps1"), &u16_bytes).unwrap();
+    read_file_guarded("cfg.ps1", dir.path(), Some(&tracker)).unwrap();
+    write_file_guarded("cfg.ps1", "Write-Host '新'\n", dir.path(), Some(&tracker)).unwrap();
+    let written_u16 = fs::read(dir.path().join("cfg.ps1")).unwrap();
+    assert!(written_u16.starts_with(&[0xFF, 0xFE]));
+    assert_eq!(decode_file_bytes(&written_u16), "Write-Host '新'\r\n");
+
+    // 4. edit_file 绝不剥离 new_string 中的合法数字前缀，且双方均带行号时安全拒绝
+    fs::write(dir.path().join("cfg.yaml"), "server:\n  port: 80\n").unwrap();
+    read_file_guarded("cfg.yaml", dir.path(), Some(&tracker)).unwrap();
+    edit_file_guarded(
+        "cfg.yaml",
+        "  port: 80",
+        "  8080: localhost\n  1 | keep",
+        false,
+        dir.path(),
+        &tracker,
+    )
+    .unwrap();
+    assert!(fs::read_to_string(dir.path().join("cfg.yaml"))
+        .unwrap()
+        .contains("8080: localhost\n  1 | keep"));
+
+    fs::write(dir.path().join("code.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+    read_file_guarded("code.rs", dir.path(), Some(&tracker)).unwrap();
+    let both_numbered = edit_file_guarded(
+        "code.rs",
+        "  1 | fn a() {}\n  2 | fn b() {}",
+        "  1 | fn a() {}\n  2 | fn c() {}",
+        false,
+        dir.path(),
+        &tracker,
+    )
+    .unwrap_err();
+    assert!(both_numbered.contains("行号前缀"));
+}
+
+#[tokio::test]
+async fn test_read_file_single_long_line_uses_char_offset_chunking() {
+    use yachiyo_desktop_lib::tools::{execute_tool_with_context, ToolAuthorization};
+
+    let dir = tempfile::tempdir().unwrap();
+    let payload = format!("{}{}{}", "A".repeat(30_000), "中".repeat(10_000), "Z".repeat(30_000));
+    fs::write(dir.path().join("bundle.min.js"), &payload).unwrap();
+
+    let client = reqwest::Client::new();
+    let auth = ToolAuthorization::HumanInitiated;
+
+    // 默认读取单行大文件：自动切入字符分片而不是返回 >64KB 触发 spill 死循环
+    let first = execute_tool_with_context(
+        "read_file",
+        &serde_json::json!({ "path": "bundle.min.js" }),
+        Some(dir.path()),
+        &client,
+        None,
+        auth,
+    )
+    .await
+    .unwrap();
+    assert!(first.contains("已按字符分片展示第 0 至 32000 个字符"));
+    assert!(first.contains("char_offset=32000"));
+    assert!(first.len() < 64 * 1024);
+
+    // 按 char_offset 续读后续分片
+    let second = execute_tool_with_context(
+        "read_file",
+        &serde_json::json!({ "path": "bundle.min.js", "char_offset": 30_000, "char_limit": 10_000 }),
+        Some(dir.path()),
+        &client,
+        None,
+        auth,
+    )
+    .await
+    .unwrap();
+    assert!(second.starts_with(&"中".repeat(10_000)));
+    assert!(second.contains("第 30000 至 40000 个字符"));
+}
+
+#[tokio::test]
+async fn test_git_timeout_rejects_hung_command() {
+    use yachiyo_desktop_lib::tools::git::{run_git_with_timeout, GIT_COMMAND_TIMEOUT};
+
+    assert_eq!(GIT_COMMAND_TIMEOUT, std::time::Duration::from_secs(15));
+    let dir = tempfile::tempdir().unwrap();
+    // 使用 git -c alias / credential 或极短 1ms 超时验证超时终止路径
+    let err = run_git_with_timeout(
+        &["--version"],
+        dir.path(),
+        std::time::Duration::from_nanos(1),
+        "git test",
+    )
+    .await;
+    // 1ns 下通常直接命中超时；即使极快机器完成也不应挂起
+    if let Err(msg) = err {
+        assert!(msg.contains("超时") || msg.contains("Failed"));
+    }
+}

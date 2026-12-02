@@ -3,10 +3,12 @@ import { Check, Copy, FileCode2, ShieldAlert, Terminal, X } from "lucide-react";
 import type { Locale } from "../../domain/chat";
 import { EditFileDiff } from "./EditFileDiff";
 
+export type PermissionApprovalScope = "once" | "session" | "always";
+
 export interface PermissionCardProps {
   toolName: string;
   argumentsJson: string;
-  onApprove: (sessionScope: boolean) => void | boolean | Promise<boolean | void>;
+  onApprove: (sessionScope: boolean, scope?: PermissionApprovalScope) => void | boolean | Promise<boolean | void>;
   onDeny: () => void | boolean | Promise<boolean | void>;
   locale?: Locale;
 }
@@ -139,12 +141,12 @@ export function PermissionCard({
     }
   }, [isJa, isSubmitting, onDeny]);
 
-  const handleApprove = useCallback(async (sessionScope: boolean) => {
+  const handleApprove = useCallback(async (sessionScope: boolean, scope?: PermissionApprovalScope) => {
     if (isSubmitting) return;
     setIsSubmitting(true);
     setErrorMessage(null);
     try {
-      const res = await onApprove(sessionScope);
+      const res = scope === undefined ? await onApprove(sessionScope) : await onApprove(sessionScope, scope);
       if (res === false) {
         setIsSubmitting(false);
         setErrorMessage(isJa ? "送信に失敗しました。もう一度お試しください" : "提交失败，请重试");
@@ -296,7 +298,7 @@ export function PermissionCard({
         </div>
       ) : null}
 
-      {/* 底部操作行：拒绝、本会话允许、允许一次 */}
+      {/* 底部操作行：拒绝、永久记住、本会话允许、允许一次 */}
       <div className="permission-card__actions">
         <button
           className="permission-card__btn permission-card__btn--deny"
@@ -311,10 +313,19 @@ export function PermissionCard({
         </button>
         <button
           className="permission-card__btn permission-card__btn--secondary"
+          onClick={() => handleApprove(false, "always")}
+          disabled={isSubmitting}
+          type="button"
+          title={isJa ? "このルールを恒久的に記憶（設定で取り消し可能）" : "永久记住此规则（跨重启生效，可在设置中撤销）"}
+        >
+          <span>{isJa ? "常に許可" : "永久记住"}</span>
+        </button>
+        <button
+          className="permission-card__btn permission-card__btn--secondary"
           onClick={() => handleApprove(true)}
           disabled={isSubmitting}
           type="button"
-          title={isJa ? "このセッション中許可" : "本会话允许"}
+          title={isJa ? "このセッション中のみ許可（メモリ保持・再起動で無効）" : "仅本会话允许（纯内存，重启后失效）"}
         >
           <span>{isJa ? "このセッション中許可" : "本会话允许"}</span>
         </button>

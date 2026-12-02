@@ -155,9 +155,10 @@ fn test_openai_tool_call_delta_extraction_and_aggregation() {
     agg.push(&delta3.tool_calls[0]);
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call-1");
-    assert_eq!(calls[0].name, "write_file");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "call-1");
+    assert_eq!(calls[0].call.name, "write_file");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 }
 
 #[test]
@@ -173,7 +174,8 @@ fn test_aggregator_assigns_id_for_gemini_calls() {
     });
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert!(!calls[0].id.is_empty());
+    assert_eq!(calls[0].parse_error, None);
+    assert!(!calls[0].call.id.is_empty());
 }
 
 #[test]
@@ -237,9 +239,10 @@ fn test_anthropic_tool_use_stream_extraction() {
     }
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "toolu_1");
-    assert_eq!(calls[0].name, "write_file");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "toolu_1");
+    assert_eq!(calls[0].call.name, "write_file");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 }
 
 #[test]
@@ -308,12 +311,12 @@ async fn test_approval_registry_flow() {
     let rx = registry.register("req-1");
     assert!(registry.resolve(
         "req-1",
-        ApprovalDecision { approved: true, session_scope: false }
+        ApprovalDecision::once(true)
     ));
     let decision = rx.await.expect("should receive decision");
     assert!(decision.approved);
-    assert!(!registry.resolve("req-1", ApprovalDecision { approved: false, session_scope: false }));
-    assert!(!registry.resolve("req-404", ApprovalDecision { approved: true, session_scope: false }));
+    assert!(!registry.resolve("req-1", ApprovalDecision::deny()));
+    assert!(!registry.resolve("req-404", ApprovalDecision::once(true)));
 }
 
 #[tokio::test]
@@ -673,7 +676,7 @@ async fn test_loop_write_permission_denied() {
     let gate_ref = Arc::clone(&gate);
     let handle = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        gate_ref.resolve("run-3-call-w", ApprovalDecision { approved: false, session_scope: false });
+        gate_ref.resolve("run-3-call-w", ApprovalDecision::deny());
     });
 
     let outcome = run_agent_loop(
@@ -727,8 +730,8 @@ async fn test_loop_remembered_file_permission_does_not_approve_other_paths() {
     let approver = tokio::spawn(async move {
         for _ in 0..2 {
             tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            gate_ref.resolve("run-4-w1", ApprovalDecision { approved: true, session_scope: true });
-            gate_ref.resolve("run-4-w2", ApprovalDecision { approved: true, session_scope: true });
+            gate_ref.resolve("run-4-w1", ApprovalDecision::session());
+            gate_ref.resolve("run-4-w2", ApprovalDecision::session());
         }
     });
 
@@ -911,9 +914,9 @@ async fn test_loop_without_workspace_plain_completion() {
 
 #[tokio::test]
 async fn test_loop_without_workspace_tool_interception() {
-    // 无工作区时，若模型尝试调用 read_file，工具应返回安全错误提示，而不是导致系统崩溃
+    // 无工作区时相对路径落在临时项目中，读取不存在的文件应安全返回工具错误，而不是导致系统崩溃
     let executor = ScriptedExecutor::new(vec![
-        read_call("call-no-ws", "package.json"),
+        read_call("call-no-ws", "yachiyo-missing/package.json"),
         TurnOutcome {
             reasoning: String::new(), native: Vec::new(),
             text: "彩叶，请先在上方打开工作区文件夹哦～".to_string(),
@@ -946,11 +949,11 @@ async fn test_loop_without_workspace_tool_interception() {
     let evs = events.lock().unwrap();
     let has_tool_err = evs.iter().any(|ev| match ev {
         ClientStreamEvent::ToolResult { is_error, output, .. } => {
-            *is_error && output.contains("当前未打开项目工作区")
+            *is_error && output.contains("package.json")
         }
         _ => false,
     });
-    assert!(has_tool_err, "无工作区时调用文件工具应安全返回未打开项目提示");
+    assert!(has_tool_err, "无工作区时读取临时项目中不存在的文件应安全返回错误");
 }
 
 #[tokio::test]
@@ -1081,8 +1084,9 @@ fn test_anthropic_turn_collector_rebuilds_blocks_and_drops_pre_fallback_reasonin
     assert_eq!(blocks[1]["text"], "我看看");
     assert_eq!(blocks[2]["input"]["path"], "a.rs");
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "toolu_1");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "toolu_1");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
 
     let mut collector = AnthropicTurnCollector::new();
     for event in [
@@ -1199,8 +1203,9 @@ fn test_openai_responses_stream_extraction_and_collection() {
     assert_eq!(usage.and_then(|u| u.total_tokens), Some(150));
     let calls = agg.finish();
     assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].id, "call_1");
-    assert_eq!(calls[0].arguments["path"], "a.rs");
+    assert_eq!(calls[0].parse_error, None);
+    assert_eq!(calls[0].call.id, "call_1");
+    assert_eq!(calls[0].call.arguments["path"], "a.rs");
     let items = collector.finish().unwrap();
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["encrypted_content"], "enc");
@@ -1743,4 +1748,344 @@ async fn test_custom_model_agent_turn_uses_selected_anthropic_format() {
     assert!(body.get("temperature").is_none());
     assert!(body.get("output_config").is_none());
     assert!(body.get("fallbacks").is_none());
+}
+
+#[test]
+fn test_malformed_tool_json_rejected_without_silent_empty_fallback() {
+    use yachiyo_desktop_lib::gateway::providers::anthropic::AnthropicTurnCollector;
+    use yachiyo_desktop_lib::types::ToolCallStreamDelta;
+
+    // 1. ToolCallAggregator 对残缺 JSON 与非对象 JSON 显式返回 parse_error
+    let mut agg = ToolCallAggregator::new();
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 0,
+        id: Some("call-bad".to_string()),
+        name: Some("write_file".to_string()),
+        arguments_fragment: Some("{\"path\":\"a.rs\"".to_string()),
+    });
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 1,
+        id: Some("call-array".to_string()),
+        name: Some("list_directory".to_string()),
+        arguments_fragment: Some("[1,2]".to_string()),
+    });
+    agg.push(&ToolCallStreamDelta::Openai {
+        index: 2,
+        id: Some("call-empty".to_string()),
+        name: Some("git_status".to_string()),
+        arguments_fragment: Some(String::new()),
+    });
+    let calls = agg.finish();
+    assert_eq!(calls.len(), 3);
+    assert!(calls[0].parse_error.is_some());
+    assert!(calls[1].parse_error.is_some());
+    assert_eq!(calls[2].parse_error, None);
+    assert_eq!(calls[2].call.arguments, serde_json::json!({}));
+
+    // 2. AnthropicTurnCollector 对断流未收到 stop 的残缺 JSON 同样显式报错，且 native 保留合法对象外壳
+    let mut collector = AnthropicTurnCollector::new();
+    collector.push(r#"{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_bad","name":"write_file","input":{}}}"#);
+    collector.push(r#"{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"path\":\"x"}}"#);
+    let (blocks, anthropic_calls) = collector.finish();
+    assert_eq!(anthropic_calls.len(), 1);
+    assert!(anthropic_calls[0].parse_error.is_some());
+    assert!(blocks[0]["input"].is_object());
+}
+
+#[tokio::test]
+async fn test_loop_returns_json_error_without_executing_and_melts_down() {
+    use yachiyo_desktop_lib::gateway::agent::runtime::CheckedTurnOutcome;
+
+    struct MalformedExecutor;
+    impl TurnExecutor for MalformedExecutor {
+        fn execute(
+            &self,
+            _: &[AgentMessage],
+            _: &yachiyo_desktop_lib::gateway::agent::runtime::EventSink,
+        ) -> futures::future::BoxFuture<'_, Result<TurnOutcome, String>> {
+            Box::pin(async { unreachable!() })
+        }
+
+        fn execute_checked(
+            &self,
+            _: &[AgentMessage],
+            _: &yachiyo_desktop_lib::gateway::agent::runtime::EventSink,
+        ) -> futures::future::BoxFuture<'_, Result<CheckedTurnOutcome, String>> {
+            Box::pin(async {
+                let mut tool_errors = std::collections::HashMap::new();
+                tool_errors.insert(0, "工具参数 JSON 解析失败: EOF".to_string());
+                Ok(CheckedTurnOutcome {
+                    outcome: TurnOutcome {
+                        text: String::new(),
+                        reasoning: String::new(),
+                        tool_calls: vec![ToolInvocation {
+                            id: "bad-write".to_string(),
+                            name: "write_file".to_string(),
+                            arguments: serde_json::json!({}),
+                        }],
+                        usage: None,
+                        native: Vec::new(),
+                    },
+                    tool_errors,
+                })
+            })
+        }
+    }
+
+    let dir = temp_workspace();
+    let (sink, events) = collector();
+    let gate = ApprovalRegistry::new();
+    let mut checkpoint = Some(checkpoint_store(dir.path(), "run-bad-json"));
+    let cancelled = AtomicBool::new(false);
+    let http = reqwest::Client::new();
+
+    let outcome = run_agent_loop(
+        vec![AgentMessage::User { text: "写文件".to_string(), image_data_url: None }],
+        get_agent_tools_schema(),
+        AgentLoopConfig { max_turns: Some(10), ..AgentLoopConfig::default() },
+        &MalformedExecutor,
+        &gate,
+        &mut checkpoint,
+        &cancelled,
+        &sink,
+        Some(dir.path()),
+        &http,
+    )
+    .await
+    .unwrap();
+
+    // 连续 3 轮触发 Nudge，再次连续 3 轮触发 LoopDetected 熔断
+    assert!(matches!(outcome, LoopOutcome::LoopDetected { .. }));
+    let all = events.lock().unwrap();
+    assert!(!all.iter().any(|ev| matches!(ev, ClientStreamEvent::PermissionRequest { .. })), "参数 JSON 失败不得触发权限弹窗");
+    assert!(all.iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, output, .. } if output.contains("参数 JSON 校验失败"))));
+}
+
+#[test]
+fn test_retry_after_parsing_and_exponential_jitter_bounds() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use yachiyo_desktop_lib::gateway::agent::runtime::{
+        compute_retry_delay, exponential_backoff_bounds_ms, parse_retry_after_value,
+        UPSTREAM_MAX_RETRY_AFTER_SECS,
+    };
+
+    let now = UNIX_EPOCH + Duration::from_secs(1_445_412_400); // 2015-10-21 07:26:40 GMT
+    assert_eq!(parse_retry_after_value("0", now), Some(Duration::ZERO));
+    assert_eq!(parse_retry_after_value(" 12 ", now), Some(Duration::from_secs(12)));
+    assert_eq!(parse_retry_after_value("1.5", now), Some(Duration::from_millis(1500)));
+    assert_eq!(parse_retry_after_value("-1", now), None);
+    assert_eq!(parse_retry_after_value("NaN", now), None);
+    // Wed, 21 Oct 2015 07:28:00 GMT == 1_445_412_480 (80 秒之后)
+    assert_eq!(
+        parse_retry_after_value("Wed, 21 Oct 2015 07:28:00 GMT", now),
+        Some(Duration::from_secs(80))
+    );
+    // 过期时间收敛为 0
+    assert_eq!(
+        parse_retry_after_value("Wed, 21 Oct 2015 07:20:00 GMT", now),
+        Some(Duration::ZERO)
+    );
+
+    // 指数退避随 attempt 增长且带 ±25% 抖动
+    let (min1, max1) = exponential_backoff_bounds_ms(1);
+    let (min2, max2) = exponential_backoff_bounds_ms(2);
+    let (min3, max3) = exponential_backoff_bounds_ms(3);
+    assert!(max1 < min2 && max2 < min3, "退避区间应严格递增: {min1}..{max1}, {min2}..{max2}, {min3}..{max3}");
+    for attempt in 1..=3 {
+        let (min_ms, max_ms) = exponential_backoff_bounds_ms(attempt);
+        let d = compute_retry_delay(attempt, None).unwrap();
+        assert!(d.as_millis() as u64 >= min_ms && d.as_millis() as u64 <= max_ms);
+    }
+
+    // 显式 Retry-After <= 上限时保留下界 + 正向抖动；超出上限时熔断返回 None
+    let d_ra = compute_retry_delay(1, Some(Duration::from_secs(2))).unwrap();
+    assert!(d_ra >= Duration::from_secs(2) && d_ra <= Duration::from_millis(2250));
+    assert!(compute_retry_delay(1, Some(Duration::from_secs(UPSTREAM_MAX_RETRY_AFTER_SECS + 1))).is_none());
+}
+
+#[tokio::test]
+async fn test_http_429_respects_retry_after_and_circuit_breaks_excessive_wait() {
+    use axum::{body::Body, extract::State, http::StatusCode, response::Response, routing::post, Router};
+    use std::sync::atomic::AtomicUsize;
+    use yachiyo_desktop_lib::gateway::agent::runtime::HttpTurnExecutor;
+
+    #[derive(Clone)]
+    struct MockState {
+        calls: Arc<AtomicUsize>,
+        retry_after: &'static str,
+    }
+
+    async fn spawn_429(retry_after: &'static str) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = MockState { calls: Arc::clone(&calls), retry_after };
+        async fn handle(State(state): State<MockState>) -> Response {
+            let n = state.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", state.retry_after)
+                    .body(Body::from(r#"{"error":{"message":"rate limited"}}"#))
+                    .unwrap();
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"恢复成功\"}}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }
+        let app = Router::new().route("/chat/completions", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    let make_exec = |base_url: String| HttpTurnExecutor {
+        client: reqwest::Client::new(),
+        fallback_client: None,
+        provider_id: ProviderId::Openai,
+        base_url: Some(base_url),
+        api_key: "test-key".to_string(),
+        model: "test-model".to_string(),
+        system_prompt: "system".to_string(),
+        tools_schema: Vec::new(),
+        reasoning_effort: None,
+        effort_rejected: Arc::new(AtomicBool::new(false)),
+        custom_model: None,
+    };
+
+    // 1. 短 Retry-After（1 秒）等待后成功重试
+    let (url_ok, calls_ok) = spawn_429("1").await;
+    let (sink, _) = collector();
+    let msgs = vec![AgentMessage::User { text: "hi".to_string(), image_data_url: None }];
+    let started = std::time::Instant::now();
+    let out = make_exec(url_ok).execute(&msgs, &sink).await.expect("429 后应按 Retry-After 重试恢复");
+    assert_eq!(out.text, "恢复成功");
+    assert_eq!(calls_ok.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+
+    // 2. 超长 Retry-After（3600 秒）立即熔断返回错误，不空等
+    let (url_break, calls_break) = spawn_429("3600").await;
+    let started = std::time::Instant::now();
+    let err = make_exec(url_break).execute(&msgs, &sink).await.err().expect("超长 Retry-After 应立即熔断");
+    assert!(err.contains("429"));
+    assert_eq!(calls_break.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn test_pure_thought_stream_disconnect_retries_while_text_or_tool_calls_do_not() {
+    use axum::{body::Body, extract::State, response::Response, routing::post, Router};
+    use futures::stream;
+    use std::sync::atomic::AtomicUsize;
+    use yachiyo_desktop_lib::gateway::agent::runtime::HttpTurnExecutor;
+
+    #[derive(Clone, Copy)]
+    enum FirstAttemptMode {
+        PureThoughtError,
+        PureThoughtEarlyEof,
+        TextThenError,
+        ToolCallThenError,
+    }
+
+    async fn spawn_flaky(mode: FirstAttemptMode) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = (Arc::clone(&calls), mode);
+        async fn handle(State((calls, mode)): State<(Arc<AtomicUsize>, FirstAttemptMode)>) -> Response {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let first_chunk = match mode {
+                    FirstAttemptMode::PureThoughtError | FirstAttemptMode::PureThoughtEarlyEof => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"正在思考\"}}]}\n\n"
+                    }
+                    FirstAttemptMode::TextThenError => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}},{\"delta\":{}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"已有正文\"}}]}\n\n"
+                    }
+                    FirstAttemptMode::ToolCallThenError => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n"
+                    }
+                };
+                if matches!(mode, FirstAttemptMode::PureThoughtEarlyEof) {
+                    return Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(first_chunk))
+                        .unwrap();
+                }
+                let s = stream::unfold(0u8, move |stage| async move {
+                    match stage {
+                        0 => Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(first_chunk)),
+                            1,
+                        )),
+                        1 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            Some((
+                                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "boom")),
+                                2,
+                            ))
+                        }
+                        _ => None,
+                    }
+                });
+                return Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap();
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"完整思考\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"最终结论\"}}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }
+        let app = Router::new().route("/chat/completions", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    let msgs = vec![AgentMessage::User { text: "hi".to_string(), image_data_url: None }];
+    for mode in [FirstAttemptMode::PureThoughtError, FirstAttemptMode::PureThoughtEarlyEof] {
+        let (url, calls) = spawn_flaky(mode).await;
+        let exec = HttpTurnExecutor {
+            client: reqwest::Client::new(),
+            fallback_client: None,
+            provider_id: ProviderId::Openai,
+            base_url: Some(url),
+            api_key: "k".to_string(),
+            model: "m".to_string(),
+            system_prompt: "sys".to_string(),
+            tools_schema: Vec::new(),
+            reasoning_effort: None,
+            effort_rejected: Arc::new(AtomicBool::new(false)),
+            custom_model: None,
+        };
+        let (sink, events) = collector();
+        let checked = exec.execute_checked(&msgs, &sink).await.expect("纯思考断流应可恢复重试");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(checked.outcome.reasoning, "完整思考");
+        assert_eq!(checked.outcome.text, "最终结论");
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(ev, ClientStreamEvent::Thought { text } if text.contains("正在重试"))));
+    }
+
+    for mode in [FirstAttemptMode::TextThenError, FirstAttemptMode::ToolCallThenError] {
+        let (url, calls) = spawn_flaky(mode).await;
+        let exec = HttpTurnExecutor {
+            client: reqwest::Client::new(),
+            fallback_client: None,
+            provider_id: ProviderId::Openai,
+            base_url: Some(url),
+            api_key: "k".to_string(),
+            model: "m".to_string(),
+            system_prompt: "sys".to_string(),
+            tools_schema: Vec::new(),
+            reasoning_effort: None,
+            effort_rejected: Arc::new(AtomicBool::new(false)),
+            custom_model: None,
+        };
+        let (sink, _) = collector();
+        assert!(exec.execute_checked(&msgs, &sink).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "已有正文或工具调用后严禁整轮重放");
+    }
 }

@@ -32,7 +32,13 @@ import {
 } from "../../services/user-settings";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { isDesktopApp } from "../../services/app-platform";
-import { openExternalUrl } from "../../services/desktop-bridge";
+import {
+  clearPersistedApprovals,
+  listPersistedApprovals,
+  openExternalUrl,
+  revokePersistedApproval,
+  type PersistedApprovalRule,
+} from "../../services/desktop-bridge";
 import { checkForUpdate, type UpdateCheckResult } from "../../services/update-check";
 import { useAppUpdateInstaller } from "../../services/app-updater";
 import type { SharedViewProps } from "../../views/layout-types";
@@ -153,6 +159,22 @@ const zhCopy = {
   signOutName: "清除服务端凭据",
   signOutDesc: "清除当前设备在服务端保存的会话 Session Cookie。",
   signOut: "清除凭据",
+  approvalsGroup: "已授权持久化规则",
+  approvalsDesc: "仅在权限卡片主动选择「永久记住」的规则会写入本机；「本会话允许」仅保留在当前进程内存中。",
+  approvalsLoading: "正在读取持久化授权规则…",
+  approvalsLoadFailed: "读取持久化授权规则失败。",
+  approvalsEmpty: "暂无永久授权规则。",
+  approvalsRevoke: "撤销",
+  approvalsRevokeAll: "全部撤销",
+  approvalsConfirmRevokeAll: "确认全部撤销",
+  approvalsRevoked: "已撤销该持久化授权规则",
+  approvalsCleared: "已撤销全部持久化授权规则",
+  approvalsActionFailed: "撤销失败，请重试",
+  approvalsToolCommand: "终端命令",
+  approvalsToolFile: "文件操作",
+  approvalsToolLegacy: "历史规则",
+  approvalsToolMcp: "MCP 工具",
+  approvalsToolOther: "工具调用",
   updateGroup: "版本与更新",
   updateName: "检查更新",
   updateIdle: "从 GitHub Releases 获取最新正式版。",
@@ -292,6 +314,22 @@ const jaCopy: SettingsCopy = {
   signOutName: "サーバー側の認証情報を削除",
   signOutDesc: "この端末がサーバーに保存しているセッション Cookie を削除します。",
   signOut: "認証情報を削除",
+  approvalsGroup: "恒久的に許可されたルール",
+  approvalsDesc: "確認カードで「常に許可」を選んだルールのみ保存されます。「このセッション中許可」は現在のプロセスのメモリ上でのみ有効です。",
+  approvalsLoading: "許可ルールを読み込み中…",
+  approvalsLoadFailed: "許可ルールの読み込みに失敗しました。",
+  approvalsEmpty: "恒久的な許可ルールはありません。",
+  approvalsRevoke: "取り消す",
+  approvalsRevokeAll: "すべて取り消す",
+  approvalsConfirmRevokeAll: "すべて取り消す",
+  approvalsRevoked: "許可ルールを取り消しました",
+  approvalsCleared: "すべての恒久的許可ルールを取り消しました",
+  approvalsActionFailed: "取り消しに失敗しました。再試行してください",
+  approvalsToolCommand: "コマンド",
+  approvalsToolFile: "ファイル",
+  approvalsToolLegacy: "レガシー",
+  approvalsToolMcp: "MCP ツール",
+  approvalsToolOther: "ツール",
   updateGroup: "バージョンと更新",
   updateName: "更新を確認",
   updateIdle: "GitHub Releases から最新の正式版を取得します。",
@@ -343,6 +381,16 @@ const jaCopy: SettingsCopy = {
 
 const SETTINGS_COPY: Readonly<Record<Locale, SettingsCopy>> = { "zh-CN": zhCopy, "ja-JP": jaCopy };
 
+function approvalToolLabel(toolName: string, t: SettingsCopy): string {
+  if (toolName === "run_command") return t.approvalsToolCommand;
+  if (toolName === "write_file" || toolName === "edit_file" || toolName === "read_file" || toolName === "list_directory") {
+    return t.approvalsToolFile;
+  }
+  if (toolName === "legacy") return t.approvalsToolLegacy;
+  if (toolName.startsWith("mcp__")) return t.approvalsToolMcp;
+  return t.approvalsToolOther;
+}
+
 export function SettingsModal({
   darkGlass = true,
   initialTab = "general",
@@ -357,6 +405,10 @@ export function SettingsModal({
 }: SettingsModalProps) {
   const [activeTab, setActiveTab] = useState<SettingsTabKey>(initialTab);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
+  const [persistedApprovals, setPersistedApprovals] = useState<PersistedApprovalRule[]>([]);
+  const [approvalsStatus, setApprovalsStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [showClearApprovalsConfirm, setShowClearApprovalsConfirm] = useState(false);
+  const [revokingApprovalId, setRevokingApprovalId] = useState<string | null>(null);
   const t = SETTINGS_COPY[shared.controller.locale];
   const desktop = isDesktopApp();
   const [updateCheck, setUpdateCheck] = useState<"idle" | "checking" | "failed" | UpdateCheckResult>("idle");
@@ -489,6 +541,16 @@ export function SettingsModal({
     }
   }
 
+  const shouldLoadApprovals = open && desktop && activeTab === "app";
+  const [prevShouldLoadApprovals, setPrevShouldLoadApprovals] = useState(false);
+  if (shouldLoadApprovals !== prevShouldLoadApprovals) {
+    setPrevShouldLoadApprovals(shouldLoadApprovals);
+    if (shouldLoadApprovals) {
+      setApprovalsStatus("loading");
+      setShowClearApprovalsConfirm(false);
+    }
+  }
+
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -500,6 +562,51 @@ export function SettingsModal({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, onClose]);
+
+  useEffect(() => {
+    if (!shouldLoadApprovals) return;
+    let cancelled = false;
+    void listPersistedApprovals().then((result) => {
+      if (cancelled) return;
+      if (Array.isArray(result)) {
+        setPersistedApprovals(result);
+        setApprovalsStatus("ready");
+      } else {
+        setPersistedApprovals([]);
+        setApprovalsStatus("error");
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLoadApprovals]);
+
+  const handleRevokeApproval = async (id: string) => {
+    if (revokingApprovalId !== null) return;
+    setRevokingApprovalId(id);
+    const ok = await revokePersistedApproval(id);
+    setRevokingApprovalId(null);
+    if (ok) {
+      setPersistedApprovals((prev) => prev.filter((rule) => rule.id !== id));
+      shared.showToast(t.approvalsRevoked, "info");
+    } else {
+      shared.showToast(t.approvalsActionFailed, "error");
+    }
+  };
+
+  const handleClearApprovals = async () => {
+    if (revokingApprovalId !== null) return;
+    setRevokingApprovalId("__all__");
+    const ok = await clearPersistedApprovals();
+    setRevokingApprovalId(null);
+    setShowClearApprovalsConfirm(false);
+    if (ok) {
+      setPersistedApprovals([]);
+      shared.showToast(t.approvalsCleared, "info");
+    } else {
+      shared.showToast(t.approvalsActionFailed, "error");
+    }
+  };
 
   if (!open) return null;
 
@@ -1025,6 +1132,86 @@ export function SettingsModal({
                       )}
                     </div>
                   </div>
+                </div>
+              ) : null}
+
+              {desktop ? (
+                <div className="settings-card-group">
+                  <div className="settings-card-group__header-row">
+                    <h4 className="settings-card-group__title">{t.approvalsGroup}</h4>
+                    {persistedApprovals.length > 0 ? (
+                      showClearApprovalsConfirm ? (
+                        <div className="settings-confirm-row">
+                          <button
+                            type="button"
+                            className="settings-btn settings-btn--danger settings-btn--sm"
+                            disabled={revokingApprovalId !== null}
+                            onClick={() => void handleClearApprovals()}
+                          >
+                            {t.approvalsConfirmRevokeAll}
+                          </button>
+                          <button
+                            type="button"
+                            className="settings-btn settings-btn--sm"
+                            disabled={revokingApprovalId !== null}
+                            onClick={() => setShowClearApprovalsConfirm(false)}
+                          >
+                            {t.cancel}
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          className="settings-btn settings-btn--danger-text settings-btn--sm"
+                          disabled={revokingApprovalId !== null}
+                          onClick={() => setShowClearApprovalsConfirm(true)}
+                        >
+                          {t.approvalsRevokeAll}
+                        </button>
+                      )
+                    ) : null}
+                  </div>
+                  <div className="settings-item-card">
+                    <div className="settings-item-card__lead">
+                      <span className="settings-item-card__desc">{t.approvalsDesc}</span>
+                      {approvalsStatus === "loading" ? (
+                        <span className="settings-item-card__desc">{t.approvalsLoading}</span>
+                      ) : approvalsStatus === "error" ? (
+                        <span className="settings-item-card__desc">{t.approvalsLoadFailed}</span>
+                      ) : persistedApprovals.length === 0 ? (
+                        <span className="settings-item-card__desc">{t.approvalsEmpty}</span>
+                      ) : null}
+                    </div>
+                  </div>
+                  {persistedApprovals.length > 0 ? (
+                    <div className="settings-recent-list" aria-label={t.approvalsGroup}>
+                      {persistedApprovals.map((rule) => (
+                        <div className="settings-item-card settings-recent-card" key={rule.id}>
+                          <div className="settings-item-card__lead">
+                            <div className="settings-recent-title-row">
+                              <span className="settings-tag">{approvalToolLabel(rule.toolName, t)}</span>
+                              <code className="settings-approval-summary" title={rule.summary}>
+                                {rule.summary || rule.toolName}
+                              </code>
+                            </div>
+                            {rule.workspace ? (
+                              <span className="settings-item-card__desc">{rule.workspace}</span>
+                            ) : null}
+                          </div>
+                          <div className="settings-item-card__action">
+                            <button
+                              type="button"
+                              className="settings-btn settings-btn--danger-text settings-btn--sm"
+                              disabled={revokingApprovalId !== null}
+                              onClick={() => void handleRevokeApproval(rule.id)}
+                            >
+                              {t.approvalsRevoke}
+                            </button>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  ) : null}
                 </div>
               ) : null}
 

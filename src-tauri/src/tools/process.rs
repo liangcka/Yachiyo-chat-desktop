@@ -231,15 +231,264 @@ pub fn clamp_timeout(timeout_secs: Option<u64>) -> Duration {
     Duration::from_secs(timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS).clamp(1, MAX_TIMEOUT_SECS))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainOp {
+    And,
+    Or,
+}
+
+/// 引号、括号与注释感知的顶层 PowerShell 5.1 链式操作符扫描器：
+/// 仅当顶层存在 `&&` / `||` 时将其拆分适配，常规 PowerShell 脚本与引号内部内容原样保留
+fn split_powershell_top_level_chains(command: &str) -> Option<Vec<Vec<(Option<ChainOp>, String)>>> {
+    let chars: Vec<char> = command.chars().collect();
+    let mut groups: Vec<Vec<(Option<ChainOp>, String)>> = Vec::new();
+    let mut current_group: Vec<(Option<ChainOp>, String)> = Vec::new();
+    let mut pending_op: Option<ChainOp> = None;
+    let mut seg = String::new();
+    let mut saw_chain = false;
+
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_block_comment = false;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_line_comment {
+            seg.push(ch);
+            if ch == '\n' {
+                in_line_comment = false;
+                if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 {
+                    let trimmed = seg.trim().to_string();
+                    seg.clear();
+                    if !trimmed.is_empty() {
+                        current_group.push((pending_op.take(), trimmed));
+                    }
+                    if !current_group.is_empty() && pending_op.is_none() {
+                        groups.push(std::mem::take(&mut current_group));
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if in_block_comment {
+            seg.push(ch);
+            if ch == '#' && chars.get(i + 1) == Some(&'>') {
+                seg.push('>');
+                in_block_comment = false;
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            seg.push(ch);
+            if q == '"' && ch == '`' && i + 1 < chars.len() {
+                i += 1;
+                seg.push(chars[i]);
+            } else if ch == q {
+                if chars.get(i + 1) == Some(&q) {
+                    i += 1;
+                    seg.push(chars[i]);
+                } else {
+                    quote = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '<' && chars.get(i + 1) == Some(&'#') {
+            in_block_comment = true;
+            seg.push_str("<#");
+            i += 2;
+            continue;
+        }
+        if ch == '#' {
+            in_line_comment = true;
+            seg.push('#');
+            i += 1;
+            continue;
+        }
+        if ch == '`' && i + 1 < chars.len() {
+            seg.push(ch);
+            i += 1;
+            seg.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                seg.push(ch);
+                i += 1;
+            }
+            '(' => {
+                paren_depth += 1;
+                seg.push(ch);
+                i += 1;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                seg.push(ch);
+                i += 1;
+            }
+            '{' => {
+                brace_depth += 1;
+                seg.push(ch);
+                i += 1;
+            }
+            '}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                seg.push(ch);
+                i += 1;
+            }
+            '[' => {
+                bracket_depth += 1;
+                seg.push(ch);
+                i += 1;
+            }
+            ']' => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+                seg.push(ch);
+                i += 1;
+            }
+            '&' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 && chars.get(i + 1) == Some(&'&') => {
+                let trimmed = seg.trim().to_string();
+                seg.clear();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                current_group.push((pending_op, trimmed));
+                pending_op = Some(ChainOp::And);
+                saw_chain = true;
+                i += 2;
+            }
+            '|' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 && chars.get(i + 1) == Some(&'|') => {
+                let trimmed = seg.trim().to_string();
+                seg.clear();
+                if trimmed.is_empty() {
+                    return None;
+                }
+                current_group.push((pending_op, trimmed));
+                pending_op = Some(ChainOp::Or);
+                saw_chain = true;
+                i += 2;
+            }
+            ';' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                let trimmed = seg.trim().to_string();
+                seg.clear();
+                if pending_op.is_some() && trimmed.is_empty() {
+                    return None;
+                }
+                if !trimmed.is_empty() {
+                    current_group.push((pending_op.take(), trimmed));
+                }
+                if !current_group.is_empty() {
+                    groups.push(std::mem::take(&mut current_group));
+                }
+                i += 1;
+            }
+            '\n' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                // 管道符 `|` 后折行属于同一管道，不切分语句组
+                let trimmed_right = seg.trim_end();
+                if trimmed_right.ends_with('|') && !trimmed_right.ends_with("||") {
+                    seg.push('\n');
+                } else {
+                    let trimmed = seg.trim().to_string();
+                    seg.clear();
+                    if !trimmed.is_empty() {
+                        current_group.push((pending_op.take(), trimmed));
+                    }
+                    if !current_group.is_empty() && pending_op.is_none() {
+                        groups.push(std::mem::take(&mut current_group));
+                    }
+                }
+                i += 1;
+            }
+            other => {
+                seg.push(other);
+                i += 1;
+            }
+        }
+    }
+
+    let trimmed = seg.trim().to_string();
+    if pending_op.is_some() && trimmed.is_empty() {
+        return None;
+    }
+    if !trimmed.is_empty() {
+        current_group.push((pending_op.take(), trimmed));
+    }
+    if !current_group.is_empty() {
+        groups.push(current_group);
+    }
+
+    saw_chain.then_some(groups)
+}
+
+/// 构造 Windows PowerShell 5.1 执行脚本：
+/// 1. 统一设置 UTF-8 输入/输出编码与 `$ErrorActionPreference = 'Stop'`，确保 cmdlet 报错中断并返回非零退出码；
+/// 2. 末尾校验 `$?` 与 `$LASTEXITCODE` 保留真实原生进程退出码；
+/// 3. 对模型习惯输出的顶层 `&&` / `||` 链式命令自动包装为兼容 PowerShell 5.1 的点源（dot-sourced）步进执行。
+pub fn build_windows_powershell_script(command: &str) -> String {
+    let header = "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n$ErrorActionPreference = 'Stop';\n";
+    if let Some(groups) = split_powershell_top_level_chains(command) {
+        let mut script = String::from(header);
+        script.push_str(
+            "function __yachiyo_step([scriptblock]$sb) {\n\
+               $global:LASTEXITCODE = 0\n\
+               $script:__yachiyo_ok = $true\n\
+               $script:__yachiyo_code = 0\n\
+               try {\n\
+                 . $sb\n\
+                 if (-not $? -or ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0)) {\n\
+                   $script:__yachiyo_ok = $false\n\
+                   $script:__yachiyo_code = if ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 }\n\
+                 }\n\
+               } catch {\n\
+                 [Console]::Error.WriteLine($_.Exception.Message)\n\
+                 $script:__yachiyo_ok = $false\n\
+                 $script:__yachiyo_code = if ($global:LASTEXITCODE -and $global:LASTEXITCODE -ne 0) { $global:LASTEXITCODE } else { 1 }\n\
+               }\n\
+             }\n\
+             $script:__yachiyo_ok = $true\n\
+             $script:__yachiyo_code = 0\n",
+        );
+        for group in groups {
+            for (op, body) in group {
+                match op {
+                    None => {
+                        script.push_str(&format!("__yachiyo_step {{\n{body}\n}}\n"));
+                    }
+                    Some(ChainOp::And) => {
+                        script.push_str(&format!("if ($script:__yachiyo_ok) {{ __yachiyo_step {{\n{body}\n}} }}\n"));
+                    }
+                    Some(ChainOp::Or) => {
+                        script.push_str(&format!("if (-not $script:__yachiyo_ok) {{ __yachiyo_step {{\n{body}\n}} }}\n"));
+                    }
+                }
+            }
+        }
+        script.push_str("if (-not $script:__yachiyo_ok) { exit $script:__yachiyo_code }");
+        return script;
+    }
+
+    format!(
+        "{header}{command}\nif (-not $?) {{ if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {{ exit $LASTEXITCODE }} else {{ exit 1 }} }}"
+    )
+}
+
 fn shell_command(command: &str) -> Command {
     #[cfg(target_os = "windows")]
     {
         let mut c = Command::new("powershell");
-        // 同时设置管道输入和控制台输出编码，让原生命令与 PowerShell 共用 UTF-8。
-        let script = format!(
-            "[Console]::InputEncoding = [Console]::OutputEncoding = $OutputEncoding = [System.Text.UTF8Encoding]::new($false);\n{}",
-            command
-        );
+        let script = build_windows_powershell_script(command);
         c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         c.creation_flags(CREATE_NO_WINDOW);
@@ -255,7 +504,77 @@ fn shell_command(command: &str) -> Command {
     }
 }
 
-/// 增量 UTF-8 解码：网络与管道分块可能切在多字节字符中间
+#[cfg(target_os = "windows")]
+fn windows_system_codepages() -> (u32, u32) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetOEMCP() -> u32;
+        fn GetACP() -> u32;
+    }
+    // SAFETY: GetOEMCP 与 GetACP 无入参，返回系统当前 OEM/ANSI 代码页整数
+    unsafe { (GetOEMCP(), GetACP()) }
+}
+
+fn encoding_for_codepage(codepage: u32) -> Option<&'static encoding_rs::Encoding> {
+    match codepage {
+        936 | 54936 => Some(encoding_rs::GB18030),
+        932 => Some(encoding_rs::SHIFT_JIS),
+        949 => Some(encoding_rs::EUC_KR),
+        950 => Some(encoding_rs::BIG5),
+        1252 | 437 | 850 => Some(encoding_rs::WINDOWS_1252),
+        1251 | 866 => Some(encoding_rs::WINDOWS_1251),
+        1250 | 852 => Some(encoding_rs::WINDOWS_1250),
+        1254 | 857 => Some(encoding_rs::WINDOWS_1254),
+        1256 => Some(encoding_rs::WINDOWS_1256),
+        _ => None,
+    }
+}
+
+/// 按给定代码页解码单行/完整进程输出：优先 UTF-8，失败后尝试指定代码页及 GB18030，最后容错回退
+pub fn decode_process_bytes_with_codepage(bytes: &[u8], codepage: u32) -> String {
+    if let Ok(valid) = std::str::from_utf8(bytes) {
+        return valid.to_string();
+    }
+    if let Some(enc) = encoding_for_codepage(codepage) {
+        if let Some(decoded) = enc.decode_without_bom_handling_and_without_replacement(bytes) {
+            return decoded.into_owned();
+        }
+    }
+    if codepage != 936 && codepage != 54936 {
+        if let Some(decoded) = encoding_rs::GB18030.decode_without_bom_handling_and_without_replacement(bytes) {
+            return decoded.into_owned();
+        }
+    }
+    if let Some(enc) = encoding_for_codepage(codepage) {
+        let (cow, _, _) = enc.decode(bytes);
+        return cow.into_owned();
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn decode_line_auto(bytes: &[u8]) -> String {
+    #[cfg(target_os = "windows")]
+    {
+        let (oem, acp) = windows_system_codepages();
+        if let Ok(valid) = std::str::from_utf8(bytes) {
+            return valid.to_string();
+        }
+        for cp in [oem, acp] {
+            if let Some(enc) = encoding_for_codepage(cp) {
+                if let Some(decoded) = enc.decode_without_bom_handling_and_without_replacement(bytes) {
+                    return decoded.into_owned();
+                }
+            }
+        }
+        decode_process_bytes_with_codepage(bytes, oem)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
+
+/// 增量流解码器：兼容 UTF-8 分块边界与 Windows OEM/GBK 混合行输出，消除原生工具乱码
 #[derive(Default)]
 struct Utf8Decoder {
     pending: Vec<u8>,
@@ -265,35 +584,47 @@ impl Utf8Decoder {
     fn push(&mut self, bytes: &[u8]) -> String {
         self.pending.extend_from_slice(bytes);
         let mut text = String::new();
-        loop {
-            match std::str::from_utf8(&self.pending) {
-                Ok(valid) => {
-                    text.push_str(valid);
-                    self.pending.clear();
-                    return text;
-                }
-                Err(error) => {
-                    let valid = error.valid_up_to();
-                    text.push_str(std::str::from_utf8(&self.pending[..valid]).unwrap_or_default());
-                    match error.error_len() {
-                        Some(invalid) => {
-                            text.push('\u{fffd}');
-                            self.pending.drain(..valid + invalid);
-                        }
-                        None => {
-                            self.pending.drain(..valid);
-                            return text;
-                        }
+
+        // 优先按换行符逐行解码：同一条命令可能混用 PowerShell UTF-8 与 cmd/原生工具 OEM 编码
+        while let Some(pos) = self.pending.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = self.pending.drain(..=pos).collect();
+            text.push_str(&decode_line_auto(&line));
+        }
+
+        if self.pending.is_empty() {
+            return text;
+        }
+
+        // 未遇到换行时的尾部处理：UTF-8 合法或仅末尾切半则直接吐出合法前缀；非 UTF-8 字节暂存等换行（上限 4KB）
+        match std::str::from_utf8(&self.pending) {
+            Ok(valid) => {
+                text.push_str(valid);
+                self.pending.clear();
+            }
+            Err(error) => {
+                let valid = error.valid_up_to();
+                if error.error_len().is_none() {
+                    if valid > 0 {
+                        text.push_str(std::str::from_utf8(&self.pending[..valid]).unwrap_or_default());
+                        self.pending.drain(..valid);
                     }
+                } else if self.pending.len() >= 4096 {
+                    // 无换行的大段 OEM 输出：留出 1 字节防双字节字符被截断
+                    let cut = self.pending.len() - 1;
+                    let chunk: Vec<u8> = self.pending.drain(..cut).collect();
+                    text.push_str(&decode_line_auto(&chunk));
                 }
             }
         }
+        text
     }
 
     fn finish(&mut self) -> String {
-        let rest = String::from_utf8_lossy(&self.pending).into_owned();
-        self.pending.clear();
-        rest
+        if self.pending.is_empty() {
+            return String::new();
+        }
+        let rest = std::mem::take(&mut self.pending);
+        decode_line_auto(&rest)
     }
 }
 
