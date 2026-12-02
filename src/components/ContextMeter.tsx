@@ -1,4 +1,4 @@
-import { contextCharacters, REQUEST_CHARACTER_BUDGET } from "../domain/context-budget";
+import { estimateContextBreakdown } from "../domain/context-budget";
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, Locale } from "../domain/chat";
 
@@ -6,9 +6,14 @@ export interface ContextMeterProps {
   messages: ChatMessage[];
   compressedUpTo?: number;
   summary?: string;
-  /** 估计 Token 预算，默认由应用请求字符上限换算。 */
+  /** 估计 Token 预算；桌面端传入模型真实上下文窗口，Web 端默认按请求字符上限换算。 */
   contextLimit?: number;
   locale?: Locale;
+  isDesktop?: boolean;
+  activeSkills?: ReadonlyArray<{ readonly content: string }>;
+  userMemory?: string;
+  webSearch?: boolean;
+  hasWorkspace?: boolean;
 }
 
 const RADIUS = 5.5;
@@ -24,30 +29,33 @@ export function ContextMeter({
   messages,
   compressedUpTo,
   summary,
-  contextLimit = 1800 + Math.ceil(REQUEST_CHARACTER_BUDGET / 2.2),
+  contextLimit,
   locale,
+  isDesktop,
+  activeSkills,
+  userMemory,
+  webSearch,
+  hasWorkspace,
 }: ContextMeterProps) {
   const [open, setOpen] = useState(false);
   const rootRef = useRef<HTMLSpanElement | null>(null);
   const isJapanese = locale === "ja-JP";
 
-  // 估算 Token 用量（中文 ~1.5 字符/token，英文代码 ~3.5 字符/token，平均约 2.2 字符/token）
-  const breakdown = useMemo(() => {
-    const systemTokens = 1200; // 角色提示词与系统设定基线
-    const toolsTokens = 600; // 联网检索及工具 schema 基线
-    const messageChars = contextCharacters(messages, compressedUpTo, summary);
-    const messageTokens = Math.ceil(messageChars / 2.2);
-    const usedTokens = systemTokens + toolsTokens + messageTokens;
-    const percent = Math.min(100, Math.max(1, Math.round((usedTokens / contextLimit) * 100)));
-    return {
-      systemTokens,
-      toolsTokens,
-      messageTokens,
-      usedTokens,
-      percent,
-      contextWindow: contextLimit,
-    };
-  }, [messages, contextLimit, compressedUpTo, summary]);
+  const breakdown = useMemo(
+    () =>
+      estimateContextBreakdown({
+        messages,
+        compressedUpTo,
+        summary,
+        contextLimit,
+        isDesktop,
+        activeSkills,
+        userMemory,
+        webSearch,
+        hasWorkspace,
+      }),
+    [messages, compressedUpTo, summary, contextLimit, isDesktop, activeSkills, userMemory, webSearch, hasWorkspace],
+  );
 
   // 厂商上报的最近一次请求缓存命中；没有上报缓存字段的厂商不显示，避免把“未知”当成 0%
   const cacheHit = useMemo(() => {

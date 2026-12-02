@@ -14,6 +14,7 @@ const ANTHROPIC_VERSION = "2023-06-01";
 /** 服务端拒答回退（fallbacks: "default"）所需的 beta 头 */
 const SERVER_SIDE_FALLBACK_BETA = "server-side-fallback-2026-07-01";
 const ALLOWED_MODELS = [
+  "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-opus-5-5",
   "claude-sonnet-5-5",
@@ -28,6 +29,7 @@ const ALLOWED_MODELS = [
 const LEGACY_THINKING_MODELS: ReadonlySet<string> = new Set(["claude-haiku-4-5"]);
 /** 安全分类器可能拒答、且支持服务端回退到其他模型继续作答的型号 */
 const SERVER_FALLBACK_MODELS: ReadonlySet<string> = new Set([
+  "claude-fable-5-2",
   "claude-fable-5-1",
   "claude-opus-5-5",
   "claude-opus-5",

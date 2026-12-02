@@ -20,7 +20,7 @@ fn is_legacy_thinking_model(model: &str) -> bool {
 
 /// 安全分类器可能拒答、且支持服务端回退到其他模型继续作答的型号
 fn supports_server_fallback(model: &str) -> bool {
-    matches!(model, "claude-fable-5-1" | "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5")
+    matches!(model, "claude-fable-5-2" | "claude-fable-5-1" | "claude-opus-5-5" | "claude-opus-5" | "claude-sonnet-5-5")
 }
 
 /// 该模型请求需要附带的 `anthropic-beta` 头
@@ -201,6 +201,16 @@ pub fn build_anthropic_body(
     body
 }
 
+fn is_anthropic_native_blocks(blocks: &[serde_json::Value]) -> bool {
+    !blocks.is_empty()
+        && blocks.iter().all(|block| {
+            matches!(
+                block.get("type").and_then(|v| v.as_str()),
+                Some("text" | "thinking" | "redacted_thinking" | "tool_use")
+            )
+        })
+}
+
 /// Agent 模式请求体：tool_use 块 + tool_result 回填（user 角色内嵌）
 pub fn build_anthropic_agent_body(
     model: &str,
@@ -249,8 +259,8 @@ pub fn build_anthropic_agent_body(
                     _ => mapped.push(json!({ "role": "user", "content": blocks })),
                 }
             }
-            // 本运行内的轮次原样回传内容块：思考块签名绑定原始前缀，重建会丢失推理延续
-            AgentMessage::Assistant { native, .. } if !native.is_empty() => {
+            // 本运行内的轮次原样回传内容块：思考块签名绑定原始前缀，重建会丢失推理延续；跨模型重放时校验格式归属
+            AgentMessage::Assistant { native, .. } if is_anthropic_native_blocks(native) => {
                 mapped.push(json!({ "role": "assistant", "content": native }));
             }
             AgentMessage::Assistant { text, tool_calls, .. } => {

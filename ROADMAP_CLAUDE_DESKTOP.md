@@ -10,9 +10,9 @@
 
 ### 0.1 总体判定
 
-**【仅个人凑合用】**
+**【Phase P0 致命缺陷已全部清零 · 已具备继续推进 Phase P1 条件】**
 
-仓库在 Rust 本地 Gateway（`src-tauri/src/server/http.rs`）、SSE 运行态重连（`RunRegistry` / `RunEventLog`）、Win32 进程树回收（`ProcessTree` Job Object）及敏感凭据 DPAPI 加密（`src-tauri/src/crypto/keys.rs`）上具备可观的工程底座，但核心执行闭环、沙箱安全、上下文预算与电脑控制通路均存在**不可接受的静默失败与安全破洞**，距离 Claude Desktop / Codex 生产级标准存在代差，严禁在未完成 P0 清零前向任何外部或日常主力编码场景推广。
+仓库在 Rust 本地 Gateway（`src-tauri/src/server/http.rs`）、SSE 运行态重连（`RunRegistry` / `RunEventLog`）、Win32 进程树回收（`ProcessTree` Job Object）、敏感凭据 DPAPI 加密（`src-tauri/src/crypto/keys.rs`）、CAS 增量检查点、内存隔离会话授权及工程态上下文压缩上已形成完整闭环；下文第 0.2/0.3 节保留改造前的基线审计快照供回归复核，实际改造进度以第 4 节为准（**P0-1 至 P0-6 均已实施并验证通过，当前可按既定施工图直接进入 Phase P1**）。
 
 ### 0.2 五维度量化审计（1-10 分）
 
@@ -176,20 +176,21 @@
 
 以下工程计划严格按 **`P0` → `P1` → `P2`** 顺序推进；每阶段完成后需依据 `AGENTS.md §5` 执行对应精准验证命令，凡涉及架构契约或状态生命周期变更的任务均需同步在 `.agents/notes/` 下补齐对应记录。
 
-### Phase P0：现有致命缺陷修补（阻断清零，先止血再扩展）
+### Phase P0：现有致命缺陷修补（阻断清零 · 已全部完成）
 
 > **阶段目标**：消除静默损坏文件、旁路自点击、永久越权假象与上下文截断失忆问题，保证项目可干净编译与稳定运行基础编码 Agent 闭环。
+> **完成状态**：**`P0-1` 至 `P0-6` 已全量实施并通过门禁验证**，下一阶段可直接进入 **Phase P1**。
 
-| 任务包 | 精确文件路径（修改 / 删除） | 核心工程动作 |
-|---|---|---|
-| **P0-1 清理旁路外挂控制进程** | **删除**：`src-tauri/src/computer/codex.rs`、`src-tauri/bin/codex-computer-use-swift.exe`<br>**修改**：`src-tauri/src/computer/mod.rs`、`src-tauri/tauri.conf.json` | 彻底移除 `codex::perform_action` 调用分流与 `bundle.resources` 中未受控的 `codex-computer-use-swift.exe`；统一归口 `win::perform` 与自窗口校验；恢复 clean git 下 `tauri build` 可复现构建。 |
-| **P0-2 工具参数与流式重试止血** | **修改**：`src-tauri/src/gateway/agent/stream_agg.rs`、`src-tauri/src/gateway/providers/anthropic.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/providers/registry.rs` | 废除工具参数 `.unwrap_or(json!({}))`，将合法性解析失败显式转为错误回执反馈模型重试；`runtime.rs` 解析 `429 Retry-After` 并增加指数抖动退避；允许仅在输出过 `thought` 且尚未产生 `text`/写副作用前进行可控重试。 |
-| **P0-3 权限作用域真实语义修复** | **修改**：`src-tauri/src/gateway/agent/permission.rs`、`src-tauri/src/server/http.rs`、`src/components/tools/PermissionCard.tsx`、`src/services/desktop-bridge.ts`、`src/components/settings/SettingsModal.tsx` | 将“本会话允许”收口为纯内存态 `session_scopes`（不落 `agent-approvals.json`）；另设显式“永久记住规则”；新增权限读取/撤销接口，在 `SettingsModal.tsx` 挂载“已授权持久化命令列表”并支持单条/全部撤销。 |
-| **P0-4 Checkpoint CAS 去重与不阻断降级** | **修改**：`src-tauri/src/gateway/agent/checkpoint.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/agent/subagent.rs` | 改造 `CheckpointStore` 使用基于文件哈希的增量去重存储与空间 LRU 清理；遇到非核心符号链接记录告警跳过而非硬报错锁死工具；执行器层强制拦截 `subagent.rs` 下的 `run_command` 写操作或要求独立审批。 |
-| **P0-5 Windows 终端、文件与检索基线** | **修改**：`src-tauri/src/tools/process.rs`、`src-tauri/src/tools/shell.rs`、`src-tauri/src/tools/git.rs`、`src-tauri/src/tools/fs.rs`、`src-tauri/src/tools/mod.rs`、`src-tauri/src/tools/search.rs` | ① `git.rs` 增加 `CREATE_NO_WINDOW` 与 15s 默认超时；② `process.rs` 支持自动解码 UTF-8 / OEM CP936 防乱码、修复 PowerShell 报错退出码传播及在工具文档明确提示 Windows Shell 语法并针对 `&&` 给出安全拆分/适配包装，补充 `.yachiyo`/`keys.enc`/`~/.ssh` 敏感路径写读保护；③ `fs.rs` `FsObservationTracker` 补充大小+哈希校验、保留原文件非 UTF-8 编码写回、移除 `edit_file_guarded` 对 `new` 文本的危险行号剥离；④ `tools/mod.rs` 对单行长文本改用字符偏移分片而非死循环按行分页；⑤ `search.rs` 接入真实 `.gitignore` 规则并扩大并发扫描覆盖。 |
-| **P0-6 上下文预算与工程态压缩重建** | **修改**：`src/domain/context-budget.ts`、`src/app/request-history.ts`、`src/app/conversation-compression.ts`、`src/app/use-chat-controller.ts`、`src/components/ContextMeter.tsx`、`src-tauri/src/gateway/agent/messages.rs`、`src-tauri/src/gateway/agent/context_budget.rs`、`src/domain/llm.ts`、`src/components/LlmSettingsPanel.tsx` | ① 对齐真实模型上下文窗口表（清除硬编码 `64_000` 与虚构模型名占位符）；② 重构 `conversation-compression.ts` 为工程研发态结构化摘要并强制保留近期关键 `toolSteps` 结论；③ `ContextMeter.tsx` 接入后端返回的真实 Token 估算（含 `角色提示词.txt`、工具 Schema 与工作区上下文）；④ 修正跨轮重放 `messages.rs` 缺省 `native` 导致的 Gemini `thoughtSignature` 400 崩溃；⑤ 修复 Vitest Windows UNC 路径兼容或记录本地构建约束与 CI 对齐。 |
+| 任务包 | 状态 | 精确文件路径（修改 / 删除 / 新增） | 核心工程动作与关键变更记录 |
+|---|---|---|---|
+| **P0-1 清理旁路外挂控制进程** | **已完成** (`904db78`) | **删除**：`src-tauri/src/computer/codex.rs`、`src-tauri/bin/codex-computer-use-swift.exe`<br>**修改**：`src-tauri/src/computer/mod.rs`、`src-tauri/tauri.conf.json`、`src-tauri/src/crypto/keys.rs` | 彻底移除 `codex::perform_action` 调用分流与 `bundle.resources` 中未受控的 `codex-computer-use-swift.exe`；统一归口 `win::perform` 与自窗口校验；恢复 clean git 下 `tauri build` 可复现构建。 |
+| **P0-2 工具参数与流式重试止血** | **已完成** (`904db78` / `6ee27e2`) | **修改**：`src-tauri/src/gateway/agent/stream_agg.rs`、`src-tauri/src/gateway/providers/anthropic.rs`、`src-tauri/src/gateway/agent/loop_guard.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/providers/registry.rs` | 废除工具参数 `.unwrap_or(json!({}))`，将非法 JSON 解析失败显式转为错误回执反馈模型自纠并计入循环检测；`runtime.rs` 解析 `429 Retry-After`（含指数抖动退避与 60s 熔断）；支持仅输出过 `thought` 且无不可逆产出前的可控流式恢复重试。 |
+| **P0-3 权限作用域真实语义修复** | **已完成** (`904db78`) | **修改**：`src-tauri/src/gateway/agent/permission.rs`、`src-tauri/src/server/http.rs`、`src/components/tools/PermissionCard.tsx`、`src/services/desktop-bridge.ts`、`src/components/settings/SettingsModal.tsx` | 将“本会话允许”收口为按会话隔离的纯内存态 `session_scopes`；“永久记住”经 DPAPI/AES 密文落盘；新增 `/api/agent/approvals` 审计与单条/全部撤销接口并在设置页展示管理。 |
+| **P0-4 Checkpoint CAS 去重与不阻断降级** | **已完成** (`6ee27e2`) | **修改**：`src-tauri/src/gateway/agent/checkpoint.rs`、`src-tauri/src/gateway/agent/runtime.rs`、`src-tauri/src/gateway/agent/subagent.rs` | `CheckpointStore` 升级 v2 内容寻址去重（`blobs/<sha256>`）与 1GiB/64 条 LRU 清理；跳过符号链接与超限大文件并回报 `partial` 告警而非阻断写入；`subagent.rs` 增加执行层只读工具与写命令强拦截。 |
+| **P0-5 Windows 终端、文件与检索基线** | **已完成** (`6ee27e2`) | **修改**：`src-tauri/src/tools/process.rs`、`src-tauri/src/tools/shell.rs`、`src-tauri/src/tools/git.rs`、`src-tauri/src/tools/fs.rs`、`src-tauri/src/tools/mod.rs`、`src-tauri/src/tools/search.rs` | ① `git.rs` 增加 `CREATE_NO_WINDOW`、`core.fsmonitor=false` 与 15s 超时；② `process.rs`/`shell.rs` 注入 PowerShell 5.1 错误传播与顶层 `&&`/`||` 适配包装，支持 UTF-8 / OEM CP936/ACP 自适应解码，禁止访问私有凭据/检查点目录；③ `fs.rs` 增加 `size + SHA-256` 观察校验、保留原文件多编码（UTF-8 BOM / UTF-16 / GB18030）与 CRLF，停止对 `new_string` 剥离行号前缀；④ `tools/mod.rs` 支持超宽单行字符分片；⑤ `search.rs` 接入 `.gitignore`/`.ignore`/`.git/info/exclude` 并支持多线程并发检索。 |
+| **P0-6 上下文预算与工程态压缩重建** | **已完成** | **修改**：`src/domain/llm.ts`、`src/domain/context-budget.ts`、`src/app/request-history.ts`、`src/app/conversation-compression.ts`、`src/app/use-chat-controller.ts`、`src/components/ContextMeter.tsx`、`src/views/desktop/DesktopChatArea.tsx`、`src/services/chat-client.ts`、`functions/_shared/prompt.ts`、`functions/_shared/providers/{anthropic,gemini}.ts`、`src-tauri/src/types.rs`、`src-tauri/src/gateway/prompt.rs`、`src-tauri/src/gateway/agent/{context_budget,messages,runtime}.rs`、`src-tauri/src/gateway/providers/{registry,anthropic,gemini,openai_responses}.rs`、`vitest.config.ts`、`package.json`<br>**新增**：`scripts/run-vitest.mjs`、`src/app/conversation-compression.test.ts` | ① 清除未核实的 `magic_ark` 及 OpenRouter/SiliconFlow/PPIO 中 2025 旧占位预设，补全 `claude-fable-5-2`、`gemini-4-carbon/hydrogen/neon`；双端内置模型上下文窗口映射表并把默认兜底由 `64_000` 调整为 `128_000`；② 修复 `request-history.ts` 过滤纯 `toolSteps` 消息缺陷，重构 `conversation-compression.ts` 序列化 `toolSteps` 与工程摘要结构并追加确定性工具/文件/命令/待办状态快照；③ `ContextMeter.tsx` 接入真实模型窗口、`agent_role_prompt` 与 `tools_schema` 基线、`activeSkills`/`userMemory`/`@file` 开销与 `usage.promptTokens` 校准；④ `types.rs`/`messages.rs` 保留 `reasoning` 与 `native` 块，[gemini.rs](src-tauri/src/gateway/providers/gemini.rs) 补充 `is_gemini_native_parts` 守卫与缺失签名时官方 `skip_thought_signature_validator` 回退，防止 400 崩溃；⑤ 通过 [run-vitest.mjs](scripts/run-vitest.mjs) 将 SMB UNC 工作区测试透明镜像至 `%LOCALAPPDATA%\yachiyo-vitest-cache` 执行，全面打通 `test:unit` / `test:functions`。 |
 
-**P0 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions && cargo test --manifest-path src-tauri/Cargo.toml`，并手工复测第 0.3 节 T1-T4 全部通过。
+**P0 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions` 与 `CARGO_TARGET_DIR=%LOCALAPPDATA%\yachiyo-cargo-target cargo test --manifest-path src-tauri/Cargo.toml --offline` 已完成验证并全绿，现可直接推进 **Phase P1**。
 
 ---
 

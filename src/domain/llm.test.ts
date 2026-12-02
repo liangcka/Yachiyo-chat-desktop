@@ -9,6 +9,8 @@ import {
   getProviderMeta,
   isProviderId,
   isValidApiKey,
+  lookupModelContextWindow,
+  resolveModelContextWindow,
   customModelRequestOptions,
   entryDisplayModel,
   normalizeCustomModelSettings,
@@ -210,5 +212,27 @@ describe("custom model settings", () => {
     expect(supportsImageInput({ ...base, custom: { apiFormat: "chat_completions", supportsImage: false } })).toBe(false);
     expect(entryDisplayModel(base)).toBe("m");
     expect(entryDisplayModel({ ...base, custom: { apiFormat: "responses", displayName: "展示" } })).toBe("展示");
+  });
+});
+
+describe("model registry cleanup and context windows", () => {
+  it("excludes unverified vendors and 2025 placeholder presets", () => {
+    expect(MODEL_VENDORS.some((vendor) => vendor.id === "magic_ark")).toBe(false);
+    const openrouter = MODEL_VENDORS.find((vendor) => vendor.id === "openrouter");
+    const siliconflow = MODEL_VENDORS.find((vendor) => vendor.id === "siliconflow");
+    expect(openrouter?.models).not.toContain("anthropic/claude-3.7-sonnet");
+    expect(openrouter?.models).not.toContain("openai/gpt-4o");
+    expect(siliconflow?.models).not.toContain("Qwen/Qwen2.5-72B-Instruct");
+  });
+
+  it("resolves official context windows and honors custom overrides", () => {
+    expect(lookupModelContextWindow("gpt-6-astra")).toBe(1_050_000);
+    expect(lookupModelContextWindow("claude-fable-5-2")).toBe(1_000_000);
+    expect(lookupModelContextWindow("gemini-4-carbon")).toBe(1_048_576);
+    expect(lookupModelContextWindow("anthropic/claude-sonnet-5.5")).toBe(1_000_000);
+    expect(lookupModelContextWindow("step-3.7-flash")).toBe(256_000);
+    expect(lookupModelContextWindow("step-2-16k")).toBe(16_000);
+    expect(resolveModelContextWindow({ model: "gpt-6-luna", custom: { contextWindow: 131_072 } })).toBe(131_072);
+    expect(resolveModelContextWindow({ model: "custom-unknown-model" })).toBe(128_000);
   });
 });

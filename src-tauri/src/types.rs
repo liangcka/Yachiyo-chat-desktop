@@ -27,6 +27,10 @@ pub struct ClientHistoryMessage {
     pub tool_call_id: Option<String>,
     #[serde(rename = "toolName", skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native: Option<Vec<serde_json::Value>>,
 }
 
 /// Agent 循环解析出的一次工具调用（provider 原生 function calling 产物）

@@ -136,6 +136,44 @@ pub fn build_gemini_body(
     body
 }
 
+/// Google Gemini API 为缺失加密签名（如历史迁移或跨厂商续聊）的历史 functionCall 提供的官方跳过校验标记
+const SKIP_THOUGHT_SIGNATURE_VALIDATOR: &str = "skip_thought_signature_validator";
+
+fn is_gemini_native_parts(parts: &[serde_json::Value]) -> bool {
+    !parts.is_empty()
+        && parts.iter().all(|part| {
+            part.is_object()
+                && (part.get("functionCall").is_some()
+                    || part.get("text").is_some()
+                    || part.get("inlineData").is_some())
+        })
+}
+
+fn ensure_gemini_function_call_signatures(parts: &[serde_json::Value]) -> Vec<serde_json::Value> {
+    let has_any_call_signature = parts.iter().any(|part| {
+        part.get("functionCall").is_some()
+            && part
+                .get("thoughtSignature")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.is_empty())
+    });
+    if has_any_call_signature {
+        return parts.to_vec();
+    }
+    parts
+        .iter()
+        .map(|part| {
+            if part.get("functionCall").is_some() {
+                let mut patched = part.clone();
+                patched["thoughtSignature"] = json!(SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+                patched
+            } else {
+                part.clone()
+            }
+        })
+        .collect()
+}
+
 /// Agent 模式请求体：functionDeclarations + functionCall/functionResponse parts
 pub fn build_gemini_agent_body(
     model: &str,
@@ -167,9 +205,9 @@ pub fn build_gemini_agent_body(
                 }
                 contents.push(json!({ "role": "user", "parts": parts }));
             }
-            // Gemini 3 校验当前轮次 functionCall 的 thoughtSignature，缺失即 400，本运行内的轮次原样回传
-            AgentMessage::Assistant { native, .. } if !native.is_empty() => {
-                contents.push(json!({ "role": "model", "parts": native }));
+            // Gemini 3+ 校验 functionCall 的 thoughtSignature：保留原签名，若历史重放缺少签名则写入官方跳过校验标记
+            AgentMessage::Assistant { native, .. } if is_gemini_native_parts(native) => {
+                contents.push(json!({ "role": "model", "parts": ensure_gemini_function_call_signatures(native) }));
             }
             AgentMessage::Assistant { text, tool_calls, .. } => {
                 let mut parts: Vec<serde_json::Value> = Vec::new();
@@ -177,7 +215,10 @@ pub fn build_gemini_agent_body(
                     parts.push(json!({ "text": text }));
                 }
                 for call in tool_calls {
-                    parts.push(json!({ "functionCall": { "name": call.name, "args": call.arguments } }));
+                    parts.push(json!({
+                        "functionCall": { "name": call.name, "args": call.arguments },
+                        "thoughtSignature": SKIP_THOUGHT_SIGNATURE_VALIDATOR,
+                    }));
                 }
                 if !parts.is_empty() {
                     contents.push(json!({ "role": "model", "parts": parts }));
@@ -346,5 +387,53 @@ pub fn extract_gemini_delta(data: &str) -> Option<ExtractedDelta> {
         None
     } else {
         Some(delta)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::ToolInvocation;
+
+    #[test]
+    fn fills_skip_thought_signature_validator_when_history_lacks_native_parts() {
+        let messages = vec![
+            AgentMessage::User { text: "检查目录".to_string(), image_data_url: None },
+            AgentMessage::Assistant {
+                text: String::new(),
+                reasoning: String::new(),
+                tool_calls: vec![ToolInvocation {
+                    id: "call-1".to_string(),
+                    name: "list_directory".to_string(),
+                    arguments: json!({ "path": "." }),
+                }],
+                native: Vec::new(),
+            },
+        ];
+
+        let body = build_gemini_agent_body("gemini-4-argon", &messages, "系统", &[]);
+        let part = &body["contents"][1]["parts"][0];
+        assert_eq!(part["functionCall"]["name"], "list_directory");
+        assert_eq!(part["thoughtSignature"], SKIP_THOUGHT_SIGNATURE_VALIDATOR);
+    }
+
+    #[test]
+    fn falls_back_safely_if_native_blocks_belong_to_other_provider() {
+        let messages = vec![AgentMessage::Assistant {
+            text: "已读取".to_string(),
+            reasoning: String::new(),
+            tool_calls: vec![ToolInvocation {
+                id: "call-2".to_string(),
+                name: "read_file".to_string(),
+                arguments: json!({ "path": "Cargo.toml" }),
+            }],
+            native: vec![json!({ "type": "tool_use", "id": "call-2", "name": "read_file", "input": { "path": "Cargo.toml" } })],
+        }];
+
+        let body = build_gemini_agent_body("gemini-3.8-flash", &messages, "系统", &[]);
+        let parts = body["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(parts[0]["text"], "已读取");
+        assert_eq!(parts[1]["functionCall"]["name"], "read_file");
+        assert_eq!(parts[1]["thoughtSignature"], SKIP_THOUGHT_SIGNATURE_VALIDATOR);
     }
 }

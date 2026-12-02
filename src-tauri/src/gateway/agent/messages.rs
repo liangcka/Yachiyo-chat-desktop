@@ -35,9 +35,9 @@ pub fn history_to_agent_messages(history: &[ClientHistoryMessage]) -> Vec<AgentM
             },
             "assistant" => AgentMessage::Assistant {
                 text: msg.text.clone(),
-                reasoning: String::new(),
+                reasoning: msg.reasoning.clone().unwrap_or_default(),
                 tool_calls: msg.tool_calls.clone().unwrap_or_default(),
-                native: Vec::new(),
+                native: msg.native.clone().unwrap_or_default(),
             },
             _ => AgentMessage::User {
                 text: msg.text.clone(),
@@ -45,4 +45,43 @@ pub fn history_to_agent_messages(history: &[ClientHistoryMessage]) -> Vec<AgentM
             },
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preserves_reasoning_and_native_blocks_from_client_history() {
+        let native_parts = vec![serde_json::json!({
+            "functionCall": { "name": "read_file", "args": { "path": "src/main.rs" } },
+            "thoughtSignature": "sig-turn-1"
+        })];
+        let history = vec![ClientHistoryMessage {
+            role: "assistant".to_string(),
+            text: "读取文件中".to_string(),
+            image_data_url: None,
+            tool_calls: Some(vec![ToolInvocation {
+                id: "call-1".to_string(),
+                name: "read_file".to_string(),
+                arguments: serde_json::json!({ "path": "src/main.rs" }),
+            }]),
+            tool_call_id: None,
+            tool_name: None,
+            reasoning: Some("先读取入口文件确认结构".to_string()),
+            native: Some(native_parts.clone()),
+        }];
+
+        let converted = history_to_agent_messages(&history);
+        assert_eq!(converted.len(), 1);
+        match &converted[0] {
+            AgentMessage::Assistant { text, reasoning, tool_calls, native } => {
+                assert_eq!(text, "读取文件中");
+                assert_eq!(reasoning, "先读取入口文件确认结构");
+                assert_eq!(tool_calls.len(), 1);
+                assert_eq!(native, &native_parts);
+            }
+            _ => panic!("expected AgentMessage::Assistant"),
+        }
+    }
 }

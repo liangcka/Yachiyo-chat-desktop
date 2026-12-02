@@ -1,4 +1,4 @@
-import { shouldCompressContext } from "../domain/context-budget";
+import { REQUEST_CHARACTER_BUDGET, shouldCompressContext } from "../domain/context-budget";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import {
   runWorkspaceFor,
@@ -21,6 +21,7 @@ import { appendContentSegment, finishThoughtSegment } from "../domain/message-co
 import {
   DEFAULT_MAX_TOOL_ROUNDS,
   customModelRequestOptions,
+  resolveModelContextWindow,
   supportsImageInput,
   type ActiveLlmConfig,
 } from "../domain/llm";
@@ -57,9 +58,11 @@ import {
   type ChatState,
 } from "./chat-reducer";
 import {
+  appendPreservedToolState,
   compressionInstruction,
   compressionTriggerUncompressedMessages,
   countUncompressedMessages,
+  formatMessageForCompression,
   parseCompressionOutput,
 } from "./conversation-compression";
 import {
@@ -728,10 +731,13 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
               message.toolSteps !== undefined &&
               message.toolSteps.length > 0
             ) {
+              const desktop = isDesktopApp();
+              const reasoningText = desktop ? message.thought?.trim() : undefined;
               const requestMessages: StreamChatMessage[] = [
                 {
                   role: "assistant",
                   text: "",
+                  ...(reasoningText !== undefined && reasoningText.length > 0 ? { reasoning: reasoningText } : {}),
                   toolCalls: message.toolSteps.map((step) => ({
                     id: step.id,
                     name: step.name,
@@ -761,12 +767,17 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
                 ? await expandFileReferences(text, readReferencedFile)
                 : text;
             const imageDataUrl = images.get(index);
+            const assistantReasoning =
+              isDesktopApp() && message.role === "assistant" ? message.thought?.trim() : undefined;
             const requestMessage: StreamChatMessage = {
               role: message.role,
               text:
                 message.imageId !== undefined && imageDataUrl === undefined
                   ? withOmittedImageNote(expandedText, locale)
                   : expandedText,
+              ...(assistantReasoning !== undefined && assistantReasoning.length > 0
+                ? { reasoning: assistantReasoning }
+                : {}),
             };
             if (imageDataUrl !== undefined) requestMessage.imageDataUrl = imageDataUrl;
             return [requestMessage];
@@ -1591,7 +1602,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
                     conversationId,
                     // 只有能收图的模型才会拿到 look 截图工具
                     vision: activeConfig !== undefined && supportsImageInput(activeConfig),
-                    ...(activeConfig?.custom?.contextWindow !== undefined ? { contextWindow: activeConfig.custom.contextWindow } : {}),
+                    ...(activeConfig !== undefined ? { contextWindow: resolveModelContextWindow(activeConfig) } : {}),
                     ...(activeConfig?.custom !== undefined
                       ? { maxTurns: activeConfig.custom.maxToolRounds ?? DEFAULT_MAX_TOOL_ROUNDS }
                       : {}),
@@ -1703,10 +1714,18 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           );
         }
 
+        let usedCompressionChars =
+          requestMessages.reduce((sum, item) => sum + [...item.text].length, 0) +
+          [...summaryPrompt].length;
         for (const { message, text } of history) {
+          const remaining = Math.max(0, REQUEST_CHARACTER_BUDGET - usedCompressionChars);
+          const baseLength = [...(message.imageId === undefined ? text : withOmittedImageNote(text, snapshot.locale))].length;
+          const toolBudget = remaining > baseLength + 32 ? Math.min(2_400, remaining - baseLength - 16) : 0;
+          const formattedText = formatMessageForCompression(message, text, snapshot.locale, toolBudget);
+          usedCompressionChars += [...formattedText].length;
           requestMessages.push({
             role: message.role,
-            text: message.imageId === undefined ? text : withOmittedImageNote(text, snapshot.locale),
+            text: formattedText,
           });
         }
 
@@ -1749,7 +1768,12 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
         }
 
         const { conversationMemory, userProfile } = parseCompressionOutput(summaryText);
-        if (conversationMemory.length > 0) {
+        const compressedHistoryMessages = history.map((item) => item.message);
+        const enrichedMemory =
+          conversationMemory.length > 0
+            ? appendPreservedToolState(conversationMemory, compressedHistoryMessages, snapshot.locale)
+            : "";
+        if (enrichedMemory.length > 0) {
           // 压缩边界推进到最后一条纳入本次摘要的消息；边界只前进不后退
           const lastIncluded = history[history.length - 1];
           const nextBoundary =
@@ -1760,7 +1784,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
 
           await servicesRef.current.repository.updateConversationSummary(
             conversationId,
-            conversationMemory,
+            enrichedMemory,
             nextTimestamp(),
             nextBoundary,
             nextBoundaryId,
@@ -1771,7 +1795,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           if (isForeground(conversationId) && !controller.signal.aborted) {
             emit({
               type: "context-compressed",
-              summary: conversationMemory,
+              summary: enrichedMemory,
               ...(nextBoundary !== undefined ? { compressedUpTo: nextBoundary } : {}),
               ...(nextBoundaryId !== undefined ? { compressedUpToId: nextBoundaryId } : {}),
               ...(userProfile !== undefined ? { userMemory: userProfile } : {}),

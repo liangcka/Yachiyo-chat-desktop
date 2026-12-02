@@ -27,6 +27,7 @@ import { appendAttachments, COMPOSER_CHARACTER_LIMIT, readTextAttachment, type C
 import { isVideoPath } from "../../features/file-reference/video-links";
 import { ImageProcessingError, maximumSourceBytes } from "../../features/capture/image-processor";
 import { extractLatestTodos, runWorkspaceFor, workspaceBinding } from "../../domain/chat";
+import { DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS, resolveModelContextWindow } from "../../domain/llm";
 import { copyFor } from "../../i18n/messages";
 import { isRetryableChatErrorCode } from "../../services/chat-client";
 import { SKILLS, skillLabel } from "../../skills";
@@ -822,9 +823,24 @@ export function DesktopChatArea({
               compressedUpTo={controller.activeConversation?.compressedUpTo}
               summary={controller.activeConversation?.summary}
               locale={controller.locale}
-              {...(activeLlmEntry?.custom?.contextWindow !== undefined
-                ? { contextLimit: activeLlmEntry.custom.contextWindow }
-                : {})}
+              isDesktop={isDesktopApp()}
+              activeSkills={activeSkills}
+              userMemory={controller.userMemory}
+              webSearch={webSearchSettings?.enabled}
+              hasWorkspace={
+                controller.activeConversation?.workspace !== undefined &&
+                controller.activeConversation?.workspace !== null
+              }
+              {...(isDesktopApp()
+                ? {
+                    contextLimit:
+                      activeLlmEntry !== undefined
+                        ? resolveModelContextWindow(activeLlmEntry)
+                        : DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS,
+                  }
+                : activeLlmEntry?.custom?.contextWindow !== undefined
+                  ? { contextLimit: activeLlmEntry.custom.contextWindow }
+                  : {})}
             />
 
             {/* 生成期间保留停止入口。 */}
