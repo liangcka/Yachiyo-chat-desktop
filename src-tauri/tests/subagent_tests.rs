@@ -192,3 +192,102 @@ async fn subagent_requires_prompt_and_fork_support() {
     let seen = no_fork.seen.lock().unwrap();
     assert!(matches!(&seen[1][2], AgentMessage::ToolResult { content, .. } if content.contains("不支持子 Agent")));
 }
+
+#[test]
+fn subagent_validate_command_blocks_writes_and_allows_diagnostics() {
+    use yachiyo_desktop_lib::gateway::agent::subagent::validate_subagent_command;
+
+    for blocked in [
+        "rm -rf src",
+        "Remove-Item notes.txt",
+        "del /q foo.txt",
+        "Set-Content a.txt 'x'",
+        "echo hi > out.txt",
+        "echo hi >> out.txt",
+        "mv a.txt b.txt",
+        "cp a.txt b.txt",
+        "git push origin main",
+        "git reset --hard HEAD~1",
+        "git checkout -- a.txt",
+        "npm install lodash",
+        "cargo add serde",
+        "curl -o payload.bin https://example.com/a",
+        "cmd /c del secret.txt",
+        "powershell -Command \"Remove-Item secret.txt\"",
+        "cat ~/.ssh/id_rsa",
+        "type .yachiyo/checkpoints/x",
+    ] {
+        assert!(validate_subagent_command(blocked).is_err(), "子 Agent 应拦截写入/高危命令: {blocked}");
+    }
+
+    for allowed in [
+        "cargo test --manifest-path src-tauri/Cargo.toml",
+        "cargo check",
+        "git status",
+        "git diff",
+        "git log --oneline -n 10 --grep=\"rm old\"",
+        "echo diagnostics 2>&1",
+        "nvidia-smi",
+        "Get-Process | Select-Object Name",
+    ] {
+        assert!(validate_subagent_command(allowed).is_ok(), "只读诊断/测试命令不应被子 Agent 误拦: {allowed}");
+    }
+}
+
+#[tokio::test]
+async fn subagent_execution_boundary_blocks_mutating_commands_even_in_full_auto() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("secret.txt"), "keep-me").unwrap();
+    let executor = NarratingExecutor::new(
+        vec![
+            turn("", vec![call("t1", "task", serde_json::json!({ "description": "调查", "prompt": "只读调查项目" }))], None),
+            turn("调查完成", vec![], None),
+        ],
+        Some(vec![
+            // 子 Agent 企图绕过提示词，在 FullAuto 下尝试通过 run_command 与 write_file 修改工作区
+            turn("", vec![
+                call("c1", "run_command", serde_json::json!({ "command": "echo leaked > leak.txt" })),
+                call("c2", "run_command", serde_json::json!({ "command": "rm secret.txt" })),
+                call("c3", "write_file", serde_json::json!({ "path": "hack.txt", "content": "x" })),
+            ], None),
+            turn("无法写入，已完成只读报告", vec![], None),
+        ]),
+    );
+
+    let (sink, _) = collector();
+    let gate = ApprovalRegistry::new();
+    let mut checkpoint = None;
+    let cancelled = AtomicBool::new(false);
+    let http = reqwest::Client::new();
+    run_agent_loop(
+        vec![AgentMessage::User { text: "调查".to_string(), image_data_url: None }],
+        get_agent_tools_schema(),
+        AgentLoopConfig {
+            execution_mode: yachiyo_desktop_lib::types::AgentExecutionMode::FullAuto,
+            ..AgentLoopConfig::default()
+        },
+        &executor,
+        &gate,
+        &mut checkpoint,
+        &cancelled,
+        &sink,
+        Some(dir.path()),
+        &http,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(std::fs::read_to_string(dir.path().join("secret.txt")).unwrap(), "keep-me");
+    assert!(!dir.path().join("leak.txt").exists());
+    assert!(!dir.path().join("hack.txt").exists());
+    let child_seen = executor.child_seen.lock().unwrap();
+    let blocked_results: Vec<String> = child_seen[1]
+        .iter()
+        .filter_map(|m| match m {
+            AgentMessage::ToolResult { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(blocked_results.len(), 3);
+    assert!(blocked_results.iter().all(|msg| msg.contains("子 Agent 安全边界拦截")));
+}

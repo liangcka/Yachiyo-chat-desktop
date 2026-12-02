@@ -33,6 +33,10 @@ const SUBAGENT_TOOL_NAMES: [&str; 9] = [
     "run_command",
 ];
 
+pub fn is_subagent_allowed_tool(name: &str) -> bool {
+    SUBAGENT_TOOL_NAMES.contains(&name)
+}
+
 /// 从主 Agent 本次实际下发的工具集中筛选：只读模式、联网开关等限制自动沿用
 pub fn subagent_tools_schema(parent: &[serde_json::Value]) -> Vec<serde_json::Value> {
     parent
@@ -46,6 +50,370 @@ pub fn subagent_tools_schema(parent: &[serde_json::Value]) -> Vec<serde_json::Va
         })
         .cloned()
         .collect()
+}
+
+fn strip_quotes_and_unescape(token: &str) -> String {
+    let bytes = token.as_bytes();
+    if bytes.len() >= 2 && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"') || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'')) {
+        token[1..token.len() - 1].to_string()
+    } else {
+        token.to_string()
+    }
+}
+
+fn command_stem(token: &str) -> String {
+    let clean = strip_quotes_and_unescape(token).to_ascii_lowercase();
+    let base = clean.rsplit(['/', '\\']).next().unwrap_or(&clean);
+    for ext in [".exe", ".com", ".bat", ".cmd"] {
+        if let Some(stem) = base.strip_suffix(ext) {
+            return stem.to_string();
+        }
+    }
+    base.to_string()
+}
+
+/// 按引号/括号感知把命令拆成按语句分隔的词元序列；同时收集未加引号的重定向目标
+fn split_subagent_segments(command: &str) -> (Vec<Vec<String>>, bool) {
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_seg: Vec<String> = Vec::new();
+    let mut current_tok = String::new();
+    let mut has_unsafe_redirect = false;
+
+    let chars: Vec<char> = command.chars().collect();
+    let mut i = 0usize;
+    let mut quote: Option<char> = None;
+
+    let flush_tok = |seg: &mut Vec<String>, tok: &mut String| {
+        if !tok.is_empty() {
+            seg.push(std::mem::take(tok));
+        }
+    };
+    let flush_seg = |segs: &mut Vec<Vec<String>>, seg: &mut Vec<String>| {
+        if !seg.is_empty() {
+            segs.push(std::mem::take(seg));
+        }
+    };
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if let Some(q) = quote {
+            current_tok.push(ch);
+            if q == '"' && ch == '\\' && i + 1 < chars.len() {
+                i += 1;
+                current_tok.push(chars[i]);
+            } else if ch == q {
+                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                    i += 1;
+                    current_tok.push(chars[i]);
+                } else {
+                    quote = None;
+                }
+            }
+            i += 1;
+            continue;
+        }
+
+        match ch {
+            '"' | '\'' => {
+                quote = Some(ch);
+                current_tok.push(ch);
+                i += 1;
+            }
+            '`' => {
+                if i + 1 < chars.len() {
+                    i += 1;
+                    current_tok.push(chars[i]);
+                }
+                i += 1;
+            }
+            ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
+                flush_tok(&mut current_seg, &mut current_tok);
+                flush_seg(&mut segments, &mut current_seg);
+                if (ch == '|' && chars.get(i + 1) == Some(&'|'))
+                    || (ch == '&' && chars.get(i + 1) == Some(&'&'))
+                {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '>' => {
+                // 识别 2>&1 / 1>&2 / >&1 / >&2 与 >/dev/null 等无副作用重定向，其余输出重定向均判为不安全
+                if matches!(current_tok.as_str(), "1" | "2" | "*" | "&") {
+                    current_tok.clear();
+                } else {
+                    flush_tok(&mut current_seg, &mut current_tok);
+                }
+                let mut j = i + 1;
+                if chars.get(j) == Some(&'>') {
+                    j += 1;
+                }
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let mut target = String::new();
+                if chars.get(j) == Some(&'&') && chars.get(j + 1) != Some(&'&') {
+                    target.push('&');
+                    j += 1;
+                }
+                while j < chars.len()
+                    && !chars[j].is_whitespace()
+                    && !matches!(chars[j], ';' | '|' | '&' | ')' | '}')
+                {
+                    target.push(chars[j]);
+                    j += 1;
+                }
+                let target_lower = strip_quotes_and_unescape(&target).to_ascii_lowercase();
+                let is_safe_dup = matches!(target_lower.as_str(), "&1" | "&2" | "/dev/null" | "nul" | "$null");
+                if !is_safe_dup {
+                    has_unsafe_redirect = true;
+                }
+                i = j;
+            }
+            c if c.is_whitespace() => {
+                flush_tok(&mut current_seg, &mut current_tok);
+                i += 1;
+            }
+            other => {
+                current_tok.push(other);
+                i += 1;
+            }
+        }
+    }
+    flush_tok(&mut current_seg, &mut current_tok);
+    flush_seg(&mut segments, &mut current_seg);
+    (segments, has_unsafe_redirect)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    let clean = strip_quotes_and_unescape(token);
+    if clean.starts_with("$env:") && clean.contains('=') {
+        return true;
+    }
+    let Some((name, _)) = clean.split_once('=') else {
+        return false;
+    };
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// 子 Agent 执行层高危与写入命令拦截：防止子 Agent 在自动批准或确认模式下通过 `run_command` 篡改文件或宿主状态
+pub fn validate_subagent_command(command: &str) -> Result<(), String> {
+    validate_subagent_command_depth(command, 0)
+}
+
+fn validate_subagent_command_depth(command: &str, depth: u8) -> Result<(), String> {
+    if depth > 4 {
+        return Err("子 Agent 禁止深层嵌套脚本执行。".to_string());
+    }
+    if crate::tools::shell::is_dangerous_command(command) {
+        return Err(format!(
+            "子 Agent 安全边界拦截：命令 '{}' 包含高危或受保护路径操作，禁止在子任务中执行。",
+            command
+        ));
+    }
+
+    let (segments, has_unsafe_redirect) = split_subagent_segments(command);
+    if has_unsafe_redirect {
+        return Err("子 Agent 安全边界拦截：子任务为只读调研角色，禁止使用输出重定向写入文件。".to_string());
+    }
+
+    const MUTATING_VERBS: &[&str] = &[
+        "rm", "rmdir", "unlink", "shred", "mv", "cp", "mkdir", "md", "touch", "truncate", "tee", "dd",
+        "install", "ln", "mklink", "chmod", "chown", "chgrp", "attrib", "icacls", "takeown",
+        "remove-item", "ri", "del", "erase", "rd", "move-item", "mi", "move", "copy-item", "cpi",
+        "copy", "robocopy", "xcopy", "rename-item", "rni", "ren", "new-item", "ni", "set-content",
+        "add-content", "ac", "clear-content", "clc", "out-file", "set-item", "si",
+        "set-itemproperty", "new-itemproperty", "remove-itemproperty",
+        "taskkill", "kill", "pkill", "killall", "stop-process", "stop-service", "start-service",
+        "restart-service", "set-executionpolicy",
+    ];
+
+    for seg in segments {
+        let mut idx = 0usize;
+        while idx < seg.len() && is_env_assignment(&seg[idx]) {
+            idx += 1;
+        }
+        if idx >= seg.len() {
+            continue;
+        }
+        let args: Vec<String> = seg[idx..].iter().map(|t| strip_quotes_and_unescape(t)).collect();
+        let verb = command_stem(&args[0]);
+        let rest_lower: Vec<String> = args[1..].iter().map(|s| s.to_ascii_lowercase()).collect();
+
+        // 嵌套 shell（如 cmd /c "..."、powershell -Command "..."、sh -c "..."）递归检查内联命令
+        if matches!(verb.as_str(), "cmd" | "powershell" | "pwsh" | "sh" | "bash" | "zsh") {
+            let mut pos = 1usize;
+            while pos < args.len() {
+                let flag = args[pos].to_ascii_lowercase();
+                if matches!(flag.as_str(), "/c" | "/k" | "-c" | "-command") {
+                    if pos + 1 < args.len() {
+                        let inner = args[pos + 1..].join(" ");
+                        validate_subagent_command_depth(&inner, depth + 1)?;
+                    }
+                    break;
+                }
+                pos += 1;
+            }
+        }
+
+        if MUTATING_VERBS.contains(&verb.as_str()) {
+            return Err(format!(
+                "子 Agent 安全边界拦截：命令 '{}' 包含写入或破坏性动词 '{}'，子任务禁止执行。",
+                command, verb
+            ));
+        }
+
+        // PowerShell `sc` 是 Set-Content 别名；Windows `sc.exe` 控制服务（create/delete/config/start/stop）
+        if verb == "sc" {
+            let is_readonly_sc = rest_lower.first().is_some_and(|sub| {
+                matches!(sub.as_str(), "query" | "queryex" | "qc" | "qdescription" | "qfailure")
+            });
+            if !is_readonly_sc {
+                return Err(format!(
+                    "子 Agent 安全边界拦截：禁止在子任务中执行服务/写入命令 '{}'。",
+                    command
+                ));
+            }
+        }
+
+        // 就地编辑文本工具
+        if matches!(verb.as_str(), "sed" | "perl")
+            && rest_lower.iter().any(|a| a == "-i" || a.starts_with("-i") || a == "--in-place")
+        {
+            return Err(format!(
+                "子 Agent 安全边界拦截：禁止在子任务中使用 '{}' 原地修改文件。",
+                verb
+            ));
+        }
+
+        // git 只放行只读查询子命令，拦截所有会改动仓库/工作区状态的子命令
+        if verb == "git" {
+            let mut j = 0usize;
+            while j < rest_lower.len() {
+                let tok = &rest_lower[j];
+                if tok == "-c" || tok == "--git-dir" || tok == "--work-tree" {
+                    j += 2;
+                } else if tok.starts_with('-') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(sub) = rest_lower.get(j) {
+                const MUTATING_GIT: &[&str] = &[
+                    "add", "am", "apply", "bisect", "checkout", "cherry-pick", "clean", "clone",
+                    "commit", "init", "merge", "mv", "pull", "push", "rebase", "reset", "restore",
+                    "revert", "rm", "switch", "tag", "gc", "prune",
+                ];
+                if MUTATING_GIT.contains(&sub.as_str()) {
+                    return Err(format!(
+                        "子 Agent 安全边界拦截：禁止执行变更 Git 状态的命令 'git {}'。",
+                        sub
+                    ));
+                }
+                if sub == "stash"
+                    && !rest_lower
+                        .get(j + 1)
+                        .is_some_and(|act| matches!(act.as_str(), "list" | "show"))
+                {
+                    return Err("子 Agent 安全边界拦截：禁止执行变更暂存区的 'git stash' 操作。".to_string());
+                }
+                if sub == "branch"
+                    && rest_lower[j + 1..]
+                        .iter()
+                        .any(|a| matches!(a.as_str(), "-d" | "-m" | "-c" | "--delete" | "--move" | "--copy")
+                            || args[1 + j + 1..].iter().any(|raw| matches!(raw.as_str(), "-D" | "-M" | "-C")))
+                {
+                    return Err("子 Agent 安全边界拦截：禁止修改或删除 Git 分支。".to_string());
+                }
+                if sub == "config" {
+                    let has_write_flag = rest_lower[j + 1..].iter().any(|a| {
+                        matches!(a.as_str(), "--add" | "--unset" | "--unset-all" | "--replace-all")
+                    });
+                    let positionals: Vec<&String> = rest_lower[j + 1..]
+                        .iter()
+                        .filter(|a| !a.starts_with('-'))
+                        .collect();
+                    if has_write_flag || positionals.len() >= 2 {
+                        return Err("子 Agent 安全边界拦截：禁止修改 Git 配置。".to_string());
+                    }
+                }
+            }
+        }
+
+        // 包管理器安装/卸载/发布
+        if matches!(verb.as_str(), "npm" | "pnpm" | "yarn")
+            && rest_lower.first().is_some_and(|sub| {
+                matches!(
+                    sub.as_str(),
+                    "install" | "i" | "ci" | "add" | "remove" | "rm" | "uninstall" | "update" | "up" | "publish" | "link"
+                )
+            })
+        {
+            return Err(format!("子 Agent 安全边界拦截：禁止在子任务中安装或修改依赖 '{}'。", command));
+        }
+        if matches!(verb.as_str(), "pip" | "pip3")
+            && rest_lower.first().is_some_and(|sub| matches!(sub.as_str(), "install" | "uninstall"))
+        {
+            return Err(format!("子 Agent 安全边界拦截：禁止在子任务中安装或卸载 Python 包 '{}'。", command));
+        }
+        if verb == "cargo"
+            && rest_lower.first().is_some_and(|sub| matches!(sub.as_str(), "install" | "uninstall" | "add" | "remove" | "update"))
+        {
+            return Err(format!("子 Agent 安全边界拦截：禁止在子任务中修改 Cargo 依赖 '{}'。", command));
+        }
+        if matches!(verb.as_str(), "winget" | "choco" | "scoop" | "brew" | "apt" | "apt-get")
+            && rest_lower.iter().any(|a| matches!(a.as_str(), "install" | "uninstall" | "remove" | "upgrade"))
+        {
+            return Err(format!("子 Agent 安全边界拦截：禁止在子任务中变更系统软件包 '{}'。", command));
+        }
+
+        // 注册表与账户修改
+        if verb == "reg"
+            && rest_lower.first().is_some_and(|sub| matches!(sub.as_str(), "add" | "delete" | "import" | "restore" | "copy" | "save"))
+        {
+            return Err("子 Agent 安全边界拦截：禁止修改 Windows 注册表。".to_string());
+        }
+        if verb == "net"
+            && rest_lower.first().is_some_and(|sub| matches!(sub.as_str(), "user" | "localgroup" | "stop" | "start"))
+        {
+            return Err("子 Agent 安全边界拦截：禁止修改系统账户或服务状态。".to_string());
+        }
+
+        // 网络写操作或下载写盘
+        if matches!(verb.as_str(), "curl" | "wget")
+            && (rest_lower.iter().any(|a| matches!(a.as_str(), "-o" | "--output" | "-d" | "--data" | "--data-raw" | "--data-binary"))
+                || args[1..].iter().any(|a| a == "-O")
+                || rest_lower.windows(2).any(|w| matches!(w[0].as_str(), "-x" | "--request") && matches!(w[1].as_str(), "post" | "put" | "delete" | "patch")))
+        {
+            return Err("子 Agent 安全边界拦截：禁止在子任务中执行网络写入或下载落盘。".to_string());
+        }
+        if matches!(verb.as_str(), "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm")
+            && (rest_lower.iter().any(|a| a == "-outfile")
+                || rest_lower.windows(2).any(|w| w[0] == "-method" && matches!(w[1].as_str(), "post" | "put" | "delete" | "patch")))
+        {
+            return Err("子 Agent 安全边界拦截：禁止在子任务中执行网络写入或下载落盘。".to_string());
+        }
+
+        // 内联脚本显式文件写入特征
+        if matches!(verb.as_str(), "python" | "python3" | "node" | "powershell" | "pwsh") {
+            let joined = rest_lower.join(" ");
+            if joined.contains("writefile")
+                || joined.contains("appendfile")
+                || joined.contains("write_text")
+                || joined.contains("write_bytes")
+                || joined.contains("rmsync")
+                || joined.contains("unlinksync")
+                || joined.contains("set-content")
+                || joined.contains("out-file")
+                || joined.contains("remove-item")
+            {
+                return Err("子 Agent 安全边界拦截：禁止通过内联脚本执行文件写入或删除操作。".to_string());
+            }
+        }
+    }
+
+    Ok(())
 }
 
 pub fn build_subagent_system_prompt(workspace_root: Option<&Path>) -> String {
@@ -138,8 +506,12 @@ pub async fn run_subagent(
         LoopEmit::Event(_) => {}
     });
 
-    // 子循环沿用运行编号与进程表：子任务的审批属于同一运行，命令同样可查询与停止
-    let child_config = AgentLoopConfig { max_turns: Some(SUBAGENT_MAX_TURNS), ..config.clone() };
+    // 子循环沿用运行编号与进程表：子任务的审批属于同一运行，命令同样可查询与停止，并强制启用子 Agent 执行边界
+    let child_config = AgentLoopConfig {
+        max_turns: Some(SUBAGENT_MAX_TURNS),
+        is_subagent: true,
+        ..config.clone()
+    };
     let outcome = run_nested_loop(
         vec![AgentMessage::User { text: prompt.to_string(), image_data_url: None }],
         tools_schema,

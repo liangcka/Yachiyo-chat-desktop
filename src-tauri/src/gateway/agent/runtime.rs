@@ -70,6 +70,8 @@ pub struct AgentLoopConfig {
     pub context_budget: Option<ContextBudget>,
     /// 交付前执行反馈的语言
     pub locale: ChatLocale,
+    /// 当前是否处于子 Agent 只读边界内运行；启用后在执行层拦截写类工具与高危/写入命令
+    pub is_subagent: bool,
 }
 
 impl Default for AgentLoopConfig {
@@ -86,6 +88,7 @@ impl Default for AgentLoopConfig {
             supplements: None,
             context_budget: None,
             locale: ChatLocale::ZhCn,
+            is_subagent: false,
         }
     }
 }
@@ -511,10 +514,29 @@ pub async fn run_agent_loop_ext(
                 continue;
             }
 
+            let subagent_error = if config.is_subagent {
+                if !crate::gateway::agent::subagent::is_subagent_allowed_tool(&call.name) {
+                    Some(format!(
+                        "子 Agent 安全边界拦截：只读子任务禁止调用工具 '{}'。",
+                        call.name
+                    ))
+                } else if call.name == "run_command" {
+                    call.arguments
+                        .get("command")
+                        .and_then(|v| v.as_str())
+                        .and_then(|cmd| crate::gateway::agent::subagent::validate_subagent_command(cmd).err())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             // 无项目的无效路径不进入批准等待；执行边界仍会重新校验实际路径。
             let path_arg = call.arguments.get("path").and_then(|value| value.as_str());
             let external_read = is_unbound_file_read(&call.name, &call.arguments, workspace_root);
-            let path_error = if external_read {
+            let path_error = if let Some(err) = subagent_error {
+                Some(err)
+            } else if external_read {
                 crate::tools::fs::resolve_unbound_read_path(path_arg.unwrap_or(".")).err()
             } else if workspace_root.is_none() && matches!(call.name.as_str(), "write_file" | "edit_file") {
                 let path = path_arg.unwrap_or("");
@@ -631,9 +653,28 @@ pub async fn run_agent_loop_ext(
             let (output, is_error) = if approved {
                 let auth = ToolAuthorization::Agent { mode: config.execution_mode, approved };
                 let preparation = authorize_tool(&call.name, auth).and_then(|_| {
+                    if config.is_subagent {
+                        if !crate::gateway::agent::subagent::is_subagent_allowed_tool(&call.name) {
+                            return Err(format!(
+                                "子 Agent 安全边界拦截：只读子任务禁止调用工具 '{}'。",
+                                call.name
+                            ));
+                        }
+                        if call.name == "run_command" {
+                            if let Some(cmd) = call.arguments.get("command").and_then(|v| v.as_str()) {
+                                crate::gateway::agent::subagent::validate_subagent_command(cmd)?;
+                            }
+                        }
+                    }
                     if tool_risk(&call.name) == Some(ToolRisk::Write) && !turn_checkpoint_created {
                         if let Some(cp) = checkpoint.as_mut() {
                             cp.capture_turn(turn)?;
+                            for warning in cp.last_warnings() {
+                                sink(LoopEmit::Event(ClientStreamEvent::RunNote {
+                                    kind: RUN_NOTE_CHECKPOINT_WARNING.to_string(),
+                                    detail: serde_json::json!({ "turn": turn, "message": warning }),
+                                }));
+                            }
                         }
                         turn_checkpoint_created = true;
                     }
@@ -1024,18 +1065,38 @@ impl TurnExecutor for HttpTurnExecutor {
                 let res = match res {
                     Ok(res) => res,
                     Err(error) if can_retry => {
-                        tracing::warn!("Agent 上游网络错误，第 {} 次重试: {}", attempt, error);
-                        tokio::time::sleep(upstream_retry_delay(attempt)).await;
+                        let delay = compute_retry_delay(attempt, None)
+                            .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
+                        tracing::warn!(
+                            "Agent 上游网络错误，等待 {}ms 后第 {} 次重试: {}",
+                            delay.as_millis(),
+                            attempt,
+                            error
+                        );
+                        tokio::time::sleep(delay).await;
                         continue 'attempts;
                     }
                     Err(error) => return Err(format!("上游网络错误: {}", error)),
                 };
                 if !res.status().is_success() {
                     let status = res.status();
+                    let retry_after = parse_retry_after(res.headers());
                     if can_retry && is_transient_status(status) {
-                        tracing::warn!("Agent 上游暂时不可用 ({})，第 {} 次重试", status, attempt);
-                        tokio::time::sleep(upstream_retry_delay(attempt)).await;
-                        continue 'attempts;
+                        if let Some(delay) = compute_retry_delay(attempt, retry_after) {
+                            tracing::warn!(
+                                "Agent 上游暂时不可用 ({})，等待 {}ms 后第 {} 次重试",
+                                status,
+                                delay.as_millis(),
+                                attempt
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue 'attempts;
+                        }
+                        tracing::warn!(
+                            "Agent 上游 ({}) Retry-After 超过 {} 秒上限，触发限流熔断不再重试",
+                            status,
+                            UPSTREAM_MAX_RETRY_AFTER_SECS
+                        );
                     }
                     let text = res.text().await.unwrap_or_default();
                     // 档位取值或字段不被该模型接受时去掉强度字段重发，而不是让整个运行失败
@@ -1063,25 +1124,50 @@ impl TurnExecutor for HttpTurnExecutor {
                 let mut usage: Option<TokenUsage> = None;
                 let mut sse = crate::gateway::stream::SseDecoder::default();
                 let mut byte_stream = res.bytes_stream();
-                // 已向前端下发过内容就不能再整轮重放，否则界面会出现重复的思考与正文
-                let mut emitted = false;
+                // 仅在纯 thought（尚未产出正文、来源或工具调用）且未越过可恢复边界时允许整轮重试
+                let mut emitted_thought = false;
+                let mut has_irreversible_output = false;
+                let mut saw_stream_end = false;
                 let mut truncated = false;
 
                 while let Some(chunk_res) = byte_stream.next().await {
                     let bytes = match chunk_res {
                         Ok(bytes) => bytes,
-                        Err(error) if can_retry && !emitted => {
-                            tracing::warn!("Agent 上游流在输出前中断，第 {} 次重试: {}", attempt, error);
-                            tokio::time::sleep(upstream_retry_delay(attempt)).await;
+                        Err(error) if can_retry && !has_irreversible_output => {
+                            let delay = compute_retry_delay(attempt, None)
+                                .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
+                            if emitted_thought {
+                                tracing::warn!(
+                                    "Agent 上游流在纯思考阶段中断，等待 {}ms 后第 {} 次重试: {}",
+                                    delay.as_millis(),
+                                    attempt,
+                                    error
+                                );
+                                sink(LoopEmit::Event(ClientStreamEvent::Thought {
+                                    text: "\n[连接中断，正在重试…]\n".to_string(),
+                                }));
+                            } else {
+                                tracing::warn!(
+                                    "Agent 上游流在输出前中断，等待 {}ms 后第 {} 次重试: {}",
+                                    delay.as_millis(),
+                                    attempt,
+                                    error
+                                );
+                            }
+                            tokio::time::sleep(delay).await;
                             continue 'attempts;
                         }
                         Err(error) => return Err(format!("上游流读取失败: {}", error)),
                     };
                     for data_str in sse.push(&bytes) {
                         if data_str == "[DONE]" {
+                            saw_stream_end = true;
                             continue;
                         }
                         native.push(&data_str);
+                        if is_stream_terminal_marker(protocol, &data_str) {
+                            saw_stream_end = true;
+                        }
                         truncated = truncated || is_output_limit_stop(protocol, &data_str);
                         let delta = match protocol {
                             WireProtocol::ChatCompletions => openai_parser.parse(&data_str),
@@ -1092,7 +1178,7 @@ impl TurnExecutor for HttpTurnExecutor {
                         let Some(delta) = delta else { continue };
                         if let Some(sources) = delta.sources {
                             if !sources.is_empty() {
-                                emitted = true;
+                                has_irreversible_output = true;
                                 sink(LoopEmit::Event(ClientStreamEvent::Sources { sources }));
                             }
                         }
@@ -1103,7 +1189,7 @@ impl TurnExecutor for HttpTurnExecutor {
                             if !thought.is_empty() {
                                 reasoning.push_str(&thought);
                                 let repeating = thought_repetition.push(&thought);
-                                emitted = true;
+                                emitted_thought = true;
                                 sink(LoopEmit::Event(ClientStreamEvent::Thought { text: thought }));
                                 // 丢弃响应流即断开上游连接，不再为退化输出继续计费
                                 if repeating {
@@ -1115,17 +1201,39 @@ impl TurnExecutor for HttpTurnExecutor {
                             if !content.is_empty() {
                                 full_text.push_str(&content);
                                 let repeating = text_repetition.push(&content);
-                                emitted = true;
+                                has_irreversible_output = true;
                                 sink(LoopEmit::Event(ClientStreamEvent::Delta { text: content }));
                                 if repeating {
                                     return Err(REPETITION_LOOP_DETECTED.to_string());
                                 }
                             }
                         }
-                        for tc in &delta.tool_calls {
-                            agg.push(tc);
+                        if !delta.tool_calls.is_empty() {
+                            has_irreversible_output = true;
+                            for tc in &delta.tool_calls {
+                                agg.push(tc);
+                            }
                         }
                     }
+                }
+
+                // 若连接在纯思考阶段无结束标记提前断开，未产出正文或工具调用时允许按瞬断重发
+                if !saw_stream_end && emitted_thought && !has_irreversible_output {
+                    if can_retry {
+                        let delay = compute_retry_delay(attempt, None)
+                            .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
+                        tracing::warn!(
+                            "Agent 上游流在纯思考阶段提前结束（缺少结束标记），等待 {}ms 后第 {} 次重试",
+                            delay.as_millis(),
+                            attempt
+                        );
+                        sink(LoopEmit::Event(ClientStreamEvent::Thought {
+                            text: "\n[流提前中断，正在重试…]\n".to_string(),
+                        }));
+                        tokio::time::sleep(delay).await;
+                        continue 'attempts;
+                    }
+                    return Err("上游流在思考阶段提前结束，未返回正文或工具调用".to_string());
                 }
 
                 // 截断的轮次里工具参数可能不完整，不能照常执行，整轮按截断结束
@@ -1275,16 +1383,206 @@ impl NativeTurnCollector {
     }
 }
 
-/// 单轮上游请求的最多尝试次数；只在尚未向前端输出任何内容时重试，避免界面重复
+/// 单轮上游请求的最多尝试次数；可在输出前或纯 thought（无正文、来源与工具调用）阶段重试
 pub const UPSTREAM_MAX_ATTEMPTS: u32 = 3;
+const RETRY_BASE_DELAY_MS: u64 = 1_500;
+const RETRY_MAX_BACKOFF_MS: u64 = 30_000;
+/// `Retry-After` 超过此阈值时直接熔断，避免交互链路长时间空等
+pub const UPSTREAM_MAX_RETRY_AFTER_SECS: u64 = 60;
 
 /// 限流、过载与网关类错误通常几秒内恢复，值得原样重发
 pub fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
 }
 
-fn upstream_retry_delay(attempt: u32) -> Duration {
-    Duration::from_millis(1_500 * u64::from(attempt))
+/// 协议层是否已经收到明确的一轮流结束标记（用于区分正常结束与纯思考阶段意外断流）
+fn is_stream_terminal_marker(protocol: WireProtocol, data: &str) -> bool {
+    let quick_hit = match protocol {
+        WireProtocol::ChatCompletions => data.contains("finish_reason"),
+        WireProtocol::Anthropic => data.contains("message_stop") || data.contains("stop_reason"),
+        WireProtocol::Gemini => data.contains("finishReason"),
+        WireProtocol::Responses => data.contains("response.completed") || data.contains("response.incomplete") || data.contains("response.failed"),
+    };
+    if !quick_hit {
+        return false;
+    }
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(data) else { return false };
+    match protocol {
+        WireProtocol::ChatCompletions => value.pointer("/choices/0/finish_reason").and_then(|v| v.as_str()).is_some(),
+        WireProtocol::Anthropic => {
+            value.get("type").and_then(|v| v.as_str()) == Some("message_stop")
+                || value.pointer("/delta/stop_reason").and_then(|v| v.as_str()).is_some()
+        }
+        WireProtocol::Gemini => value.pointer("/candidates/0/finishReason").and_then(|v| v.as_str()).is_some(),
+        WireProtocol::Responses => matches!(
+            value.get("type").and_then(|v| v.as_str()),
+            Some("response.completed" | "response.incomplete" | "response.failed")
+        ),
+    }
+}
+
+/// 从响应头提取 `Retry-After` 等待时长；支持秒数与 RFC 9110 HTTP-date
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let raw = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    parse_retry_after_value(raw, std::time::SystemTime::now())
+}
+
+pub fn parse_retry_after_value(raw: &str, now: std::time::SystemTime) -> Option<Duration> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(secs) = trimmed.parse::<u64>() {
+        return Some(Duration::from_secs(secs));
+    }
+    if let Ok(secs) = trimmed.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            let clamped = secs.min(86_400.0 * 365.0);
+            return Some(Duration::from_secs_f64(clamped));
+        }
+        return None;
+    }
+    let target = parse_http_date(trimmed)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_http_date(raw: &str) -> Option<std::time::SystemTime> {
+    let trimmed = raw.trim();
+    let (year, month, day, h, m, s) = if let Some((_, rest)) = trimmed.split_once(',') {
+        let mut parts = rest.split_whitespace();
+        let date_part = parts.next()?;
+        let time_or_year = parts.next()?;
+        if date_part.contains('-') {
+            // RFC 850: "21-Oct-15 07:28:00 GMT"
+            let mut dp = date_part.split('-');
+            let d: u8 = dp.next()?.parse().ok()?;
+            let mon = parse_month(dp.next()?)?;
+            let yy: i64 = dp.next()?.parse().ok()?;
+            let y = if yy >= 70 { 1900 + yy } else { 2000 + yy };
+            let (h, m, s) = parse_hms(time_or_year)?;
+            if parts.next()? != "GMT" || parts.next().is_some() {
+                return None;
+            }
+            (y, mon, d, h, m, s)
+        } else {
+            // IMF-fixdate: "21 Oct 2015 07:28:00 GMT"
+            let d: u8 = date_part.parse().ok()?;
+            let mon = parse_month(time_or_year)?;
+            let y: i64 = parts.next()?.parse().ok()?;
+            let (h, m, s) = parse_hms(parts.next()?)?;
+            if parts.next()? != "GMT" || parts.next().is_some() {
+                return None;
+            }
+            (y, mon, d, h, m, s)
+        }
+    } else {
+        // asctime: "Wed Oct 21 07:28:00 2015"
+        let mut parts = trimmed.split_whitespace();
+        let _weekday = parts.next()?;
+        let mon = parse_month(parts.next()?)?;
+        let d: u8 = parts.next()?.parse().ok()?;
+        let (h, m, s) = parse_hms(parts.next()?)?;
+        let y: i64 = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        (y, mon, d, h, m, s)
+    };
+
+    if !(1..=12).contains(&month) || day == 0 || day > days_in_month(year, month) || h > 23 || m > 59 || s > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let secs = days * 86_400 + i64::from(h) * 3_600 + i64::from(m) * 60 + i64::from(s.min(59));
+    if secs >= 0 {
+        Some(std::time::UNIX_EPOCH + Duration::from_secs(secs as u64))
+    } else {
+        std::time::UNIX_EPOCH.checked_sub(Duration::from_secs(secs.unsigned_abs()))
+    }
+}
+
+fn parse_month(name: &str) -> Option<u8> {
+    match name {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(hms: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = hms.split(':');
+    let h = parts.next()?.parse().ok()?;
+    let m = parts.next()?.parse().ok()?;
+    let s = parts.next()?.parse().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((h, m, s))
+}
+
+fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = i64::from(month);
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 指数退避区间（毫秒）：用于验证未携带 `Retry-After` 时的退避增长与 ±25% 抖动范围
+pub fn exponential_backoff_bounds_ms(attempt: u32) -> (u64, u64) {
+    let shift = attempt.saturating_sub(1).min(5);
+    let base = RETRY_BASE_DELAY_MS.saturating_mul(1u64 << shift).min(RETRY_MAX_BACKOFF_MS);
+    let min_ms = base * 750 / 1000;
+    let max_ms = (base * 1250 / 1000).min(RETRY_MAX_BACKOFF_MS);
+    (min_ms, max_ms)
+}
+
+/// 计算本次重试等待时长；当服务端要求的 `Retry-After` 超出上限时返回 None 触发熔断
+pub fn compute_retry_delay(attempt: u32, retry_after: Option<Duration>) -> Option<Duration> {
+    if let Some(delay) = retry_after {
+        let cap = Duration::from_secs(UPSTREAM_MAX_RETRY_AFTER_SECS);
+        if delay > cap {
+            return None;
+        }
+        let jitter_ms = if delay.is_zero() {
+            rand::random::<u64>() % 51
+        } else {
+            rand::random::<u64>() % 201
+        };
+        return Some((delay + Duration::from_millis(jitter_ms)).min(cap));
+    }
+    let (min_ms, max_ms) = exponential_backoff_bounds_ms(attempt);
+    let span = max_ms.saturating_sub(min_ms);
+    let ms = if span == 0 {
+        min_ms
+    } else {
+        min_ms + (rand::random::<u64>() % (span + 1))
+    };
+    Some(Duration::from_millis(ms))
 }
 
 /// Agent 模式的 /api/chat 入口：SSE 流承载完整多轮运行
@@ -1442,6 +1740,7 @@ pub fn run_agent_chat_stream(
             supplements: Some(Arc::clone(&run_handle.control().supplements)),
             context_budget: Some(context_budget),
             locale: request.locale,
+            is_subagent: false,
         };
         let supplements = Arc::clone(&run_handle.control().supplements);
         events.push(encode_client_event(&ClientStreamEvent::RunStarted {
@@ -1554,6 +1853,7 @@ pub const DONE_REASON_CONTEXT_OVERFLOW: &str = "context_overflow";
 pub const RUN_NOTE_CONTEXT_COMPACTED: &str = "context_compacted";
 pub const RUN_NOTE_CONTEXT_OVERFLOW: &str = "context_overflow";
 pub const RUN_NOTE_VERIFICATION_REMINDER: &str = "verification_reminder";
+pub const RUN_NOTE_CHECKPOINT_WARNING: &str = "checkpoint_warning";
 
 /// 解析请求携带的运行工作区；缺省表示该运行不绑定项目
 pub fn resolve_run_workspace(workspace: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {

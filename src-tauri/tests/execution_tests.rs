@@ -284,27 +284,28 @@ fn persistent_snapshots_restore_modified_deleted_and_created_files_in_turn_order
 
 #[test]
 fn corrupted_backup_fails_before_changing_workspace() {
+    use yachiyo_desktop_lib::gateway::agent::checkpoint::CheckpointStore;
     let dir = temp_workspace();
     std::fs::write(dir.path().join("source.txt"), "before").unwrap();
     let mut store = checkpoint_store(dir.path(), "integrity");
     let checkpoint = store.capture_turn(1).unwrap();
     std::fs::write(dir.path().join("source.txt"), "after").unwrap();
     std::fs::write(dir.path().join("created.txt"), "keep").unwrap();
-    std::fs::write(
-        store
-            .storage_directory()
-            .unwrap()
-            .join(&checkpoint.id)
-            .join("0"),
-        "tamper",
-    )
-    .unwrap();
+    // 篡改 CAS blobs 目录下对应 content-addressed 对象文件
+    let blobs_dir = store.storage_directory().unwrap().join("blobs");
+    let blob_entry = std::fs::read_dir(&blobs_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.is_file())
+        .expect("应存在 CAS 对象文件");
+    std::fs::write(blob_entry, "tamper").unwrap();
     assert!(restore_checkpoint(dir.path(), &checkpoint.id).is_err());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("source.txt")).unwrap(),
         "after"
     );
     assert!(dir.path().join("created.txt").exists());
+    let _ = CheckpointStore::list_with_storage;
 }
 
 #[test]
@@ -714,10 +715,11 @@ fn checkpoints_refuse_storage_overlapping_workspace() {
 
 #[cfg(windows)]
 #[test]
-fn checkpoints_reject_junctions_in_workspace_and_storage() {
+fn checkpoints_reject_junctions_in_storage_and_skip_in_workspace() {
     for storage in [false, true] {
         let dir = temp_workspace();
         let outside = temp_workspace();
+        std::fs::write(outside.path().join("keep.txt"), "external").unwrap();
         let link = if storage {
             storage_base(dir.path())
         } else {
@@ -735,7 +737,25 @@ fn checkpoints_reject_junctions_in_workspace_and_storage() {
             String::from_utf8_lossy(&status.stderr)
         );
         let mut checkpoint = checkpoint_store(dir.path(), "junction");
-        assert!(checkpoint.capture_turn(1).is_err());
+        if storage {
+            assert!(checkpoint.capture_turn(1).is_err());
+        } else {
+            // 工作区中的符号链接/联接只跳过并记录告警，不得阻断正常写操作
+            std::fs::write(dir.path().join("src.txt"), "v1").unwrap();
+            let cp = checkpoint.capture_turn(1).expect("工作区联接不应阻断快照");
+            assert!(
+                checkpoint
+                    .last_warnings()
+                    .iter()
+                    .any(|w| w.contains("跳过") && w.contains("linked")),
+                "应记录跳过联接告警: {:?}",
+                checkpoint.last_warnings()
+            );
+            std::fs::write(dir.path().join("src.txt"), "v2").unwrap();
+            restore_checkpoint(dir.path(), &cp.id).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("src.txt")).unwrap(), "v1");
+            assert_eq!(std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(), "external");
+        }
         assert!(write_file(
             if storage {
                 ".yachiyo/checkpoints/forbidden"
@@ -753,19 +773,29 @@ fn checkpoints_reject_junctions_in_workspace_and_storage() {
 
 #[cfg(unix)]
 #[test]
-fn checkpoints_reject_symlinks_in_workspace_and_storage() {
+fn checkpoints_reject_symlinks_in_storage_and_skip_in_workspace() {
     for storage in [false, true] {
         let dir = temp_workspace();
         let outside = temp_workspace();
+        std::fs::write(outside.path().join("keep.txt"), "external").unwrap();
         let link = if storage {
             storage_base(dir.path())
         } else {
             dir.path().join("linked")
         };
         std::os::unix::fs::symlink(outside.path(), &link).unwrap();
-        assert!(checkpoint_store(dir.path(), "symlink")
-            .capture_turn(1)
-            .is_err());
+        let mut checkpoint = checkpoint_store(dir.path(), "symlink");
+        if storage {
+            assert!(checkpoint.capture_turn(1).is_err());
+        } else {
+            std::fs::write(dir.path().join("src.txt"), "v1").unwrap();
+            let cp = checkpoint.capture_turn(1).expect("工作区符号链接不应阻断快照");
+            assert!(checkpoint.last_warnings().iter().any(|w| w.contains("linked")));
+            std::fs::write(dir.path().join("src.txt"), "v2").unwrap();
+            restore_checkpoint(dir.path(), &cp.id).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.path().join("src.txt")).unwrap(), "v1");
+            assert_eq!(std::fs::read_to_string(outside.path().join("keep.txt")).unwrap(), "external");
+        }
         assert!(write_file(
             if storage {
                 ".yachiyo/checkpoints/forbidden"
@@ -778,6 +808,63 @@ fn checkpoints_reject_symlinks_in_workspace_and_storage() {
         .is_err());
         assert!(!outside.path().join("forbidden").exists());
     }
+}
+
+#[test]
+fn checkpoint_cas_deduplicates_blobs_filters_large_files_and_prunes_lru() {
+    let dir = temp_workspace();
+    std::fs::write(dir.path().join("shared.txt"), "A".repeat(4096)).unwrap();
+    // 17 MiB 稀疏大文件：验证单文件上限跳过与恢复时不误删
+    let big_file = dir.path().join("assets_big.bin");
+    std::fs::File::create(&big_file)
+        .unwrap()
+        .set_len(17 * 1024 * 1024)
+        .unwrap();
+
+    let mut store = checkpoint_store(dir.path(), "cas-run").with_limits(10_000, 3);
+    let cp1 = store.capture_turn(1).unwrap();
+    assert!(
+        store
+            .last_warnings()
+            .iter()
+            .any(|w| w.contains("assets_big.bin")),
+        "应告警跳过大文件"
+    );
+
+    let blobs_dir = store.storage_directory().unwrap().join("blobs");
+    let first_blobs: Vec<_> = std::fs::read_dir(&blobs_dir).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!(first_blobs.len(), 1);
+    let blob_a_path = first_blobs[0].clone();
+
+    // 第 2 轮 shared.txt 未修改：CAS 应复用已有对象而不重复落盘
+    std::fs::write(dir.path().join("turn2.txt"), "B".repeat(2048)).unwrap();
+    let cp2 = store.capture_turn(2).unwrap();
+    assert_eq!(std::fs::read_dir(&blobs_dir).unwrap().count(), 2);
+
+    // 修改 shared.txt 后恢复 cp1：shared.txt 回到 v1，turn2.txt 删除，大文件 assets_big.bin 保留
+    std::fs::write(dir.path().join("shared.txt"), "modified").unwrap();
+    restore_checkpoint(dir.path(), &cp1.id).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("shared.txt")).unwrap(),
+        "A".repeat(4096)
+    );
+    assert!(!dir.path().join("turn2.txt").exists());
+    assert!(big_file.exists());
+
+    // 触发容量 LRU 清理：第 3 轮新增 8KB 独有对象，超出 10_000 字节上限后按 LRU 淘汰旧检查点并回收孤立对象
+    std::fs::write(dir.path().join("shared.txt"), "C".repeat(4096)).unwrap();
+    std::fs::write(dir.path().join("turn3.txt"), "D".repeat(4096)).unwrap();
+    let cp3 = store.capture_turn(3).unwrap();
+    let remaining: Vec<String> = list_checkpoints(dir.path())
+        .unwrap()
+        .into_iter()
+        .map(|c| c.id)
+        .collect();
+    assert!(!remaining.contains(&cp1.id), "最旧检查点 cp1 应被 LRU 淘汰: {:?}", remaining);
+    assert!(!remaining.contains(&cp2.id), "超出总容量时次旧检查点 cp2 亦应被 LRU 淘汰: {:?}", remaining);
+    assert_eq!(remaining, vec![cp3.id]);
+    assert!(!blob_a_path.exists(), "孤立的旧 CAS 对象应随检查点淘汰一并回收");
+    assert_eq!(std::fs::read_dir(&blobs_dir).unwrap().count(), 2);
 }
 
 #[test]

@@ -1860,3 +1860,232 @@ async fn test_loop_returns_json_error_without_executing_and_melts_down() {
     assert!(!all.iter().any(|ev| matches!(ev, ClientStreamEvent::PermissionRequest { .. })), "参数 JSON 失败不得触发权限弹窗");
     assert!(all.iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, output, .. } if output.contains("参数 JSON 校验失败"))));
 }
+
+#[test]
+fn test_retry_after_parsing_and_exponential_jitter_bounds() {
+    use std::time::{Duration, UNIX_EPOCH};
+    use yachiyo_desktop_lib::gateway::agent::runtime::{
+        compute_retry_delay, exponential_backoff_bounds_ms, parse_retry_after_value,
+        UPSTREAM_MAX_RETRY_AFTER_SECS,
+    };
+
+    let now = UNIX_EPOCH + Duration::from_secs(1_445_412_400); // 2015-10-21 07:26:40 GMT
+    assert_eq!(parse_retry_after_value("0", now), Some(Duration::ZERO));
+    assert_eq!(parse_retry_after_value(" 12 ", now), Some(Duration::from_secs(12)));
+    assert_eq!(parse_retry_after_value("1.5", now), Some(Duration::from_millis(1500)));
+    assert_eq!(parse_retry_after_value("-1", now), None);
+    assert_eq!(parse_retry_after_value("NaN", now), None);
+    // Wed, 21 Oct 2015 07:28:00 GMT == 1_445_412_480 (80 秒之后)
+    assert_eq!(
+        parse_retry_after_value("Wed, 21 Oct 2015 07:28:00 GMT", now),
+        Some(Duration::from_secs(80))
+    );
+    // 过期时间收敛为 0
+    assert_eq!(
+        parse_retry_after_value("Wed, 21 Oct 2015 07:20:00 GMT", now),
+        Some(Duration::ZERO)
+    );
+
+    // 指数退避随 attempt 增长且带 ±25% 抖动
+    let (min1, max1) = exponential_backoff_bounds_ms(1);
+    let (min2, max2) = exponential_backoff_bounds_ms(2);
+    let (min3, max3) = exponential_backoff_bounds_ms(3);
+    assert!(max1 < min2 && max2 < min3, "退避区间应严格递增: {min1}..{max1}, {min2}..{max2}, {min3}..{max3}");
+    for attempt in 1..=3 {
+        let (min_ms, max_ms) = exponential_backoff_bounds_ms(attempt);
+        let d = compute_retry_delay(attempt, None).unwrap();
+        assert!(d.as_millis() as u64 >= min_ms && d.as_millis() as u64 <= max_ms);
+    }
+
+    // 显式 Retry-After <= 上限时保留下界 + 正向抖动；超出上限时熔断返回 None
+    let d_ra = compute_retry_delay(1, Some(Duration::from_secs(2))).unwrap();
+    assert!(d_ra >= Duration::from_secs(2) && d_ra <= Duration::from_millis(2250));
+    assert!(compute_retry_delay(1, Some(Duration::from_secs(UPSTREAM_MAX_RETRY_AFTER_SECS + 1))).is_none());
+}
+
+#[tokio::test]
+async fn test_http_429_respects_retry_after_and_circuit_breaks_excessive_wait() {
+    use axum::{body::Body, extract::State, http::StatusCode, response::Response, routing::post, Router};
+    use std::sync::atomic::AtomicUsize;
+    use yachiyo_desktop_lib::gateway::agent::runtime::HttpTurnExecutor;
+
+    #[derive(Clone)]
+    struct MockState {
+        calls: Arc<AtomicUsize>,
+        retry_after: &'static str,
+    }
+
+    async fn spawn_429(retry_after: &'static str) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = MockState { calls: Arc::clone(&calls), retry_after };
+        async fn handle(State(state): State<MockState>) -> Response {
+            let n = state.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                return Response::builder()
+                    .status(StatusCode::TOO_MANY_REQUESTS)
+                    .header("retry-after", state.retry_after)
+                    .body(Body::from(r#"{"error":{"message":"rate limited"}}"#))
+                    .unwrap();
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"恢复成功\"}}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }
+        let app = Router::new().route("/chat/completions", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    let make_exec = |base_url: String| HttpTurnExecutor {
+        client: reqwest::Client::new(),
+        fallback_client: None,
+        provider_id: ProviderId::Openai,
+        base_url: Some(base_url),
+        api_key: "test-key".to_string(),
+        model: "test-model".to_string(),
+        system_prompt: "system".to_string(),
+        tools_schema: Vec::new(),
+        reasoning_effort: None,
+        effort_rejected: Arc::new(AtomicBool::new(false)),
+        custom_model: None,
+    };
+
+    // 1. 短 Retry-After（1 秒）等待后成功重试
+    let (url_ok, calls_ok) = spawn_429("1").await;
+    let (sink, _) = collector();
+    let msgs = vec![AgentMessage::User { text: "hi".to_string(), image_data_url: None }];
+    let started = std::time::Instant::now();
+    let out = make_exec(url_ok).execute(&msgs, &sink).await.expect("429 后应按 Retry-After 重试恢复");
+    assert_eq!(out.text, "恢复成功");
+    assert_eq!(calls_ok.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+
+    // 2. 超长 Retry-After（3600 秒）立即熔断返回错误，不空等
+    let (url_break, calls_break) = spawn_429("3600").await;
+    let started = std::time::Instant::now();
+    let err = make_exec(url_break).execute(&msgs, &sink).await.err().expect("超长 Retry-After 应立即熔断");
+    assert!(err.contains("429"));
+    assert_eq!(calls_break.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn test_pure_thought_stream_disconnect_retries_while_text_or_tool_calls_do_not() {
+    use axum::{body::Body, extract::State, response::Response, routing::post, Router};
+    use futures::stream;
+    use std::sync::atomic::AtomicUsize;
+    use yachiyo_desktop_lib::gateway::agent::runtime::HttpTurnExecutor;
+
+    #[derive(Clone, Copy)]
+    enum FirstAttemptMode {
+        PureThoughtError,
+        PureThoughtEarlyEof,
+        TextThenError,
+        ToolCallThenError,
+    }
+
+    async fn spawn_flaky(mode: FirstAttemptMode) -> (String, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let state = (Arc::clone(&calls), mode);
+        async fn handle(State((calls, mode)): State<(Arc<AtomicUsize>, FirstAttemptMode)>) -> Response {
+            let n = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                let first_chunk = match mode {
+                    FirstAttemptMode::PureThoughtError | FirstAttemptMode::PureThoughtEarlyEof => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"正在思考\"}}]}\n\n"
+                    }
+                    FirstAttemptMode::TextThenError => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}},{\"delta\":{}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"已有正文\"}}]}\n\n"
+                    }
+                    FirstAttemptMode::ToolCallThenError => {
+                        "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"想\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n"
+                    }
+                };
+                if matches!(mode, FirstAttemptMode::PureThoughtEarlyEof) {
+                    return Response::builder()
+                        .header("content-type", "text/event-stream")
+                        .body(Body::from(first_chunk))
+                        .unwrap();
+                }
+                let s = stream::unfold(0u8, move |stage| async move {
+                    match stage {
+                        0 => Some((
+                            Ok::<_, std::io::Error>(axum::body::Bytes::from(first_chunk)),
+                            1,
+                        )),
+                        1 => {
+                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                            Some((
+                                Err(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "boom")),
+                                2,
+                            ))
+                        }
+                        _ => None,
+                    }
+                });
+                return Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(Body::from_stream(s))
+                    .unwrap();
+            }
+            let sse = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"完整思考\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\"最终结论\"}}]}\n\ndata: [DONE]\n\n";
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from(sse))
+                .unwrap()
+        }
+        let app = Router::new().route("/chat/completions", post(handle)).with_state(state);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (format!("http://{addr}"), calls)
+    }
+
+    let msgs = vec![AgentMessage::User { text: "hi".to_string(), image_data_url: None }];
+    for mode in [FirstAttemptMode::PureThoughtError, FirstAttemptMode::PureThoughtEarlyEof] {
+        let (url, calls) = spawn_flaky(mode).await;
+        let exec = HttpTurnExecutor {
+            client: reqwest::Client::new(),
+            fallback_client: None,
+            provider_id: ProviderId::Openai,
+            base_url: Some(url),
+            api_key: "k".to_string(),
+            model: "m".to_string(),
+            system_prompt: "sys".to_string(),
+            tools_schema: Vec::new(),
+            reasoning_effort: None,
+            effort_rejected: Arc::new(AtomicBool::new(false)),
+            custom_model: None,
+        };
+        let (sink, events) = collector();
+        let checked = exec.execute_checked(&msgs, &sink).await.expect("纯思考断流应可恢复重试");
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert_eq!(checked.outcome.reasoning, "完整思考");
+        assert_eq!(checked.outcome.text, "最终结论");
+        assert!(events.lock().unwrap().iter().any(|ev| matches!(ev, ClientStreamEvent::Thought { text } if text.contains("正在重试"))));
+    }
+
+    for mode in [FirstAttemptMode::TextThenError, FirstAttemptMode::ToolCallThenError] {
+        let (url, calls) = spawn_flaky(mode).await;
+        let exec = HttpTurnExecutor {
+            client: reqwest::Client::new(),
+            fallback_client: None,
+            provider_id: ProviderId::Openai,
+            base_url: Some(url),
+            api_key: "k".to_string(),
+            model: "m".to_string(),
+            system_prompt: "sys".to_string(),
+            tools_schema: Vec::new(),
+            reasoning_effort: None,
+            effort_rejected: Arc::new(AtomicBool::new(false)),
+            custom_model: None,
+        };
+        let (sink, _) = collector();
+        assert!(exec.execute_checked(&msgs, &sink).await.is_err());
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "已有正文或工具调用后严禁整轮重放");
+    }
+}

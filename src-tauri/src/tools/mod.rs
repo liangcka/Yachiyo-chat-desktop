@@ -385,13 +385,15 @@ pub fn get_agent_tools_schema() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "read_file",
-                "description": "读取文件内容。已选择项目时限于工作区；未选择项目时可读取用户消息中给出的绝对路径，需权限批准，完全访问模式直接放行。查看 README.md、配置或源代码时使用，禁止改用 run_command 读取。",
+                "description": "读取文件内容。已选择项目时限于工作区；未选择项目时可读取用户消息中给出的绝对路径，需权限批准，完全访问模式直接放行。查看 README.md、配置或源代码时使用，禁止改用 run_command 读取。常规文本按行分页（offset/limit）；压缩单行或超长行文件请使用 char_offset/char_limit 按字符分片读取。",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "path": { "type": "string", "description": "工作区内的相对或绝对文件路径；未选择项目时必须为用户提供的绝对路径" },
                         "offset": { "type": "integer", "minimum": 1, "description": "起始行号（1-based），默认 1。查看大文件指定片段时使用" },
-                        "limit": { "type": "integer", "minimum": 1, "description": "最多读取的行数，默认 2000 行" }
+                        "limit": { "type": "integer", "minimum": 1, "description": "最多读取的行数，默认 2000 行" },
+                        "char_offset": { "type": "integer", "minimum": 0, "description": "起始字符偏移（0-based），用于分片读取超长单行或压缩文件" },
+                        "char_limit": { "type": "integer", "minimum": 1, "description": "单次最多读取的字符数（默认与上限均为 32000），配合 char_offset 使用" }
                     },
                     "required": ["path"]
                 }
@@ -485,7 +487,7 @@ pub fn get_agent_tools_schema() -> Vec<serde_json::Value> {
             "type": "function",
             "function": {
                 "name": "run_command",
-                "description": "在终端执行命令（Windows 使用 PowerShell，Unix 使用 sh，需彩叶批准）。只用于构建、测试、git 和查询系统信息；禁止用 Get-Content、Set-Content、cat、echo > 等命令读写文件，读取使用 read_file，局部修改使用 edit_file，新建或整体重写使用 write_file。未选择项目时在默认用户环境中执行。（宿主探查准则：遇到存疑、溢出或冲突数据必须多步交叉求证；Windows 下查询显存请使用 nvidia-smi 或注册表 HardwareInformation.qwMemorySize，避免使用有 4GB 截断限制的 Win32_VideoController.AdapterRAM）。",
+                "description": "在终端执行命令（Windows 使用 PowerShell 5.1，Unix 使用 sh，需彩叶批准）。Windows 下请优先使用 PowerShell 语法与 `;` 分隔语句（顶层 `&&`/`||` 会由网关自动适配包装，避免使用 bash heredoc 或假定 grep/awk 可用）；访问 `.yachiyo/checkpoints`、`keys.enc` 与 `~/.ssh` 等敏感路径会被安全策略拦截。只用于构建、测试、git 和查询系统信息；禁止用 Get-Content、Set-Content、cat、echo > 等命令读写文件，读取使用 read_file，局部修改使用 edit_file，新建或整体重写使用 write_file。未选择项目时在默认用户环境中执行。（宿主探查准则：遇到存疑、溢出或冲突数据必须多步交叉求证；Windows 下查询显存请使用 nvidia-smi 或注册表 HardwareInformation.qwMemorySize，避免使用有 4GB 截断限制的 Win32_VideoController.AdapterRAM）。",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -625,12 +627,29 @@ pub async fn execute_tool_with_context(
             };
             let offset = args.get("offset").and_then(|v| v.as_u64()).map(|v| v as usize);
             let limit = args.get("limit").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let char_offset = args.get("char_offset").and_then(|v| v.as_u64()).map(|v| v as usize);
+            let char_limit = args.get("char_limit").and_then(|v| v.as_u64()).map(|v| v as usize);
             let line_numbers = args.get("line_numbers").and_then(|v| v.as_bool()).unwrap_or(false);
             let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
             if raw {
                 Ok(raw_content)
-            } else if offset.is_some() || limit.is_some() || line_numbers || raw_content.lines().count() > 2000 {
+            } else if char_offset.is_some() || char_limit.is_some() {
+                Ok(fs::format_file_content_by_chars(&raw_content, char_offset, char_limit))
+            } else if offset.is_none()
+                && limit.is_none()
+                && !line_numbers
+                && raw_content.len() > 48 * 1024
+                && raw_content.lines().count() <= 20
+            {
+                // 单行压缩文件或极少行超长文本直接改用字符偏移分片，避免按行分页仍超限导致死循环
+                Ok(fs::format_file_content_by_chars(&raw_content, Some(0), Some(32_000)))
+            } else if offset.is_some()
+                || limit.is_some()
+                || line_numbers
+                || raw_content.lines().count() > 2000
+                || raw_content.len() > 48 * 1024
+            {
                 Ok(fs::format_file_content_with_lines(&raw_content, offset, limit, true))
             } else {
                 Ok(raw_content)

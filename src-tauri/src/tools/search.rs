@@ -6,10 +6,12 @@ use std::time::SystemTime;
 
 use super::fs::{resolve_tool_path, SEARCH_IGNORE_DIRS};
 
-const MAX_SCAN_FILES: usize = 20_000;
+const MAX_SCAN_FILES: usize = 100_000;
 const GLOB_RESULT_LIMIT: usize = 200;
 const GREP_DEFAULT_HEAD_LIMIT: usize = 250;
 const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const PARALLEL_BATCH_SIZE: usize = 256;
+const MAX_SEARCH_WORKERS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrepOutputMode {
@@ -110,37 +112,303 @@ fn resolve_search_root(path: Option<&str>, workspace_root: &Path) -> Result<Path
     }
 }
 
-/// 深度优先遍历工作区文件，跳过依赖、构建产物与私有存储目录；回调返回 false 时提前停止。
-fn walk_files(root: &Path, mut visit: impl FnMut(&Path) -> bool) -> bool {
-    if root.is_file() {
-        visit(root);
-        return false;
+#[derive(Clone)]
+struct IgnoreRule {
+    /// 规则所在的目录相对 workspace_root 的前缀（使用 `/` 分隔；根目录为 `""`）
+    base_rel: String,
+    negated: bool,
+    dir_only: bool,
+    anchored: bool,
+    regex: Regex,
+    /// 仅当 negated=true 且 anchored=true 时记录非通配前缀，用于判断被忽略目录下是否仍可能存在反选文件
+    negated_prefix: Option<String>,
+}
+
+impl IgnoreRule {
+    fn match_rel<'a>(&self, ws_rel: &'a str) -> Option<&'a str> {
+        if self.base_rel.is_empty() {
+            Some(ws_rel)
+        } else {
+            ws_rel
+                .strip_prefix(&self.base_rel)
+                .and_then(|rest| rest.strip_prefix('/'))
+        }
     }
-    let mut stack = vec![root.to_path_buf()];
-    let mut scanned = 0usize;
-    while let Some(dir) = stack.pop() {
+
+    fn matches(&self, ws_rel: &str, name: &str, is_dir: bool) -> bool {
+        if self.dir_only && !is_dir {
+            return false;
+        }
+        let Some(rel_under_base) = self.match_rel(ws_rel) else {
+            return false;
+        };
+        if self.anchored {
+            self.regex.is_match(rel_under_base)
+        } else {
+            self.regex.is_match(name)
+        }
+    }
+}
+
+fn trim_unescaped_trailing_spaces(line: &str) -> String {
+    let chars: Vec<char> = line.trim_end_matches('\r').chars().collect();
+    let mut end = chars.len();
+    while end > 0 && chars[end - 1] == ' ' {
+        if end >= 2 && chars[end - 2] == '\\' {
+            break;
+        }
+        end -= 1;
+    }
+    chars[..end].iter().collect()
+}
+
+fn compile_gitignore_glob(pattern: &str, anchored: bool) -> Option<Regex> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut out = String::from("^");
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\\' && i + 1 < chars.len() {
+            out.push_str(&regex::escape(&chars[i + 1].to_string()));
+            i += 2;
+            continue;
+        }
+        match c {
+            '*' if chars.get(i + 1) == Some(&'*') => {
+                let at_segment_start = i == 0 || chars[i - 1] == '/';
+                if at_segment_start && chars.get(i + 2) == Some(&'/') {
+                    out.push_str("(?:[^/]*/)*");
+                    i += 3;
+                    continue;
+                }
+                if i + 2 == chars.len() && i > 0 && chars[i - 1] == '/' {
+                    out.push_str(".*");
+                    i += 2;
+                    continue;
+                }
+                out.push_str(".*");
+                i += 2;
+                continue;
+            }
+            '*' => out.push_str("[^/]*"),
+            '?' => out.push_str("[^/]"),
+            '[' => {
+                let close = chars[i + 1..].iter().position(|&ch| ch == ']').map(|p| p + i + 1);
+                match close {
+                    Some(end) if end > i + 1 => {
+                        let inner: String = chars[i + 1..end].iter().collect();
+                        let inner = inner
+                            .strip_prefix('!')
+                            .or_else(|| inner.strip_prefix('^'))
+                            .map(|rest| format!("^{rest}"))
+                            .unwrap_or(inner);
+                        out.push('[');
+                        out.push_str(&inner);
+                        out.push(']');
+                        i = end + 1;
+                        continue;
+                    }
+                    _ => out.push_str("\\["),
+                }
+            }
+            other => out.push_str(&regex::escape(&other.to_string())),
+        }
+        i += 1;
+    }
+    let _ = anchored;
+    out.push('$');
+    Regex::new(&out).ok()
+}
+
+fn parse_gitignore_line(raw_line: &str, base_rel: &str) -> Option<IgnoreRule> {
+    let trimmed = trim_unescaped_trailing_spaces(raw_line);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (negated, rest) = if let Some(after_bang) = trimmed.strip_prefix('!') {
+        (true, after_bang)
+    } else if let Some(escaped_bang) = trimmed.strip_prefix("\\!") {
+        (false, escaped_bang)
+    } else if let Some(escaped_hash) = trimmed.strip_prefix("\\#") {
+        (false, escaped_hash)
+    } else {
+        (false, trimmed.as_str())
+    };
+
+    let (dir_only, rest) = if let Some(stripped) = rest.strip_suffix('/') {
+        (true, stripped)
+    } else {
+        (false, rest)
+    };
+    if rest.is_empty() {
+        return None;
+    }
+    let anchored = rest.contains('/');
+    let clean = rest.strip_prefix('/').unwrap_or(rest);
+    if clean.is_empty() {
+        return None;
+    }
+    let regex = compile_gitignore_glob(clean, anchored)?;
+    let negated_prefix = if negated && anchored {
+        let prefix = clean
+            .split(['*', '?', '['])
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/');
+        Some(if base_rel.is_empty() {
+            prefix.to_string()
+        } else if prefix.is_empty() {
+            base_rel.to_string()
+        } else {
+            format!("{base_rel}/{prefix}")
+        })
+    } else {
+        None
+    };
+
+    Some(IgnoreRule {
+        base_rel: base_rel.to_string(),
+        negated,
+        dir_only,
+        anchored,
+        regex,
+        negated_prefix,
+    })
+}
+
+fn load_ignore_file(path: &Path, base_rel: &str, out: &mut Vec<IgnoreRule>) {
+    let Ok(bytes) = fs::read(path) else {
+        return;
+    };
+    let text = super::fs::decode_file_bytes(&bytes);
+    for line in text.lines() {
+        if let Some(rule) = parse_gitignore_line(line, base_rel) {
+            out.push(rule);
+        }
+    }
+}
+
+fn load_dir_ignore_rules(dir: &Path, workspace_root: &Path, existing: &[IgnoreRule]) -> Vec<IgnoreRule> {
+    let base_rel = relative_to(dir, workspace_root);
+    let base_rel = if base_rel == "." { String::new() } else { base_rel };
+    let mut next = existing.to_vec();
+    if base_rel.is_empty() {
+        load_ignore_file(&dir.join(".git/info/exclude"), "", &mut next);
+    }
+    load_ignore_file(&dir.join(".gitignore"), &base_rel, &mut next);
+    load_ignore_file(&dir.join(".ignore"), &base_rel, &mut next);
+    next
+}
+
+fn is_ignored_by_rules(rules: &[IgnoreRule], ws_rel: &str, name: &str, is_dir: bool, inherited_ignored: bool) -> bool {
+    let mut ignored = inherited_ignored;
+    for rule in rules {
+        if rule.matches(ws_rel, name, is_dir) {
+            ignored = !rule.negated;
+        }
+    }
+    ignored
+}
+
+/// 若目录本身被规则忽略，检查后续是否存在可能命中该目录内部的反选（`!`）规则
+fn dir_has_possible_negation(rules: &[IgnoreRule], ws_dir_rel: &str) -> bool {
+    rules.iter().any(|rule| {
+        if !rule.negated {
+            return false;
+        }
+        if !rule.base_rel.is_empty()
+            && !ws_dir_rel.starts_with(&rule.base_rel)
+            && !rule.base_rel.starts_with(ws_dir_rel)
+        {
+            return false;
+        }
+        match rule.negated_prefix.as_deref() {
+            None => true,
+            Some("") => true,
+            Some(prefix) => {
+                prefix.starts_with(ws_dir_rel)
+                    || ws_dir_rel.starts_with(prefix)
+            }
+        }
+    })
+}
+
+/// 收集从 `workspace_root` 到 `base` 沿途祖先目录的 `.gitignore` / `.ignore` 规则
+fn load_ancestor_rules(base: &Path, workspace_root: &Path) -> Vec<IgnoreRule> {
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let base_canon = base.canonicalize().unwrap_or_else(|_| base.to_path_buf());
+    let mut rules = Vec::new();
+    if base_canon != ws_canon {
+        rules = load_dir_ignore_rules(&ws_canon, &ws_canon, &rules);
+    }
+    if let Ok(rel) = base_canon.strip_prefix(&ws_canon) {
+        let mut cursor = ws_canon.clone();
+        for comp in rel.components() {
+            if let std::path::Component::Normal(part) = comp {
+                cursor.push(part);
+                if cursor != base_canon && cursor.is_dir() {
+                    rules = load_dir_ignore_rules(&cursor, &ws_canon, &rules);
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// 深度优先遍历工作区文件（遵循 `.gitignore`、`.ignore` 与默认排除目录），按确定顺序返回候选路径及是否触发扫描上限
+fn collect_walk_files(base: &Path, workspace_root: &Path) -> (Vec<PathBuf>, bool) {
+    if base.is_file() {
+        return (vec![base.to_path_buf()], false);
+    }
+    let ws_canon = workspace_root
+        .canonicalize()
+        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let initial_rules = load_ancestor_rules(base, &ws_canon);
+    let mut stack: Vec<(PathBuf, Vec<IgnoreRule>, bool)> = vec![(base.to_path_buf(), initial_rules, false)];
+    let mut files = Vec::new();
+
+    while let Some((dir, parent_rules, dir_ignored)) = stack.pop() {
+        let rules = load_dir_ignore_rules(&dir, &ws_canon, &parent_rules);
         let Ok(entries) = fs::read_dir(&dir) else { continue };
         let mut children: Vec<_> = entries.flatten().collect();
         children.sort_by_key(|entry| entry.file_name());
         for entry in children.into_iter().rev() {
             let Ok(file_type) = entry.file_type() else { continue };
+            if file_type.is_symlink() {
+                continue;
+            }
             let name = entry.file_name().to_string_lossy().to_string();
+            let path = entry.path();
+            let ws_rel = relative_to(&path, &ws_canon);
             if file_type.is_dir() {
-                if !SEARCH_IGNORE_DIRS.contains(&name.as_str()) {
-                    stack.push(entry.path());
+                if SEARCH_IGNORE_DIRS.contains(&name.as_str()) {
+                    continue;
                 }
+                let child_ignored = is_ignored_by_rules(&rules, &ws_rel, &name, true, dir_ignored);
+                if child_ignored && !dir_has_possible_negation(&rules, &ws_rel) {
+                    continue;
+                }
+                stack.push((path, rules.clone(), child_ignored));
             } else if file_type.is_file() {
-                scanned += 1;
-                if scanned > MAX_SCAN_FILES {
-                    return true;
+                if is_ignored_by_rules(&rules, &ws_rel, &name, false, dir_ignored) {
+                    continue;
                 }
-                if !visit(&entry.path()) {
-                    return false;
+                if files.len() >= MAX_SCAN_FILES {
+                    return (files, true);
                 }
+                files.push(path);
             }
         }
     }
-    false
+    (files, false)
+}
+
+fn worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get().clamp(1, MAX_SEARCH_WORKERS))
+        .unwrap_or(2)
 }
 
 fn relative_display(path: &Path, workspace_root: &Path) -> String {
@@ -159,17 +427,52 @@ fn relative_to(path: &Path, base: &Path) -> String {
 pub fn glob_files(pattern: &str, path: Option<&str>, workspace_root: &Path) -> Result<String, String> {
     let matcher = glob_to_regex(pattern)?;
     let base = resolve_search_root(path, workspace_root)?;
-    let mut hits: Vec<(SystemTime, String)> = Vec::new();
-    let truncated_scan = walk_files(&base, |file| {
-        if matcher.is_match(&relative_to(file, &base)) {
-            let mtime = fs::metadata(file).and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
-            hits.push((mtime, relative_display(file, workspace_root)));
-        }
-        true
-    });
-    if hits.is_empty() {
+    let (candidates, truncated_scan) = collect_walk_files(&base, workspace_root);
+    let matched: Vec<PathBuf> = candidates
+        .into_iter()
+        .filter(|file| matcher.is_match(&relative_to(file, &base)))
+        .collect();
+    if matched.is_empty() {
         return Ok(format!("没有匹配 '{pattern}' 的文件。"));
     }
+
+    let workers = worker_count();
+    let mut hits: Vec<(SystemTime, String)> = if matched.len() > 64 && workers > 1 {
+        let chunk_size = matched.len().div_ceil(workers);
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = matched
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|file| {
+                                let mtime = fs::metadata(file)
+                                    .and_then(|m| m.modified())
+                                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                                (mtime, relative_display(file, workspace_root))
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        })
+    } else {
+        matched
+            .into_iter()
+            .map(|file| {
+                let mtime = fs::metadata(&file)
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                (mtime, relative_display(&file, workspace_root))
+            })
+            .collect()
+    };
+
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
     let total = hits.len();
     let mut lines: Vec<String> = hits.into_iter().take(GLOB_RESULT_LIMIT).map(|(_, p)| p).collect();
@@ -195,7 +498,62 @@ fn read_text_file(path: &Path) -> Option<String> {
     Some(super::fs::decode_file_bytes(&bytes))
 }
 
-/// 在工作区内按正则检索文件内容，输出形态对齐 ripgrep 的三种模式。
+fn grep_single_file(
+    file: &Path,
+    workspace_root: &Path,
+    regex: &Regex,
+    mode: GrepOutputMode,
+    context: usize,
+) -> (Vec<String>, usize) {
+    let Some(text) = read_text_file(file) else {
+        return (Vec::new(), 0);
+    };
+    let display = relative_display(file, workspace_root);
+    let mut out = Vec::new();
+    let mut matches = 0usize;
+    match mode {
+        GrepOutputMode::FilesWithMatches => {
+            if regex.is_match(&text) {
+                out.push(display);
+            }
+        }
+        GrepOutputMode::Count => {
+            let count = text.lines().filter(|line| regex.is_match(line)).count();
+            if count > 0 {
+                matches = count;
+                out.push(format!("{display}:{count}"));
+            }
+        }
+        GrepOutputMode::Content => {
+            let file_lines: Vec<&str> = text.lines().collect();
+            let mut last_emitted: Option<usize> = None;
+            for (idx, line) in file_lines.iter().enumerate() {
+                if !regex.is_match(line) {
+                    continue;
+                }
+                matches += 1;
+                let start = idx.saturating_sub(context);
+                let end = (idx + context).min(file_lines.len().saturating_sub(1));
+                let from = match last_emitted {
+                    Some(prev) if prev + 1 >= start => prev + 1,
+                    Some(_) => {
+                        out.push("--".to_string());
+                        start
+                    }
+                    None => start,
+                };
+                for n in from..=end {
+                    let sep = if n == idx || regex.is_match(file_lines[n]) { ':' } else { '-' };
+                    out.push(format!("{display}{sep}{}{sep}{}", n + 1, file_lines[n]));
+                }
+                last_emitted = Some(end);
+            }
+        }
+    }
+    (out, matches)
+}
+
+/// 在工作区内按正则检索文件内容，并发分批扫描以提升大项目性能，输出形态对齐 ripgrep 的三种模式。
 pub fn grep_files(options: &GrepOptions<'_>, workspace_root: &Path) -> Result<String, String> {
     if options.pattern.is_empty() {
         return Err("pattern 不能为空".to_string());
@@ -210,62 +568,60 @@ pub fn grep_files(options: &GrepOptions<'_>, workspace_root: &Path) -> Result<St
     let head_limit = options.head_limit.filter(|n| *n > 0).unwrap_or(GREP_DEFAULT_HEAD_LIMIT);
     let context = options.context.min(10);
 
+    let (all_files, truncated_scan) = collect_walk_files(&base, workspace_root);
+    let candidates: Vec<PathBuf> = match &file_filter {
+        Some(filter) => all_files
+            .into_iter()
+            .filter(|file| filter.is_match(&relative_to(file, &base)))
+            .collect(),
+        None => all_files,
+    };
+
     let mut lines: Vec<String> = Vec::new();
     let mut total_matches = 0usize;
     let mut limited = false;
-    let truncated_scan = walk_files(&base, |file| {
-        if let Some(filter) = &file_filter {
-            if !filter.is_match(&relative_to(file, &base)) {
-                return true;
+    let workers = worker_count();
+
+    for batch in candidates.chunks(PARALLEL_BATCH_SIZE) {
+        let batch_results: Vec<(Vec<String>, usize)> = if batch.len() >= 16 && workers > 1 {
+            let chunk_size = batch.len().div_ceil(workers);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = batch
+                    .chunks(chunk_size)
+                    .map(|sub| {
+                        let regex = &regex;
+                        let mode = options.output_mode;
+                        scope.spawn(move || {
+                            sub.iter()
+                                .map(|file| grep_single_file(file, workspace_root, regex, mode, context))
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .flat_map(|h| h.join().unwrap_or_default())
+                    .collect()
+            })
+        } else {
+            batch
+                .iter()
+                .map(|file| grep_single_file(file, workspace_root, &regex, options.output_mode, context))
+                .collect()
+        };
+
+        for (file_lines, file_matches) in batch_results {
+            total_matches += file_matches;
+            lines.extend(file_lines);
+            if lines.len() >= head_limit {
+                limited = true;
+                break;
             }
         }
-        let Some(text) = read_text_file(file) else { return true };
-        let display = relative_display(file, workspace_root);
-        match options.output_mode {
-            GrepOutputMode::FilesWithMatches => {
-                if regex.is_match(&text) {
-                    lines.push(display);
-                }
-            }
-            GrepOutputMode::Count => {
-                let count = text.lines().filter(|line| regex.is_match(line)).count();
-                if count > 0 {
-                    total_matches += count;
-                    lines.push(format!("{display}:{count}"));
-                }
-            }
-            GrepOutputMode::Content => {
-                let file_lines: Vec<&str> = text.lines().collect();
-                let mut last_emitted: Option<usize> = None;
-                for (idx, line) in file_lines.iter().enumerate() {
-                    if !regex.is_match(line) {
-                        continue;
-                    }
-                    total_matches += 1;
-                    let start = idx.saturating_sub(context);
-                    let end = (idx + context).min(file_lines.len().saturating_sub(1));
-                    let from = match last_emitted {
-                        Some(prev) if prev + 1 >= start => prev + 1,
-                        Some(_) => {
-                            lines.push("--".to_string());
-                            start
-                        }
-                        None => start,
-                    };
-                    for n in from..=end {
-                        let sep = if n == idx || regex.is_match(file_lines[n]) { ':' } else { '-' };
-                        lines.push(format!("{display}{sep}{}{sep}{}", n + 1, file_lines[n]));
-                    }
-                    last_emitted = Some(end);
-                }
-            }
+        if limited {
+            break;
         }
-        if lines.len() >= head_limit {
-            limited = true;
-            return false;
-        }
-        true
-    });
+    }
 
     if lines.is_empty() {
         return Ok(format!("没有匹配 '{}' 的内容。", options.pattern));
@@ -369,5 +725,48 @@ mod tests {
         assert!(out.starts_with("src/main.ts:1:import { app }"));
         assert!(out.contains("head_limit=1"));
         assert!(grep_files(&GrepOptions { pattern: "(", ..options }, dir.path()).is_err());
+    }
+
+    #[test]
+    fn gitignore_and_nested_ignore_rules_filter_glob_and_grep() {
+        let dir = fixture();
+        let root = dir.path();
+        fs::create_dir_all(root.join("logs/nested")).unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join(".gitignore"), "*.log\n/root_ignored.txt\nlogs/\n!logs/keep.log\n").unwrap();
+        fs::write(root.join("sub/.gitignore"), "local_secret.ts\n").unwrap();
+
+        fs::write(root.join("debug.log"), "secret_token\n").unwrap();
+        fs::write(root.join("root_ignored.txt"), "secret_token\n").unwrap();
+        fs::write(root.join("sub/root_ignored.txt"), "kept_sub\n").unwrap();
+        fs::write(root.join("logs/drop.log"), "secret_token\n").unwrap();
+        fs::write(root.join("logs/keep.log"), "kept_log_token\n").unwrap();
+        fs::write(root.join("sub/local_secret.ts"), "secret_token\n").unwrap();
+        fs::write(root.join("sub/public.ts"), "kept_public_token\n").unwrap();
+
+        let files = glob_files("**/*", None, root).unwrap();
+        let lines: Vec<&str> = files.lines().collect();
+        assert!(!lines.contains(&"debug.log"));
+        assert!(!lines.contains(&"root_ignored.txt"));
+        assert!(lines.contains(&"sub/root_ignored.txt"), "根锚定 /root_ignored.txt 不应误杀 sub/: {files}");
+        assert!(!lines.contains(&"logs/drop.log"));
+        assert!(lines.contains(&"logs/keep.log"), "反选 !logs/keep.log 应保留: {files}");
+        assert!(!lines.contains(&"sub/local_secret.ts"));
+        assert!(lines.contains(&"sub/public.ts"));
+
+        let grep_secret = grep_files(
+            &GrepOptions {
+                pattern: "secret_token",
+                path: None,
+                glob: None,
+                output_mode: GrepOutputMode::FilesWithMatches,
+                case_insensitive: false,
+                context: 0,
+                head_limit: None,
+            },
+            root,
+        )
+        .unwrap();
+        assert!(grep_secret.contains("没有匹配"), "被 .gitignore 排除的文件不应被 grep 命中: {grep_secret}");
     }
 }
