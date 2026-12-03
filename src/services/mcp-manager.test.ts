@@ -1,10 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   deleteMcpServer,
+  getMcpServerStatus,
   listMcpServers,
+  listMcpServerStatuses,
   MCP_PRESETS,
   type McpServerConfig,
+  type McpServerStatus,
   parseMcpToolName,
+  reconnectMcpServer,
+  refreshMcpServerTools,
   saveMcpServer,
   testMcpServer,
   toggleMcpServer,
@@ -35,6 +40,10 @@ describe("mcp-manager service", () => {
     const sse = MCP_PRESETS.find((p) => p.id === "remote_sse");
     expect(sse).toBeDefined();
     expect(sse?.config.transport.type).toBe("sse");
+
+    const streamableHttp = MCP_PRESETS.find((p) => p.id === "remote_http");
+    expect(streamableHttp).toBeDefined();
+    expect(streamableHttp?.config.transport.type).toBe("streamable_http");
   });
 
   it("在 Web fallback 环境下通过 HTTP API 正确调用接口", async () => {
@@ -46,8 +55,43 @@ describe("mcp-manager service", () => {
         transport: { type: "stdio", command: "node", args: ["server.js"] },
       },
     ];
+    const mockStatus: McpServerStatus = {
+      config: mockServers[0]!,
+      state: "connected",
+      is_online: true,
+      tool_count: 1,
+      tools: [{ name: "ping", inputSchema: {} }],
+      last_error: null,
+      stderr_logs: ["boot ok"],
+      reconnect_attempts: 0,
+      last_connected_at: 1700000000000,
+    };
 
     globalThis.fetch = vi.fn().mockImplementation((url: string, init?: RequestInit) => {
+      if (url.endsWith("/api/mcp/statuses")) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ statuses: [mockStatus] }),
+        });
+      }
+      if (url.endsWith("/api/mcp/servers/test/status")) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ status: mockStatus }),
+        });
+      }
+      if (url.endsWith("/api/mcp/servers/test/reconnect")) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true, status: mockStatus }),
+        });
+      }
+      if (url.endsWith("/api/mcp/servers/test/refresh-tools")) {
+        return Promise.resolve({
+          ok: true,
+          json: () => Promise.resolve({ success: true, status: mockStatus }),
+        });
+      }
       if (url.includes("/api/mcp/servers") && (!init || init.method === "GET")) {
         return Promise.resolve({
           ok: true,
@@ -75,6 +119,22 @@ describe("mcp-manager service", () => {
     const list = await listMcpServers();
     expect(list).toHaveLength(1);
     expect(list[0]?.id).toBe("test");
+
+    const statuses = await listMcpServerStatuses();
+    expect(statuses).toHaveLength(1);
+    expect(statuses[0]?.state).toBe("connected");
+    expect(statuses[0]?.stderr_logs).toEqual(["boot ok"]);
+
+    const singleStatus = await getMcpServerStatus("test");
+    expect(singleStatus?.tool_count).toBe(1);
+
+    const reconnected = await reconnectMcpServer("test");
+    expect(reconnected.success).toBe(true);
+    expect(reconnected.status?.state).toBe("connected");
+
+    const refreshed = await refreshMcpServerTools("test");
+    expect(refreshed.success).toBe(true);
+    expect(refreshed.status?.tools).toHaveLength(1);
 
     const saved = await saveMcpServer(mockServers[0]!);
     expect(saved).toBe(true);

@@ -33,10 +33,13 @@ import {
 import { AvatarCropModal } from "./AvatarCropModal";
 import { isDesktopApp } from "../../services/app-platform";
 import {
+  BUILTIN_DESKTOP_CONTROL_ID,
   clearPersistedApprovals,
+  listMcpServerStatuses,
   listPersistedApprovals,
   openExternalUrl,
   revokePersistedApproval,
+  type McpServerStatus,
   type PersistedApprovalRule,
 } from "../../services/desktop-bridge";
 import { checkForUpdate, type UpdateCheckResult } from "../../services/update-check";
@@ -123,6 +126,10 @@ const zhCopy = {
   dbDescBefore: "本地持久化数据库正常运行，当前共保存",
   dbDescAfter: "组历史会话。",
   dataManage: "数据管理",
+  mcpStatusName: "MCP 扩展服务",
+  mcpStatusSummary: (total: number, connected: number) =>
+    total === 0 ? "暂未配置外部 MCP 服务" : `已配置 ${total} 个外部服务 · 已连接 ${connected} 个`,
+  manageMcp: "管理 MCP 服务",
   appearanceTitle: "外观与语言",
   appearanceDesc: "自定义界面色彩主题、明暗模式与多语言本地化。",
   interfaceGroup: "界面偏好",
@@ -278,6 +285,10 @@ const jaCopy: SettingsCopy = {
   dbDescBefore: "ローカルデータベースは正常に動作しています。保存済みの会話：",
   dbDescAfter: " 件",
   dataManage: "データ管理",
+  mcpStatusName: "MCP 拡張サーバー",
+  mcpStatusSummary: (total, connected) =>
+    total === 0 ? "外部 MCP サーバーは未設定です" : `設定済み ${total} 件 · 接続済み ${connected} 件`,
+  manageMcp: "MCP を管理",
   appearanceTitle: "外観と言語",
   appearanceDesc: "カラーテーマ、ライト／ダークモード、表示言語を設定します。",
   interfaceGroup: "表示設定",
@@ -409,6 +420,7 @@ export function SettingsModal({
   const [approvalsStatus, setApprovalsStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const [showClearApprovalsConfirm, setShowClearApprovalsConfirm] = useState(false);
   const [revokingApprovalId, setRevokingApprovalId] = useState<string | null>(null);
+  const [mcpStatuses, setMcpStatuses] = useState<McpServerStatus[]>([]);
   const t = SETTINGS_COPY[shared.controller.locale];
   const desktop = isDesktopApp();
   const [updateCheck, setUpdateCheck] = useState<"idle" | "checking" | "failed" | UpdateCheckResult>("idle");
@@ -554,7 +566,7 @@ export function SettingsModal({
   useEffect(() => {
     if (!open) return;
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented) {
         e.preventDefault();
         onClose();
       }
@@ -562,6 +574,19 @@ export function SettingsModal({
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [open, onClose]);
+
+  const shouldLoadMcpSummary = open && desktop && activeTab === "general";
+  useEffect(() => {
+    if (!shouldLoadMcpSummary) return;
+    let cancelled = false;
+    void listMcpServerStatuses().then((list) => {
+      if (cancelled) return;
+      setMcpStatuses(list.filter((st) => st.config.id !== BUILTIN_DESKTOP_CONTROL_ID));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [shouldLoadMcpSummary]);
 
   useEffect(() => {
     if (!shouldLoadApprovals) return;
@@ -894,6 +919,29 @@ export function SettingsModal({
                     </button>
                   </div>
                 </div>
+
+                {desktop ? (
+                  <div className="settings-item-card">
+                    <div className="settings-item-card__lead">
+                      <strong className="settings-item-card__name">{t.mcpStatusName}</strong>
+                      <span className="settings-item-card__desc">
+                        {t.mcpStatusSummary(
+                          mcpStatuses.length,
+                          mcpStatuses.filter((st) => st.state === "connected").length,
+                        )}
+                      </span>
+                    </div>
+                    <div className="settings-item-card__action">
+                      <button
+                        type="button"
+                        className="settings-btn"
+                        onClick={() => setActiveTab("mcp")}
+                      >
+                        {t.manageMcp}
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
               </div>
             </div>
           ) : null}

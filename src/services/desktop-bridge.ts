@@ -604,3 +604,373 @@ export async function clearPersistedApprovals(): Promise<boolean> {
     return false;
   }
 }
+
+export type McpTransportType = "stdio" | "sse" | "streamable_http";
+
+/** 内置电脑控制的服务 ID：由桌面端进程内原生执行，启停在设置「插件」页，不在 MCP 面板中展示 */
+export const BUILTIN_DESKTOP_CONTROL_ID = "windows_mcp";
+
+export interface McpTransportStdio {
+  type: "stdio";
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+export interface McpTransportSse {
+  type: "sse";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export interface McpTransportStreamableHttp {
+  type: "streamable_http";
+  url: string;
+  headers?: Record<string, string>;
+}
+
+export type McpTransportConfig =
+  | McpTransportStdio
+  | McpTransportSse
+  | McpTransportStreamableHttp;
+
+export interface McpServerConfig {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  transport: McpTransportConfig;
+}
+
+export interface McpTool {
+  name: string;
+  description?: string;
+  inputSchema: {
+    type?: string;
+    properties?: Record<string, unknown>;
+    required?: string[];
+    [key: string]: unknown;
+  };
+}
+
+export type McpConnectionState = "connected" | "connecting" | "error" | "disabled";
+
+export interface McpServerStatus {
+  config: McpServerConfig;
+  state: McpConnectionState;
+  is_online: boolean;
+  tool_count: number;
+  tools: McpTool[];
+  last_error?: string | null;
+  stderr_logs: string[];
+  reconnect_attempts: number;
+  last_connected_at?: number | null;
+}
+
+export interface McpActionResult {
+  success: boolean;
+  status?: McpServerStatus;
+  error?: string;
+}
+
+/** 获取所有已配置的 MCP 服务列表 */
+export async function listMcpServers(): Promise<McpServerConfig[]> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<McpServerConfig[]>("list_mcp_servers");
+    } catch (e) {
+      console.warn("Tauri list_mcp_servers 调用失败，回退到 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/servers", { method: "GET" });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { servers?: McpServerConfig[] };
+    return data.servers ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** 批量获取全部 MCP 服务的实时连接状态、工具清单与 stderr 诊断日志 */
+export async function listMcpServerStatuses(): Promise<McpServerStatus[]> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<McpServerStatus[]>("list_mcp_server_statuses");
+    } catch (e) {
+      console.warn("Tauri list_mcp_server_statuses 调用失败，回退到 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/statuses", { method: "GET" });
+    if (!res.ok) return [];
+    const data = (await res.json()) as { statuses?: McpServerStatus[] };
+    return data.statuses ?? [];
+  } catch {
+    return [];
+  }
+}
+
+/** 获取单个 MCP 服务的连接状态快照与 stderr 日志 */
+export async function getMcpServerStatus(id: string): Promise<McpServerStatus | null> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<McpServerStatus>("get_mcp_server_status", { id });
+    } catch (e) {
+      console.warn("Tauri get_mcp_server_status 调用失败，回退到 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/status`, {
+      method: "GET",
+    });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { status?: McpServerStatus };
+    return data.status ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 保存或更新单个 MCP 服务配置 */
+export async function saveMcpServer(config: McpServerConfig): Promise<boolean> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("save_mcp_server", { config });
+      return true;
+    } catch (e) {
+      console.warn("Tauri save_mcp_server 失败，尝试 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/servers", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 删除 MCP 服务并清理活动连接 */
+export async function deleteMcpServer(id: string): Promise<boolean> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("delete_mcp_server", { id });
+      return true;
+    } catch (e) {
+      console.warn("Tauri delete_mcp_server 失败，尝试 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}`, {
+      method: "DELETE",
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 启用或禁用 MCP 服务 */
+export async function toggleMcpServer(id: string, enabled: boolean): Promise<boolean> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      await invoke("toggle_mcp_server", { id, enabled });
+      return true;
+    } catch (e) {
+      console.warn("Tauri toggle_mcp_server 失败，尝试 HTTP API:", e);
+    }
+  }
+
+  try {
+    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/toggle`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled }),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** 测试连接 MCP 服务配置并探测工具清单 */
+export async function testMcpServer(
+  config: McpServerConfig,
+): Promise<{ success: boolean; tools?: McpTool[]; error?: string }> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const tools = await invoke<McpTool[]>("test_mcp_server", { config });
+      return { success: true, tools };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(config),
+    });
+    const data = (await res.json()) as { success: boolean; tools?: McpTool[]; error?: string };
+    return data;
+  } catch (error) {
+    return { success: false, error: String(error) };
+  }
+}
+
+/** 手动强制重连指定 MCP 服务并返回最新运行态 */
+export async function reconnectMcpServer(id: string): Promise<McpActionResult> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const status = await invoke<McpServerStatus>("reconnect_mcp_server", { id });
+      return { success: status.state === "connected", status, error: status.last_error ?? undefined };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  }
+
+  try {
+    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/reconnect`, {
+      method: "POST",
+    });
+    const data = (await res.json()) as McpActionResult;
+    if (!res.ok) {
+      return { success: false, error: data.error ?? `HTTP ${res.status}` };
+    }
+    return {
+      success: data.status ? data.status.state === "connected" : data.success,
+      status: data.status,
+      error: data.status?.last_error ?? data.error,
+    };
+  } catch (error) {
+    return { success: false, error: String(error) };
+  }
+}
+
+/** 刷新指定 MCP 服务的工具列表并更新缓存 */
+export async function refreshMcpServerTools(id: string): Promise<McpActionResult> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const status = await invoke<McpServerStatus>("refresh_mcp_server_tools", { id });
+      return { success: status.state === "connected", status, error: status.last_error ?? undefined };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  }
+
+  try {
+    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/refresh-tools`, {
+      method: "POST",
+    });
+    const data = (await res.json()) as McpActionResult;
+    if (!res.ok) {
+      return { success: false, error: data.error ?? `HTTP ${res.status}` };
+    }
+    return {
+      success: data.status ? data.status.state === "connected" : data.success,
+      status: data.status,
+      error: data.status?.last_error ?? data.error,
+    };
+  } catch (error) {
+    return { success: false, error: String(error) };
+  }
+}
+
+/** 从 Claude Desktop 兼容 JSON 中导入配置 */
+export async function importClaudeMcpConfig(
+  jsonStr: string,
+): Promise<{ success: boolean; count?: number; error?: string }> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      const count = await invoke<number>("import_claude_mcp_config", { json: jsonStr });
+      return { success: true, count };
+    } catch (error) {
+      return { success: false, error: String(error) };
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ json: jsonStr }),
+    });
+    const data = (await res.json()) as { success: boolean; count?: number; error?: string };
+    return data;
+  } catch (error) {
+    return { success: false, error: String(error) };
+  }
+}
+
+/** 导出为 Claude Desktop 兼容 JSON 配置 */
+export async function exportClaudeMcpConfig(): Promise<string | null> {
+  if (isDesktopApp()) {
+    try {
+      const { invoke } = await import("@tauri-apps/api/core");
+      return await invoke<string>("export_claude_mcp_config");
+    } catch {
+      return null;
+    }
+  }
+
+  try {
+    const res = await apiFetch("/api/mcp/export", { method: "GET" });
+    if (!res.ok) return null;
+    const data = (await res.json()) as { success: boolean; config?: string };
+    return data.config ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** 强类型分组桥接视图：收拢审批撤销、MCP 宿主运维与桌面控制安全指令 */
+export const approvalBridge = {
+  listPersisted: listPersistedApprovals,
+  revokePersisted: revokePersistedApproval,
+  clearPersisted: clearPersistedApprovals,
+} as const;
+
+export const mcpBridge = {
+  listServers: listMcpServers,
+  listStatuses: listMcpServerStatuses,
+  getStatus: getMcpServerStatus,
+  saveServer: saveMcpServer,
+  deleteServer: deleteMcpServer,
+  toggleServer: toggleMcpServer,
+  testServer: testMcpServer,
+  reconnectServer: reconnectMcpServer,
+  refreshTools: refreshMcpServerTools,
+  importClaudeConfig: importClaudeMcpConfig,
+  exportClaudeConfig: exportClaudeMcpConfig,
+} as const;
+
+export const computerControlBridge = {
+  getState: getComputerControlState,
+  setEnabled: setComputerControlEnabled,
+  showOverlay: showControlOverlay,
+  hideOverlay: hideControlOverlay,
+  getOverlayState: getControlOverlayState,
+  onOverlayStateChange: onControlOverlayStateChange,
+  onOverlayCursorMove,
+  onEmergencyStop: onEmergencyStopControl,
+} as const;

@@ -518,25 +518,35 @@ fn get_mcp_server(state: State<DesktopState>, id: String) -> Option<mcp::McpServ
 }
 
 #[tauri::command]
-fn save_mcp_server(
-    state: State<DesktopState>,
+async fn save_mcp_server(
+    state: State<'_, DesktopState>,
     config: mcp::McpServerConfig,
 ) -> Result<(), String> {
-    state.mcp_manager.save_server(config)
+    let id = config.id.clone();
+    let enabled = config.enabled;
+    state.mcp_manager.save_server(config)?;
+    if enabled {
+        state.mcp_manager.warmup_server(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn delete_mcp_server(state: State<DesktopState>, id: String) -> Result<(), String> {
+async fn delete_mcp_server(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
     state.mcp_manager.delete_server(&id)
 }
 
 #[tauri::command]
-fn toggle_mcp_server(
-    state: State<DesktopState>,
+async fn toggle_mcp_server(
+    state: State<'_, DesktopState>,
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    state.mcp_manager.toggle_server(&id, enabled)
+    state.mcp_manager.toggle_server(&id, enabled)?;
+    if enabled {
+        state.mcp_manager.warmup_server(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -556,8 +566,36 @@ async fn get_mcp_server_status(
 }
 
 #[tauri::command]
-fn import_claude_mcp_config(state: State<DesktopState>, json: String) -> Result<usize, String> {
-    state.mcp_manager.import_claude_config(&json)
+async fn list_mcp_server_statuses(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<mcp::McpServerStatus>, String> {
+    Ok(state.mcp_manager.list_server_statuses())
+}
+
+#[tauri::command]
+async fn reconnect_mcp_server(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<mcp::McpServerStatus, String> {
+    state.mcp_manager.reconnect_server(&id).await
+}
+
+#[tauri::command]
+async fn refresh_mcp_server_tools(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<mcp::McpServerStatus, String> {
+    state.mcp_manager.refresh_server_tools(&id).await
+}
+
+#[tauri::command]
+async fn import_claude_mcp_config(
+    state: State<'_, DesktopState>,
+    json: String,
+) -> Result<usize, String> {
+    let count = state.mcp_manager.import_claude_config(&json)?;
+    state.mcp_manager.warmup_enabled_servers();
+    Ok(count)
 }
 
 #[tauri::command]
@@ -614,6 +652,7 @@ pub fn run() {
     let ks_for_server = Arc::clone(&key_store);
     let wm_for_server = Arc::clone(&workspace_manager);
     let mcp_for_server = Arc::clone(&mcp_manager);
+    let mcp_for_warmup = Arc::clone(&mcp_manager);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_log::Builder::new().build())
@@ -655,6 +694,11 @@ pub fn run() {
                     eprintln!("Failed to start local HTTP server: {}", e);
                 }
             }
+
+            // 非阻塞预热已启用的外部 MCP 服务连接池，避免首轮对话等待冷启动
+            tauri::async_runtime::spawn(async move {
+                mcp_for_warmup.warmup_enabled_servers();
+            });
 
             // 系统托盘菜单
             let quit_i = MenuItem::with_id(app, "quit", "退出 Yachiyo Chat", true, None::<&str>)?;
@@ -734,6 +778,9 @@ pub fn run() {
             toggle_mcp_server,
             test_mcp_server,
             get_mcp_server_status,
+            list_mcp_server_statuses,
+            reconnect_mcp_server,
+            refresh_mcp_server_tools,
             import_claude_mcp_config,
             export_claude_mcp_config,
             get_computer_control_state,
@@ -744,10 +791,19 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, event| {
-            // 托盘退出等路径不会经过遮罩的隐藏流程，退出前确保系统光标已恢复
+        .run(|app, event| {
+            // 托盘退出等路径不会经过遮罩的隐藏流程，退出前确保系统光标已恢复并清理全部 MCP 子进程
             if let tauri::RunEvent::Exit = event {
                 computer::restore_system_cursor();
+                let mcp = Arc::clone(&app.state::<DesktopState>().mcp_manager);
+                let _ = tauri::async_runtime::block_on(async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(1200),
+                        mcp.shutdown_all(),
+                    )
+                    .await
+                });
+                app.state::<DesktopState>().mcp_manager.shutdown_all_sync();
             }
         });
 }
