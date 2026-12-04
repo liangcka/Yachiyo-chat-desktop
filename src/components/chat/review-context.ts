@@ -17,3 +17,12 @@ export const StopCommandContext = createContext<((callId: string) => Promise<boo
 
 /** 以新消息发送给当前会话（继续任务、重发未送达的补充要求）；缺省时不提供这些入口 */
 export const FollowUpContext = createContext<((text: string) => void) | undefined>(undefined);
+
+/** 打开右侧 Artifacts 画布预览的定位目标 */
+export interface ArtifactTarget {
+  readonly artifactId: string;
+  readonly version?: number;
+}
+
+/** 打开右侧 Artifacts 画布并定位到指定产物/版本 */
+export const OpenArtifactContext = createContext<((target: ArtifactTarget) => void) | undefined>(undefined);

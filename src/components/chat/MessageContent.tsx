@@ -239,7 +239,15 @@ export function MessageContent({ message, locale, hideCitations, pendingPermissi
           locale={locale} hasText={!active} isStreaming={active} durationMs={durationMs} />);
       } else {
         const text = message.text.slice(segment.start, segment.end);
-        content.push(<MarkdownContent key={index} text={hideCitations ? text.replace(/\[(\d{1,2})\]/gu, "") : text} isAssistant={message.role === "assistant"} />);
+        content.push(
+          <MarkdownContent
+            key={index}
+            text={hideCitations ? text.replace(/\[(\d{1,2})\]/gu, "") : text}
+            isAssistant={message.role === "assistant"}
+            messageId={message.id}
+            isStreaming={streaming}
+          />,
+        );
       }
     }
     return content;

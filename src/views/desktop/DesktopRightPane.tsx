@@ -7,7 +7,10 @@ import {
 } from "lucide-react";
 import { lazy, Suspense, useMemo, useState } from "react";
 import type { EditorWorkspaceController } from "../../app/use-editor-workspace";
-import { ArtifactsPaneView } from "../../components/desktop/ArtifactsPaneView";
+import {
+  ArtifactsPaneView,
+  type ArtifactSelectionRequest,
+} from "../../components/desktop/ArtifactsPaneView";
 import { LlmSettingsPanel } from "../../components/LlmSettingsPanel";
 
 const DiffReviewPanel = lazy(() =>
@@ -37,6 +40,7 @@ export interface ReviewRequest {
 export interface DesktopRightPaneProps {
   activeTab: DesktopRightTab;
   reviewRequest?: ReviewRequest;
+  artifactRequest?: ArtifactSelectionRequest;
   onClose: () => void;
   /** 文件树点击文件：在编辑器中打开 */
   onOpenFile?: (path: string) => void;
@@ -45,6 +49,7 @@ export interface DesktopRightPaneProps {
   onReferenceFile?: (path: string) => void;
   onCheckpointRestored?: () => void;
   onSelectTab: (tab: DesktopRightTab) => void;
+  onFixArtifact?: (prompt: string) => void;
   shared: SharedViewProps;
   editorWorkspace?: EditorWorkspaceController;
   resolvedTheme?: "light" | "dark";
@@ -52,7 +57,9 @@ export interface DesktopRightPaneProps {
 
 export function DesktopRightPane({
   activeTab,
+  artifactRequest,
   onClose,
+  onFixArtifact,
   onOpenFile,
   onOpenReview,
   onReferenceFile,
@@ -237,6 +244,17 @@ export function DesktopRightPane({
             imageUrls={shared.imageUrls}
             onOpenReview={openReviewInPane}
             onOpenFile={onOpenFile}
+            artifactRequest={artifactRequest}
+            resolvedTheme={resolvedTheme}
+            onToast={shared.showToast}
+            onFixArtifact={onFixArtifact}
+            fixDisabled={
+              !shared.isOnline ||
+              shared.controller.phase === "offline" ||
+              shared.controller.phase === "loading" ||
+              shared.controller.phase === "streaming" ||
+              shared.controller.phase === "compressing"
+            }
           />
         ) : null}
 
