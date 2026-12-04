@@ -1,4 +1,6 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
+import { isDesktopApp } from "../services/app-platform";
+import { desktopDiagnosticsBridge } from "../services/desktop-bridge";
 
 interface AppErrorBoundaryProps {
   children: ReactNode;
@@ -24,6 +26,7 @@ export class AppErrorBoundary extends Component<AppErrorBoundaryProps, AppErrorB
 
   componentDidCatch(error: Error, info: ErrorInfo): void {
     console.error("[AppErrorBoundary]", error, info.componentStack);
+    if (isDesktopApp()) void desktopDiagnosticsBridge.reportRenderFailure().catch(() => undefined);
   }
 
   private readonly handleCopy = async (): Promise<void> => {

@@ -10,9 +10,9 @@
 
 ### 0.1 总体判定
 
-**【Phase P0 致命缺陷已全部清零 · 已具备继续推进 Phase P1 条件】**
+**【Phase P0 与 Phase P1 已全部完成 · 已具备继续推进 Phase P2 条件】**
 
-仓库在 Rust 本地 Gateway（`src-tauri/src/server/http.rs`）、SSE 运行态重连（`RunRegistry` / `RunEventLog`）、Win32 进程树回收（`ProcessTree` Job Object）、敏感凭据 DPAPI 加密（`src-tauri/src/crypto/keys.rs`）、CAS 增量检查点、内存隔离会话授权及工程态上下文压缩上已形成完整闭环；下文第 0.2/0.3 节保留改造前的基线审计快照供回归复核，实际改造进度以第 4 节为准（**P0-1 至 P0-6 均已实施并验证通过，当前可按既定施工图直接进入 Phase P1**）。
+仓库在 Rust 本地 Gateway（`src-tauri/src/server/http.rs`）、SSE 运行态重连（`RunRegistry` / `RunEventLog`）、Win32 进程树回收（`ProcessTree` Job Object）、敏感凭据 DPAPI 加密（`src-tauri/src/crypto/keys.rs`）、CAS 增量检查点、内存隔离会话授权、工程态上下文压缩、Quick Entry 全局悬浮窗、离线沙箱 Artifacts 预览、持久化本地 MCP Host 以及脱敏诊断导出上已形成完整闭环；下文第 0.2/0.3 节保留改造前的基线审计快照供回归复核，实际改造进度以第 4 节为准（**P0-1 至 P0-6 与 P1-1 至 P1-4 均已实施并验证通过，当前可按既定施工图直接进入 Phase P2**）。
 
 ### 0.2 五维度量化审计（1-10 分）
 
@@ -194,18 +194,19 @@
 
 ---
 
-### Phase P1：Claude 桌面核心体验与标准本地 MCP Host
+### Phase P1：Claude 桌面核心体验与标准本地 MCP Host（已全部完成）
 
 > **阶段目标**：补齐 Quick Entry 全局速启、真沙箱 Artifacts 预览、以及真正持久化的 MCP Host 生态底座，达到日常主流桌面 AI 工作台体感。
+> **完成状态**：**`P1-1` 至 `P1-4` 已全量实施并通过门禁验证**，下一阶段可直接进入 **Phase P2**。
 
 | 任务包 | 状态 | 精确文件路径（新建 / 修改） | 核心工程动作 |
 |---|---|---|---|
-| **P1-1 Quick Entry 全局快捷键与轻浮窗** | 待执行 | **修改**：`src-tauri/Cargo.toml`、`src-tauri/src/lib.rs`、`src-tauri/tauri.conf.json`、`src-tauri/capabilities/default.json`、`src/App.tsx`、`src/components/settings/SettingsModal.tsx`<br>**新建**：`src-tauri/capabilities/quick-entry.json`、`src/features/quick-entry/QuickEntryWindow.tsx`、`src/styles/quick-entry.css` | 注册 `tauri-plugin-global-shortcut`（默认 `Alt+Space` 可配置）；新增轻量 `quick_entry` 窗口与启动路由；唤起瞬间异步嗅探剪贴板内容、前景窗口标题及可选快捷截图挂载为输入胶囊；支持提交后即时流式回显与一键跳转主工作区展开。 |
+| **P1-1 Quick Entry 全局快捷键与轻浮窗** | **已完成** | **修改**：`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/src/lib.rs`、`src/App.tsx`、`src/app/use-chat-controller.ts`、`src/components/settings/SettingsModal.tsx`、`src/services/desktop-bridge.ts`、`src/styles/desktop.css`、`vite.config.ts`<br>**新建**：`quick-entry.html`、`src-tauri/capabilities/quick-entry.json`、`src-tauri/src/quick_entry.rs`、`src/components/settings/QuickEntrySettings.tsx`、`src/features/quick-entry/QuickEntryWindow.tsx`、`src/features/quick-entry/copy.ts`、`src/features/quick-entry/main.tsx`、`src/styles/quick-entry.css`、`.agents/notes/implemented/feature/2026-12-04-quick-entry-and-diagnostics.md` | 接入 `tauri-plugin-global-shortcut`（默认 `Alt+Space` 可改键与冲突提示，保留托盘与设置手动入口兜底）；预建置顶无边框 `quick_entry` 浮窗与多入口构建路由，严格限制仅开放 3 项专用 IPC；唤起瞬间捕获 Windows 前台窗口标题与后台剪贴板文本供一键切换附加；提交后由主窗口接管并复用常规流式会话（忙碌或含待发图片时保留浮窗草稿）。 |
 | **P1-2 Artifacts 实时沙箱预览** | **已完成** | **修改**：`src/components/desktop/ArtifactsPaneView.tsx`、`src/components/desktop/ArtifactsPaneView.test.tsx`、`src/components/chat/MarkdownContent.tsx`、`src/components/chat/MarkdownContent.test.tsx`、`src/components/chat/MessageContent.tsx`、`src/components/chat/review-context.ts`、`src/views/desktop/DesktopRightPane.tsx`、`src/views/desktop/DesktopLayout.tsx`、`src/views/desktop/DesktopLayout.test.tsx`、`src/styles/desktop.css`、`src/styles/chat.css`、`vite.config.ts`、`public/_headers`、`src-tauri/tauri.conf.json`、`package.json`、`package-lock.json`<br>**新建**：`src/features/artifacts/artifact-parser.ts`、`src/features/artifacts/artifact-parser.test.ts`、`src/features/artifacts/artifact-fix-prompt.ts`、`src/features/artifacts/jsx-compiler.ts`、`src/features/artifacts/sandbox-types.ts`、`src/features/artifacts/sandbox-document.ts`、`src/features/artifacts/sandbox-bootstrap.ts`、`src/features/artifacts/sandbox-react-entry.ts`、`src/features/artifacts/ArtifactSandboxPreview.tsx`、`src/features/artifacts/ArtifactSandboxPreview.test.tsx`、`.agents/notes/implemented/feature/2026-12-04-artifacts-sandbox-canvas.md` | 新增流式状态机解析层 `artifact-parser.ts`（支持 `<antArtifact>` 及可配置 HTML/SVG/Mermaid/JSX/TSX 代码块与跨消息同 ID 多版本追踪）；构建离线本地沙箱运行时（`sucrase` 本地 JSX/TSX 编译 + `esbuild` 打包 `react`/`react-dom`/`lucide-react` 与 `mermaid.min.js` 离线 IIFE 资产），在保持主窗口无 `'unsafe-inline'`/`'unsafe-eval'` 的前提下以 `<iframe sandbox="allow-scripts">` + 严格 CSP 渲染；改造 `ArtifactsPaneView.tsx` 为「实时产物 / 执行记录」双标签页，实现流式防闪烁（流式默认源码态、闭合自动无缝预览）、版本切换、复制、下载、刷新与报错捕获一键自修复闭环；`MarkdownContent.tsx` 将大型产物折叠为可点击定位右侧画布的交互卡片。 |
 | **P1-3 标准持久化本地 MCP Host** | **已完成** | **修改**：`src-tauri/src/mcp/mod.rs`、`src-tauri/src/mcp/types.rs`、`src-tauri/src/mcp/client.rs`、`src-tauri/src/mcp/manager.rs`、`src-tauri/src/server/http.rs`、`src-tauri/src/lib.rs`、`src-tauri/tests/mcp_tests.rs`、`src/services/desktop-bridge.ts`、`src/services/mcp-manager.ts`、`src/services/mcp-manager.test.ts`、`src/components/settings/McpPanel.tsx`、`src/components/settings/SettingsModal.tsx`、`src/components/settings/SettingsModal.test.tsx`、`src/styles/desktop.css`<br>**新增**：`.agents/notes/implemented/architecture/2026-12-03-persistent-mcp-host.md` | 将 `StdioSession` 重构为 `server_id + config_hash` 跨轮次持久连接池（含 Windows `CREATE_NO_WINDOW` + Job Object 进程树回收、退出清理、异常退避自愈、最近 50 行 `stderr` 环形缓冲与 `notifications/tools/list_changed` 监听）；补齐 **Streamable HTTP** 与长驻 **SSE** 传输支持；启动后非阻塞异步预热并使 `/api/chat` 仅读取内存缓存；在 `desktop-bridge.ts` 统一封装 `mcpBridge` 与网关 `/api/mcp/*` 状态/重连/刷新接口并在设置页提供状态灯、重连、刷新工具与 `stderr` 诊断日志面板。 |
-| **P1-4 运维日志与诊断面板** | 待执行 | **修改**：`src-tauri/src/lib.rs`、`src-tauri/src/server/http.rs`、`src/components/settings/SettingsModal.tsx`、`src/services/desktop-bridge.ts` | 增加 `tauri-plugin-log` 目录脱敏检索与“一键导出诊断包”命令（自动剔除 API Key / `gateway_token`）；核查 `http.rs` 静态目录解析策略，增强非开发根目录启动鲁棒性。 |
+| **P1-4 运维日志与诊断面板** | **已完成** | **修改**：`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`src-tauri/src/crypto/keys.rs`、`src-tauri/src/lib.rs`、`src-tauri/src/server/http.rs`、`src/components/AppErrorBoundary.tsx`、`src/components/settings/SettingsModal.tsx`、`src/services/desktop-bridge.ts`、`src/styles/desktop.css`<br>**新建**：`src-tauri/src/diagnostics.rs`、`src/components/settings/DesktopDiagnosticsSettings.tsx`、`.agents/notes/implemented/feature/2026-12-04-quick-entry-and-diagnostics.md` | 新增 `tauri-plugin-log` 受管事件位置日志、Rust panic 钩子与前端渲染异常记录；实现日志白名单裁剪与凭据/令牌脱敏预览及 `yachiyo-diagnostics.zip` 原子导出；桌面网关通过 `tauri::AssetResolver` 提供安装包内嵌前端资源并在独立服务模式下优先解析可执行文件旁 `dist` 目录。 |
 
-**P1 验证门禁**：`npm run typecheck && npm run lint && npm run test:unit && npm run test:functions && cargo test --manifest-path src-tauri/Cargo.toml`，人工端到端验证全局快捷键带上下文速启、HTML/SVG/Mermaid 实时渲染且无法访问 `window.parent`、以及有状态 MCP（如 filesystem/playwright/memory）多步连续调用状态保持。
+**P1 验证门禁**：`npm run typecheck`、`npm run lint`、`npm run test:unit`、`npm run test:functions`、`vite build --configLoader runner`（经 `%LOCALAPPDATA%\yachiyo-vitest-cache` 本地镜像验证）与 `CARGO_TARGET_DIR=%LOCALAPPDATA%\yachiyo-cargo-target cargo test --manifest-path src-tauri/Cargo.toml --offline` 已完成验证并全绿，现可直接推进 **Phase P2**。
 
 ---
 

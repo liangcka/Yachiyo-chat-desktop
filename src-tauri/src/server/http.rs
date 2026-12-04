@@ -772,17 +772,24 @@ fn allowed_origins(port: u16) -> Vec<HeaderValue> {
 }
 
 pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(allowed_origins(state.port)))
+    let cors = gateway_cors(state.port);
+    let index_html = dist_path.join("index.html");
+    create_api_router(state)
+        .fallback_service(ServeDir::new(&dist_path).fallback(ServeFile::new(index_html)))
+        .layer(cors)
+}
+
+fn gateway_cors(port: u16) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins(port)))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(AllowHeaders::list(vec![
             header::CONTENT_TYPE,
             HeaderName::from_static(GATEWAY_TOKEN_HEADER),
-        ]));
+        ]))
+}
 
-    let index_html = dist_path.join("index.html");
-    let static_service = ServeDir::new(&dist_path).fallback(ServeFile::new(index_html));
-
+fn create_api_router(state: AppState) -> Router {
     Router::new()
         .route(
             "/api/session",
@@ -822,9 +829,47 @@ pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
             state.clone(),
             require_gateway_token,
         ))
-        .fallback_service(static_service)
-        .layer(cors)
         .with_state(state)
+}
+
+fn valid_frontend_path(path: &str) -> bool {
+    !path.contains(['%', '\\', ':'])
+        && !matches!(path, "/api" | "/quick-entry.html")
+        && !path.starts_with("/api/")
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+async fn embedded_frontend(
+    assets: Arc<tauri::AssetResolver<tauri::Wry>>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = request.uri().path();
+    if !valid_frontend_path(path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(asset) = assets.get(path.to_owned()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if asset.mime_type().starts_with("text/html")
+        && std::path::Path::new(path).extension().is_some_and(|ext| ext != "html")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let body = if request.method() == Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(asset.bytes)
+    };
+    let mut response = axum::http::Response::builder()
+        .header(header::CONTENT_TYPE, asset.mime_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(csp) = asset.csp_header {
+        response = response.header(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response.body(body).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub async fn start_local_server(
@@ -834,10 +879,40 @@ pub async fn start_local_server(
     gateway_token: String,
     preferred_port: u16,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
-    let dist_path = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("dist");
+    let from_executable = std::env::current_exe().ok().and_then(|path| {
+        path.parent().map(|parent| parent.join("dist"))
+    });
+    let source_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    let dist_path = from_executable.filter(|dir| dir.join("index.html").is_file()).unwrap_or(source_dist);
+    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port,
+        move |state| create_router(state, dist_path)).await
+}
 
+pub async fn start_local_server_with_frontend(
+    key_store: Arc<KeyStore>,
+    workspace_manager: Arc<WorkspaceManager>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
+    gateway_token: String,
+    preferred_port: u16,
+    assets: tauri::AssetResolver<tauri::Wry>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let assets = Arc::new(assets);
+    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port, move |state| {
+        let cors = gateway_cors(state.port);
+        create_api_router(state)
+            .fallback(move |request| embedded_frontend(Arc::clone(&assets), request))
+            .layer(cors)
+    }).await
+}
+
+async fn start_local_server_with(
+    key_store: Arc<KeyStore>,
+    workspace_manager: Arc<WorkspaceManager>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
+    gateway_token: String,
+    preferred_port: u16,
+    router: impl FnOnce(AppState) -> Router,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let mut selected_port = preferred_port;
     let mut listener = None;
 
@@ -878,7 +953,7 @@ pub async fn start_local_server(
         runs: Arc::new(crate::gateway::agent::run_registry::RunRegistry::with_records(run_records)),
     };
 
-    let app = create_router(state, dist_path);
+    let app = router(state);
 
     info!("Yachiyo local server listening on http://127.0.0.1:{}", selected_port);
 
@@ -894,6 +969,17 @@ pub async fn start_local_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_frontend_rejects_non_asset_paths() {
+        assert!(valid_frontend_path("/"));
+        assert!(valid_frontend_path("/assets/index-a.js"));
+        assert!(!valid_frontend_path("/api/missing"));
+        assert!(!valid_frontend_path("/quick-entry.html"));
+        assert!(!valid_frontend_path("/../keys.enc"));
+        assert!(!valid_frontend_path("/%2e%2e/keys.enc"));
+        assert!(!valid_frontend_path("/C:\\keys.enc"));
+    }
 
     #[test]
     fn gateway_token_is_high_entropy_hex() {

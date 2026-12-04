@@ -1,0 +1,91 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, "Microsoft YaHei UI", sans-serif;
+  color: #f1f4ff;
+  background: transparent;
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; }
+
+body, #root { height: 100dvh; }
+
+.quick-entry {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  height: 100%;
+  padding: 13px 16px;
+  background: linear-gradient(150deg, #1e2c4b, #131a2b 70%);
+  border: 1px solid #415579;
+  border-radius: 15px;
+}
+
+.quick-entry__header,
+.quick-entry__footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.quick-entry__header { font-size: 13px; font-weight: 650; }
+.quick-entry__footer { color: #b6c2d9; font-size: 11px; }
+.quick-entry__footer [role="alert"] { color: #ffc6aa; }
+
+.quick-entry textarea {
+  min-height: 51px;
+  flex: 1;
+  padding: 10px 12px;
+  resize: none;
+  border: 1px solid #415579;
+  border-radius: 9px;
+  background: #101828;
+  color: inherit;
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.4;
+}
+
+.quick-entry textarea::placeholder { color: #a6b3cb; }
+
+.quick-entry button {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.quick-entry :focus-visible { outline: 2px solid #8dabff; outline-offset: 1px; }
+.quick-entry__close { width: 25px; height: 25px; }
+.quick-entry__close:hover { background: #334466; }
+.quick-entry .quick-entry__send { width: 33px; height: 30px; background: #b9ccff; color: #162441; }
+.quick-entry .quick-entry__send:disabled { opacity: .45; cursor: default; }
+
+.quick-entry__context { display: flex; gap: 6px; }
+
+.quick-entry__context button {
+  display: block;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 52%;
+  padding: 3px 8px;
+  overflow: hidden;
+  border-color: #516381;
+  color: #c1cde2;
+  font-size: 11px;
+  text-align: start;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.quick-entry__context button[aria-pressed="true"] {
+  border-color: #a3bbff;
+  background: #344b7c;
+  color: #fff;
+}

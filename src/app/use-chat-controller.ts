@@ -162,7 +162,7 @@ export interface RecalledMessageData {
 }
 
 export interface ChatController extends ChatState {
-  send(text: string): Promise<void>;
+  send(text: string, quickEntryAccepted?: () => void): Promise<void>;
   retry(): Promise<void>;
   stop(): Promise<void>;
   recall(): Promise<RecalledMessageData | undefined>;
@@ -1915,12 +1915,13 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   }, []);
 
   const send = useCallback(
-    async (text: string): Promise<void> => {
+    async (text: string, quickEntryAccepted?: () => void): Promise<void> => {
       if (!text.trim() && !stateRef.current.pendingImage) return;
       // 空白会话绑定到用户按下发送时选中的项目，之后的异步准备期间切换项目不影响本次任务
       const activeProjectAtSubmit = projectManager.getState().activeProject;
       const executionModeAtSubmit = agentModeRef.current;
       if (stateRef.current.phase === "streaming") {
+        if (quickEntryAccepted) return;
         const streamingId = stateRef.current.activeConversation?.id;
         await stop();
         if (streamingId !== undefined) sendingRef.current.delete(streamingId);
@@ -1932,7 +1933,8 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
         snapshot.phase === "loading" ||
         snapshot.phase === "streaming" ||
         snapshot.phase === "compressing" ||
-        snapshot.phase === "offline"
+        snapshot.phase === "offline" ||
+        (quickEntryAccepted !== undefined && snapshot.pendingImage !== undefined)
       ) {
         return;
       }
@@ -1950,6 +1952,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
       const runWorkspace = runWorkspaceFor(binding, activeProjectAtSubmit);
       await withSendingLock(targetConversationId, async () => {
         try {
+          quickEntryAccepted?.();
           if (bindWorkspace) {
             await servicesRef.current.repository.setConversationWorkspace(targetConversationId, runWorkspace);
             if (isForeground(targetConversationId)) {

@@ -4572,6 +4572,57 @@
   flex-shrink: 0;
 }
 
+.settings-desktop-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.settings-desktop-fields {
+  display: grid;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 0;
+  border: 0;
+  color: var(--dsw-alias-label-primary);
+  font-size: 13px;
+}
+
+.settings-desktop-fields label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.settings-desktop-fields small {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.settings-desktop-fields__shortcut {
+  flex-wrap: wrap;
+}
+
+.settings-desktop-fields__shortcut input {
+  width: 13rem;
+  max-width: 100%;
+}
+
+.settings-desktop-diagnostics {
+  width: 100%;
+  max-height: 15rem;
+  padding: 8px;
+  overflow: auto;
+  resize: vertical;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: 7px;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 11px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .settings-card-group__header-row {
   display: flex;
   align-items: center;

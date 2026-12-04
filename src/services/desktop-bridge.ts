@@ -1,6 +1,56 @@
 import { isDesktopApp } from "./app-platform";
 import { apiFetch } from "./api-origins";
 
+export interface QuickEntryPreferences {
+  enabled: boolean;
+  shortcut: string;
+  clipboard: boolean;
+  windowTitle: boolean;
+}
+
+export interface QuickEntryStatus {
+  preferences: QuickEntryPreferences;
+  activeShortcut: string | null;
+  issue: "invalid" | "conflict" | "unavailable" | null;
+  contextSupported: boolean;
+}
+
+export interface QuickEntryContext {
+  clipboard: string | null;
+  windowTitle: string | null;
+}
+
+async function invokeDesktop<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<T>(command, args);
+}
+
+export const quickEntryBridge = {
+  status: () => invokeDesktop<QuickEntryStatus>("get_quick_entry_status"),
+  save: (preferences: QuickEntryPreferences) =>
+    invokeDesktop<QuickEntryStatus>("set_quick_entry_preferences", { preferences }),
+  open: () => invokeDesktop<void>("open_quick_entry"),
+  hide: () => invokeDesktop<void>("hide_quick_entry"),
+  context: () => invokeDesktop<QuickEntryContext>("get_quick_entry_context"),
+  submit: (prompt: string) => invokeDesktop<void>("submit_quick_entry", { prompt }),
+  take: (id: number) => invokeDesktop<string | null>("take_quick_entry", { id }),
+  finish: (id: number, accepted: boolean) => invokeDesktop<void>("finish_quick_entry", { id, accepted }),
+  async listenForFocus(callback: () => void): Promise<() => void> {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen("quick-entry-focus", callback);
+  },
+  async listenForSubmission(callback: (id: number) => void): Promise<() => void> {
+    const { listen } = await import("@tauri-apps/api/event");
+    return listen<number>("quick-entry-submit", ({ payload }) => callback(payload));
+  },
+};
+
+export const desktopDiagnosticsBridge = {
+  preview: () => invokeDesktop<string>("preview_desktop_diagnostics"),
+  exportZip: () => invokeDesktop<boolean>("export_desktop_diagnostics"),
+  reportRenderFailure: () => invokeDesktop<void>("record_desktop_render_failure"),
+};
+
 export interface ToolExecutionResult {
   output: string;
   isError?: boolean;

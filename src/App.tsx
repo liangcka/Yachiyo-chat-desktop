@@ -26,6 +26,7 @@ import { usePwaUpdate } from "./pwa/use-pwa-update";
 import { clearWebCaches } from "./services/api-origins";
 import { isDesktopApp, isNativeApp } from "./services/app-platform";
 import { ChatClientError, streamChat } from "./services/chat-client";
+import { quickEntryBridge } from "./services/desktop-bridge";
 import { LlmSettingsService } from "./services/llm-settings";
 import { projectManager } from "./services/project-manager";
 import { SessionClient } from "./services/session-client";
@@ -551,6 +552,42 @@ export function App({ services, autoAiTitle }: AppProps) {
     setComposerValue("");
     setPendingImageDataUrl(undefined);
   };
+
+  const receiveQuickEntry = useEffectEvent((id: number, prompt: string) => {
+    let accepted = false;
+    const finish = (value: boolean) => {
+      void quickEntryBridge.finish(id, value).catch(() => undefined);
+    };
+    if (authentication !== "authenticated" || !isOnline) {
+      finish(false);
+      return;
+    }
+    void controller.send(prompt, () => {
+      accepted = true;
+      finish(true);
+    }).finally(() => {
+      if (!accepted) finish(false);
+    }).catch(() => undefined);
+  });
+
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void quickEntryBridge.listenForSubmission((id) => {
+      if (disposed) return;
+      void quickEntryBridge.take(id).then((prompt) => {
+        if (!disposed && prompt !== null) receiveQuickEntry(id, prompt);
+      }).catch(() => undefined);
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   const handleRecall = useCallback(async () => {
     const recalled = await controller.recall();

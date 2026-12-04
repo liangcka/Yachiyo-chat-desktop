@@ -107,6 +107,10 @@ export default defineConfig({
   build: {
     emptyOutDir: true,
     rollupOptions: {
+      input: {
+        main: path.resolve(ROOT_DIR, "index.html"),
+        quickEntry: path.resolve(ROOT_DIR, "quick-entry.html"),
+      },
       output: {
         chunkFileNames: (chunkInfo) => {
           if (chunkInfo.moduleIds.some((id) => id.includes("monaco-editor"))) {

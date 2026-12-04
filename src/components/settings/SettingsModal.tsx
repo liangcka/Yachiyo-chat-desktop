@@ -24,6 +24,8 @@ import { SkillsPanel } from "../SkillsPanel";
 import { UserMemoryPanel } from "../UserMemoryPanel";
 import { McpPanel } from "./McpPanel";
 import { PluginsPanel } from "./PluginsPanel";
+import { DesktopDiagnosticsSettings } from "./DesktopDiagnosticsSettings";
+import { QuickEntrySettings } from "./QuickEntrySettings";
 import { SKILLS } from "../../skills";
 import { PROVIDER_METADATA } from "../../domain/llm";
 import {
@@ -1140,6 +1142,8 @@ export function SettingsModal({
                 <p className="settings-panel-view__desc">{t.appDesc}</p>
               </div>
 
+              {desktop && <DesktopDiagnosticsSettings locale={shared.controller.locale} />}
+
               {desktop ? (
                 <div className="settings-card-group">
                   <h4 className="settings-card-group__title">{t.updateGroup}</h4>
@@ -1347,6 +1351,8 @@ export function SettingsModal({
                 <h3 className="settings-panel-view__title">{t.shortcutsTitle}</h3>
                 <p className="settings-panel-view__desc">{t.shortcutsDesc}</p>
               </div>
+
+              {desktop && <QuickEntrySettings locale={shared.controller.locale} />}
 
               <div className="settings-card-group">
                 <h4 className="settings-card-group__title">{t.globalGroup}</h4>
