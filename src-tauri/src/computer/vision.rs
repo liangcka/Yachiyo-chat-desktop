@@ -448,6 +448,92 @@ pub struct SomElement {
     pub is_password: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScreenFingerprint {
+    pub grid: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScreenDiffStats {
+    pub mean_abs_diff: f64,
+    pub changed_cells: usize,
+    pub total_cells: usize,
+}
+
+impl ScreenDiffStats {
+    /// 当超过 99.8% 的 32x32 网格几乎无变化（容忍光标闪烁/秒表跳动）且全局平均亮度差极低时判定为停滞
+    pub fn is_nearly_identical(&self) -> bool {
+        self.mean_abs_diff < 1.5 && self.changed_cells <= 2
+    }
+}
+
+impl ScreenFingerprint {
+    pub const GRID_SIDE: usize = 32;
+
+    /// 从紧密排列的 RGB 缓冲区采样 32x32 亮度均值指纹（在叠加 SoM 边框前计算，保证对比稳定）
+    pub fn from_rgb(rgb: &[u8], width: u32, height: u32) -> Self {
+        let side = Self::GRID_SIDE;
+        let total = side * side;
+        if width == 0 || height == 0 || rgb.len() < width as usize * height as usize * 3 {
+            return Self {
+                grid: vec![0; total],
+            };
+        }
+        let mut grid = Vec::with_capacity(total);
+        for gy in 0..side {
+            let y0 = (gy as u64 * height as u64 / side as u64) as u32;
+            let y1 = (((gy as u64 + 1) * height as u64).div_ceil(side as u64) as u32)
+                .clamp(y0 + 1, height);
+            for gx in 0..side {
+                let x0 = (gx as u64 * width as u64 / side as u64) as u32;
+                let x1 = (((gx as u64 + 1) * width as u64).div_ceil(side as u64) as u32)
+                    .clamp(x0 + 1, width);
+                let mut sum = 0u64;
+                let mut count = 0u64;
+                for y in y0..y1 {
+                    let row = y as usize * width as usize * 3;
+                    for x in x0..x1 {
+                        let idx = row + x as usize * 3;
+                        // Rec.601 亮度近似，避免浮点运算开销
+                        let luma = (u64::from(rgb[idx]) * 77
+                            + u64::from(rgb[idx + 1]) * 150
+                            + u64::from(rgb[idx + 2]) * 29)
+                            >> 8;
+                        sum += luma;
+                        count += 1;
+                    }
+                }
+                grid.push((sum / count.max(1)) as u8);
+            }
+        }
+        Self { grid }
+    }
+
+    pub fn from_uniform(value: u8) -> Self {
+        Self {
+            grid: vec![value; Self::GRID_SIDE * Self::GRID_SIDE],
+        }
+    }
+
+    pub fn diff(&self, other: &Self) -> ScreenDiffStats {
+        let total_cells = self.grid.len().min(other.grid.len()).max(1);
+        let mut sum_abs: u64 = 0;
+        let mut changed_cells = 0usize;
+        for (a, b) in self.grid.iter().zip(other.grid.iter()) {
+            let d = a.abs_diff(*b);
+            sum_abs += u64::from(d);
+            if d >= 4 {
+                changed_cells += 1;
+            }
+        }
+        ScreenDiffStats {
+            mean_abs_diff: sum_abs as f64 / total_cells as f64,
+            changed_cells,
+            total_cells,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureSnapshot {
     pub sequence: u64,
@@ -459,6 +545,7 @@ pub struct CaptureSnapshot {
     pub elements: Vec<SomElement>,
     pub som_degraded_reason: Option<String>,
     pub captured_at_ms: u64,
+    pub fingerprint: Option<ScreenFingerprint>,
 }
 
 static SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -498,6 +585,7 @@ pub fn remember_capture(mapping: CaptureMapping) {
         elements: Vec::new(),
         som_degraded_reason: None,
         captured_at_ms: current_epoch_ms(),
+        fingerprint: None,
     };
     remember_snapshot(snapshot);
 }
@@ -1091,6 +1179,7 @@ mod tests {
             elements: Vec::new(),
             som_degraded_reason: Some("UIA 获取超过 500ms 硬超时".to_string()),
             captured_at_ms: 10_000,
+            fingerprint: None,
         });
         let err = resolve_som_element_with(1, 11_000, Some(vs), |_| true).unwrap_err();
         assert!(err.contains("纯视觉模式"));
@@ -1120,6 +1209,7 @@ mod tests {
             }],
             som_degraded_reason: None,
             captured_at_ms: 10_000,
+            fingerprint: None,
         });
 
         let ok = resolve_som_element_with(1, 15_000, Some(vs), |_| true).unwrap();
@@ -1236,5 +1326,36 @@ mod tests {
     fn encodes_png_signature() {
         let png = encode_png(&[0, 0, 0, 255, 255, 255], 2, 1).unwrap();
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
+    }
+
+    #[test]
+    fn computes_screen_fingerprint_and_detects_real_vs_stalled_changes() {
+        let w = 128u32;
+        let h = 128u32;
+        let base_rgb = vec![40u8; (w * h * 3) as usize];
+        let mut tiny_caret = base_rgb.clone();
+        // 仅变更 1 个 4x4 格子里的少量像素（模拟文本光标闪烁）
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                let idx = ((y * w + x) * 3) as usize;
+                tiny_caret[idx..idx + 3].copy_from_slice(&[250, 250, 250]);
+            }
+        }
+        let mut real_dialog = base_rgb.clone();
+        // 模拟弹出对话框/输入大量内容
+        for y in 20..90u32 {
+            for x in 20..100u32 {
+                let idx = ((y * w + x) * 3) as usize;
+                real_dialog[idx..idx + 3].copy_from_slice(&[230, 230, 230]);
+            }
+        }
+
+        let fp_base = ScreenFingerprint::from_rgb(&base_rgb, w, h);
+        let fp_caret = ScreenFingerprint::from_rgb(&tiny_caret, w, h);
+        let fp_dialog = ScreenFingerprint::from_rgb(&real_dialog, w, h);
+
+        assert!(fp_base.diff(&fp_base).is_nearly_identical());
+        assert!(fp_base.diff(&fp_caret).is_nearly_identical());
+        assert!(!fp_base.diff(&fp_dialog).is_nearly_identical());
     }
 }

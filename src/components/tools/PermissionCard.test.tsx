@@ -255,5 +255,107 @@ describe("PermissionCard", () => {
     expect(denyBtn).not.toBeDisabled();
     expect(sessionBtn).not.toBeDisabled();
   });
+
+  it("桌面操控中风险常规操作：展示目标/坐标/意图，支持单次放行与控制会话自动放行（禁止永久记住）", () => {
+    const onApprove = vi.fn();
+    render(
+      <PermissionCard
+        toolName="mcp__windows_mcp__click"
+        argumentsJson={JSON.stringify({ x: 320, y: 240 })}
+        onApprove={onApprove}
+        onDeny={vi.fn()}
+        meta={{
+          kind: "computer_control",
+          riskTier: "medium",
+          riskReasons: [],
+          actionSummary: "正在左键单击 [5] Button「保存」 (320, 240)",
+          intent: "左键单击",
+          targetLabel: "[5] Button「保存」",
+          coordinates: { x: 320, y: 240 },
+          windowTitle: "无标题 - 记事本",
+          isPassword: false,
+          allowSessionToggle: true,
+          sessionAutoEnabled: false,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("中风险 · 常规交互")).toBeInTheDocument();
+    expect(screen.getByText("[5] Button「保存」")).toBeInTheDocument();
+    expect(screen.getByText("(320, 240)")).toBeInTheDocument();
+    expect(screen.getByText("无标题 - 记事本")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /永久记住/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /本次控制会话自动放行/ }));
+    expect(onApprove).toHaveBeenCalledWith(true, "session");
+  });
+
+  it("桌面操控高风险操作（密码框与高危快捷键）：展示警报提示且禁止自动放行", () => {
+    const onApprove = vi.fn();
+    render(
+      <PermissionCard
+        toolName="mcp__windows_mcp__type"
+        argumentsJson={JSON.stringify({ text: "secret-pw" })}
+        onApprove={onApprove}
+        onDeny={vi.fn()}
+        meta={{
+          kind: "computer_control",
+          riskTier: "high",
+          riskReasons: ["password_field", "elevated_window"],
+          actionSummary: "正在向密码框键入文本 (9 字符)",
+          intent: "向密码框键入文本 (9 字符)",
+          targetLabel: "[9] Edit「密码」",
+          coordinates: { x: 200, y: 300 },
+          windowTitle: "管理员登录",
+          isPassword: true,
+          allowSessionToggle: false,
+          sessionAutoEnabled: true,
+        }}
+      />,
+    );
+
+    expect(screen.getByText("高风险 · 强制确认")).toBeInTheDocument();
+    expect(screen.getByText(/检测到目标为密码输入框/)).toBeInTheDocument();
+    expect(screen.getByText(/处于更高权限级别/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /自动放行/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /永久记住/ })).not.toBeInTheDocument();
+    // 密码框输入不渲染参数明细折叠块，防止密码原文在前端暴露
+    expect(screen.queryByText("详情")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /确认并执行/ }));
+    expect(onApprove).toHaveBeenCalledWith(false, "once");
+  });
+
+  it("UIPI 拦截与画面停滞熔断：展示协助弹窗，仅提供「中止任务」与「已处理并继续」", () => {
+    const onApprove = vi.fn();
+    const onDeny = vi.fn();
+    render(
+      <PermissionCard
+        toolName="mcp__windows_mcp__look"
+        argumentsJson={JSON.stringify({ scope: "window" })}
+        onApprove={onApprove}
+        onDeny={onDeny}
+        meta={{
+          kind: "computer_control",
+          riskTier: "assist",
+          riskReasons: ["visual_stall"],
+          actionSummary: "正在截取前台窗口",
+          intent: "画面连续无变化，已自动暂停防死循环",
+          windowTitle: "安装向导",
+          isPassword: false,
+          allowSessionToggle: false,
+          sessionAutoEnabled: false,
+          detail: "连续 3 步执行动作后画面几乎无变化",
+        }}
+      />,
+    );
+
+    expect(screen.getByText("需要人工协助")).toBeInTheDocument();
+    expect(screen.getByText("连续 3 步执行动作后画面几乎无变化")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /自动放行/ })).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /已处理并继续/ }));
+    expect(onApprove).toHaveBeenCalledWith(false, "once");
+  });
 });
 

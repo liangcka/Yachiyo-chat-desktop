@@ -11,21 +11,28 @@ use super::vision::{
     self, CaptureMapping, CaptureSnapshot, DisplayMonitorInfo, ScreenRect, VirtualScreenBounds,
 };
 use super::{
-    bmp, hold_input_guard, Action, AppMode, MouseButton, ResolvedPoint, ScrollDirection, TypeMode,
-    OVERLAY_WINDOW_TITLE,
+    bmp, emergency_stop_requested, hold_input_guard, mark_mouse_button_held, set_input_guard_margin,
+    take_active_mouse_button, Action, AppMode, HotkeySnapshot, MouseButton, ResolvedPoint,
+    ScrollDirection, TypeMode, EMERGENCY_ABORTED_PREFIX, HUD_WINDOW_TITLE, OVERLAY_WINDOW_TITLE,
+    UIPI_BLOCKED_PREFIX,
 };
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::Once;
+use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, GlobalFree, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT,
+};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
     EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
+};
+use windows_sys::Win32::Security::{
+    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -38,8 +45,8 @@ use windows_sys::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
     GetDpiForMonitor, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
@@ -51,18 +58,23 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
-    VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_SHIFT,
+    VK_BACK, VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_LBUTTON, VK_LCONTROL, VK_LMENU, VK_LSHIFT,
+    VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
+    VK_SPACE,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateCursor, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
-    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow, SetSystemCursor, ShowWindow,
-    SystemParametersInfoW, WindowFromPoint, GA_ROOT, MONITORINFOF_PRIMARY, OCR_APPSTARTING,
-    OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS,
-    OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_RESTORE,
-    SW_SHOWNORMAL, SYSTEM_CURSOR_ID, WHEEL_DELTA, WM_CLOSE,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow,
+    SetSystemCursor, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_TOPMOST,
+    MONITORINFOF_PRIMARY, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL,
+    OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_SETCURSORS, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_RESTORE, SW_SHOWNORMAL,
+    SYSTEM_CURSOR_ID, WDA_EXCLUDEFROMCAPTURE, WHEEL_DELTA, WM_CLOSE, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 const MAX_LISTED_WINDOWS: usize = 40;
@@ -134,8 +146,121 @@ pub fn reload_system_cursors() {
     unsafe { SystemParametersInfoW(SPI_SETCURSORS, 0, null_mut(), 0) };
 }
 
+fn key_is_down(vk: u16) -> bool {
+    (unsafe { GetAsyncKeyState(vk as i32) } as u16) & 0x8000 != 0
+}
+
 pub fn escape_key_down() -> bool {
-    (unsafe { GetAsyncKeyState(VK_ESCAPE as i32) } as u16) & 0x8000 != 0
+    key_is_down(VK_ESCAPE)
+}
+
+/// 20ms 轮询专用硬件采样：读取物理光标位置、物理鼠标按键状态与急停/恢复组合键状态
+pub fn sample_hardware_state() -> (i32, i32, bool, HotkeySnapshot) {
+    ensure_per_monitor_dpi_aware();
+    let (x, y) = cursor_position();
+    let mouse_down = key_is_down(VK_LBUTTON) || key_is_down(VK_RBUTTON) || key_is_down(VK_MBUTTON);
+    let hotkeys = HotkeySnapshot {
+        escape: key_is_down(VK_ESCAPE),
+        ctrl: key_is_down(VK_CONTROL) || key_is_down(VK_LCONTROL) || key_is_down(VK_RCONTROL),
+        shift: key_is_down(VK_SHIFT) || key_is_down(VK_LSHIFT) || key_is_down(VK_RSHIFT),
+        alt: key_is_down(VK_MENU) || key_is_down(VK_LMENU) || key_is_down(VK_RMENU),
+        backspace: key_is_down(VK_BACK),
+        space: key_is_down(VK_SPACE),
+    };
+    (x, y, mouse_down, hotkeys)
+}
+
+/// 急停或中止时主动释放可能仍处于按下状态的修饰键与鼠标键，防止系统键盘/鼠标逻辑状态卡死
+pub fn release_pressed_inputs() {
+    let candidates = [
+        Key { vk: VK_LCONTROL, extended: false },
+        Key { vk: VK_RCONTROL, extended: false },
+        Key { vk: VK_LSHIFT, extended: false },
+        Key { vk: VK_RSHIFT, extended: false },
+        Key { vk: VK_LMENU, extended: false },
+        Key { vk: VK_RMENU, extended: false },
+        Key { vk: VK_LWIN, extended: true },
+        Key { vk: VK_RWIN, extended: true },
+    ];
+    let mut inputs: Vec<INPUT> = candidates
+        .into_iter()
+        .filter(|k| key_is_down(k.vk))
+        .map(|k| key_input(k, true))
+        .collect();
+
+    // 对通用修饰键始终补发一次 KEYUP，清理注入队列中尚未消散的按键锁存
+    for k in [
+        Key { vk: VK_CONTROL, extended: false },
+        Key { vk: VK_SHIFT, extended: false },
+        Key { vk: VK_MENU, extended: false },
+    ] {
+        inputs.push(key_input(k, true));
+    }
+
+    for (vk, up_flag) in [
+        (VK_LBUTTON, MOUSEEVENTF_LEFTUP),
+        (VK_RBUTTON, MOUSEEVENTF_RIGHTUP),
+        (VK_MBUTTON, MOUSEEVENTF_MIDDLEUP),
+    ] {
+        if key_is_down(vk) || take_active_mouse_button(vk) {
+            inputs.push(mouse_input(up_flag));
+        }
+    }
+
+    if !inputs.is_empty() {
+        let _ = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
+    }
+}
+
+/// 对 HUD / 遮罩窗口施加 `WDA_EXCLUDEFROMCAPTURE`（截屏隐身）与无焦点/鼠标穿透样式
+pub fn configure_hud_window(hwnd_raw: isize, click_through: bool) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    unsafe {
+        let hwnd = hwnd_raw as HWND;
+        let mut ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        ex |= WS_EX_NOACTIVATE;
+        if click_through {
+            ex |= WS_EX_TRANSPARENT | WS_EX_LAYERED;
+        } else {
+            ex &= !WS_EX_TRANSPARENT;
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex as isize);
+        SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+    }
+}
+
+/// 精确定位 HUD / 遮罩窗口到目标显示器的物理矩形，保持置顶且绝不抢占当前输入焦点
+pub fn position_hud_window(
+    hwnd_raw: isize,
+    left: i32,
+    top: i32,
+    width: i32,
+    height: i32,
+    topmost_above: Option<isize>,
+) {
+    if hwnd_raw == 0 {
+        return;
+    }
+    ensure_per_monitor_dpi_aware();
+    let hwnd = hwnd_raw as HWND;
+    let insert_after = match topmost_above {
+        Some(other) if other != 0 => HWND_TOPMOST,
+        _ => HWND_TOPMOST,
+    };
+    let _ = topmost_above;
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            left,
+            top,
+            width.max(1),
+            height.max(1),
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+    }
 }
 
 pub fn perform(action: Action) -> Result<String, String> {
@@ -221,13 +346,123 @@ fn enum_visible_top_hwnds() -> Vec<HWND> {
         .collect()
 }
 
-/// 可见且有标题的顶层窗口，按 Z 序（前台在前）；排除遮罩与桌面本身
+#[derive(Debug, Clone)]
+pub struct WindowRuntimeMeta {
+    pub title: String,
+    pub exe: String,
+    pub class_name: String,
+    pub elevated: bool,
+}
+
+fn current_process_elevated() -> bool {
+    static SELF_ELEVATED: OnceLock<bool> = OnceLock::new();
+    *SELF_ELEVATED.get_or_init(|| unsafe {
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        ok != 0 && elevation.TokenIsElevated != 0
+    })
+}
+
+/// 检测目标窗口是否因高权限（UIPI）导致当前非提权进程无法注入键鼠事件
+pub fn is_window_elevated_blocked(hwnd: HWND) -> bool {
+    if hwnd.is_null() || current_process_elevated() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_null() { hwnd } else { root };
+    let pid = window_pid(target);
+    if pid == 0 || pid == unsafe { GetCurrentProcessId() } {
+        return false;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut token: HANDLE = null_mut();
+        if OpenProcessToken(handle, TOKEN_QUERY, &mut token) == 0 {
+            let err = GetLastError();
+            CloseHandle(handle);
+            return err == ERROR_ACCESS_DENIED;
+        }
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        let ok = GetTokenInformation(
+            token,
+            TokenElevation,
+            &mut elevation as *mut _ as *mut c_void,
+            size_of::<TOKEN_ELEVATION>() as u32,
+            &mut returned,
+        );
+        CloseHandle(token);
+        CloseHandle(handle);
+        ok != 0 && elevation.TokenIsElevated != 0
+    }
+}
+
+fn read_window_runtime_meta(hwnd: HWND) -> Option<WindowRuntimeMeta> {
+    if hwnd.is_null() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_null() { hwnd } else { root };
+    let pid = window_pid(target);
+    Some(WindowRuntimeMeta {
+        title: window_title(target),
+        exe: process_exe(pid),
+        class_name: window_class(target),
+        elevated: is_window_elevated_blocked(target),
+    })
+}
+
+pub fn foreground_window_meta() -> Option<WindowRuntimeMeta> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    read_window_runtime_meta(hwnd)
+}
+
+pub fn point_window_meta(x: i32, y: i32) -> Option<WindowRuntimeMeta> {
+    let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    read_window_runtime_meta(hwnd)
+}
+
+fn ensure_target_not_uipi_blocked(hwnd: HWND) -> Result<(), String> {
+    if is_window_elevated_blocked(hwnd) {
+        let title = window_title(hwnd);
+        let name = if title.trim().is_empty() {
+            "目标管理员窗口".to_string()
+        } else {
+            format!("「{}」", title)
+        };
+        return Err(format!(
+            "{UIPI_BLOCKED_PREFIX}{name} 正以管理员/高完整性权限运行，受 Windows UIPI 隔离限制无法注入键鼠操作"
+        ));
+    }
+    Ok(())
+}
+
+/// 可见且有标题的顶层窗口，按 Z 序（前台在前）；排除遮罩、控制条与桌面本身
 fn list_windows() -> Vec<WindowInfo> {
     enum_visible_top_hwnds()
         .into_iter()
         .filter_map(|hwnd| {
             let title = window_title(hwnd);
-            if title.trim().is_empty() || title == OVERLAY_WINDOW_TITLE || title == "Program Manager" {
+            if title.trim().is_empty()
+                || title == OVERLAY_WINDOW_TITLE
+                || title == HUD_WINDOW_TITLE
+                || title == "Program Manager"
+            {
                 return None;
             }
             let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -245,7 +480,7 @@ fn list_windows() -> Vec<WindowInfo> {
         .collect()
 }
 
-/// 收集本进程所有可见且非遮罩窗口的句柄与物理矩形（包含无标题浮窗，防止漏防）
+/// 收集本进程所有可见窗口的句柄与物理矩形（`control_overlay` 全屏透明仅入句柄集不占矩形，`control_hud` 纳入矩形防误点）
 fn own_visible_windows() -> (u32, Vec<isize>, Vec<ScreenRect>) {
     let own_pid = unsafe { GetCurrentProcessId() };
     let mut hwnds = Vec::new();
@@ -289,13 +524,18 @@ fn find_window(query: &str) -> Option<WindowInfo> {
     Some(windows.swap_remove(index))
 }
 
+fn is_transparent_overlay_style(hwnd: HWND) -> bool {
+    (unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32 & WS_EX_TRANSPARENT) != 0
+}
+
+/// 统一隔离本进程全部窗口（含主窗、Quick Entry、全屏边框遮罩与独立 HUD 控制条）
 pub fn is_own_window(hwnd: HWND) -> bool {
     if hwnd.is_null() {
         return false;
     }
     let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
     let target = if root.is_null() { hwnd } else { root };
-    window_pid(target) == unsafe { GetCurrentProcessId() } && window_title(target) != OVERLAY_WINDOW_TITLE
+    window_pid(target) == unsafe { GetCurrentProcessId() }
 }
 
 /// 校验之前截屏绑定的目标窗口句柄是否仍存在、非最小化且非本应用自身
@@ -315,12 +555,12 @@ fn ensure_foreground_not_self() -> Result<(), String> {
     Ok(())
 }
 
-/// 点击/悬停/拖拽落在八千代自身窗口时拒绝（结合 WindowFromPoint 与 Z 序最顶层穿透检查），
-/// 即使 `control_overlay` 遮罩处于前景或遇到无标题浮层也绝不误点自身界面
+/// 点击/悬停/拖拽落在八千代自身窗口时拒绝（结合 WindowFromPoint 与 Z 序最顶层穿透检查）；
+/// 仅当全屏遮罩确实带有 `WS_EX_TRANSPARENT` 时在 Z 序扫描中放行底层窗口，而实体 `control_hud` 控制条始终被拦截
 pub fn ensure_point_not_self(x: i32, y: i32) -> Result<(), String> {
     let hit = unsafe { WindowFromPoint(POINT { x, y }) };
     if is_own_window(hit) {
-        return Err(format!("坐标 ({}, {}) 位于月见八千代自身窗口上，桌面控制不能操作八千代界面", x, y));
+        return Err(format!("坐标 ({}, {}) 位于月见八千代自身窗口或悬浮控制条上，桌面控制不能操作八千代界面", x, y));
     }
     let own_pid = unsafe { GetCurrentProcessId() };
     for hwnd in enum_visible_top_hwnds() {
@@ -328,7 +568,7 @@ pub fn ensure_point_not_self(x: i32, y: i32) -> Result<(), String> {
             continue;
         }
         let title = window_title(hwnd);
-        if title == OVERLAY_WINDOW_TITLE {
+        if title == OVERLAY_WINDOW_TITLE && is_transparent_overlay_style(hwnd) {
             continue;
         }
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -345,7 +585,7 @@ pub fn ensure_point_not_self(x: i32, y: i32) -> Result<(), String> {
             if window_pid(hwnd) == own_pid {
                 return Err(format!("坐标 ({}, {}) 被月见八千代自身窗口覆盖，桌面控制不能操作八千代界面", x, y));
             }
-            // 第一个覆盖该点的非遮罩可见顶层窗口已是外部窗口，停止检查更下层窗口
+            // 第一个覆盖该点的非透明遮罩可见顶层窗口已是外部窗口，停止检查更下层窗口
             break;
         }
     }
@@ -437,7 +677,9 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
     }
     let sent = unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
     if sent as usize != inputs.len() {
-        return Err("输入被系统拦截：目标窗口可能以管理员权限运行，或当前处于锁屏/安全桌面".to_string());
+        return Err(format!(
+            "{UIPI_BLOCKED_PREFIX}输入被系统拦截：目标窗口可能以管理员权限运行，或当前处于锁屏/安全桌面"
+        ));
     }
     Ok(())
 }
@@ -544,6 +786,9 @@ fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, &
 }
 
 fn click(target: Option<ResolvedPoint>, button: MouseButton, clicks: u32) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let ((x, y), element_hint) = match &target {
         Some(t) => {
             let pt = validate_and_guard_point(t.x, t.y)?;
@@ -555,6 +800,8 @@ fn click(target: Option<ResolvedPoint>, button: MouseButton, clicks: u32) -> Res
             ((cx, cy), None)
         }
     };
+    let point_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    ensure_target_not_uipi_blocked(point_hwnd)?;
     // 点击前先识别目标元素，作为"点中了什么"的实时反馈
     let feedback = element_hint.or_else(|| uia::describe_point(x, y));
     let (down, up, label) = button_flags(button);
@@ -565,13 +812,21 @@ fn click(target: Option<ResolvedPoint>, button: MouseButton, clicks: u32) -> Res
     // 留出悬停时间，部分界面要先收到 mousemove 才会响应点击
     std::thread::sleep(Duration::from_millis(40));
     for index in 0..clicks {
+        if emergency_stop_requested() {
+            release_pressed_inputs();
+            return Err(format!("{EMERGENCY_ABORTED_PREFIX}点击期间触发急停中止"));
+        }
+        mark_mouse_button_held(button, true);
         send(&[mouse_input(down)])?;
         std::thread::sleep(Duration::from_millis(50));
-        send(&[mouse_input(up)])?;
+        let up_res = send(&[mouse_input(up)]);
+        mark_mouse_button_held(button, false);
+        up_res?;
         if index + 1 < clicks {
             std::thread::sleep(Duration::from_millis(60));
         }
     }
+    set_input_guard_margin(Duration::from_millis(100));
     let times = match clicks {
         1 => "单击",
         2 => "双击",
@@ -584,9 +839,13 @@ fn click(target: Option<ResolvedPoint>, button: MouseButton, clicks: u32) -> Res
 }
 
 fn move_cursor(target: ResolvedPoint) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let (x, y) = validate_and_guard_point(target.x, target.y)?;
     hold_input_guard(Duration::from_millis(300));
     move_pointer_to(x, y)?;
+    set_input_guard_margin(Duration::from_millis(100));
     let desc = target.element_label.or_else(|| uia::describe_point(x, y));
     match desc {
         Some(d) => Ok(format!("已将光标移动到 ({}, {}) → {}", x, y, d)),
@@ -595,6 +854,9 @@ fn move_cursor(target: ResolvedPoint) -> Result<String, String> {
 }
 
 fn scroll(target: Option<ResolvedPoint>, direction: ScrollDirection, amount: u32) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let (x, y) = match &target {
         Some(t) => validate_and_guard_point(t.x, t.y)?,
         None => {
@@ -603,6 +865,8 @@ fn scroll(target: Option<ResolvedPoint>, direction: ScrollDirection, amount: u32
             (cx, cy)
         }
     };
+    let point_hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+    ensure_target_not_uipi_blocked(point_hwnd)?;
     hold_input_guard(Duration::from_millis(350));
     if target.is_some() {
         move_pointer_to(x, y)?;
@@ -617,24 +881,42 @@ fn scroll(target: Option<ResolvedPoint>, direction: ScrollDirection, amount: u32
         ScrollDirection::Left => (MOUSEEVENTF_HWHEEL, -delta, "向左"),
     };
     for _ in 0..amount {
+        if emergency_stop_requested() {
+            return Err(format!("{EMERGENCY_ABORTED_PREFIX}滚动期间触发急停中止"));
+        }
         send(&[mouse_input_data(flag, step_delta as u32)])?;
         std::thread::sleep(Duration::from_millis(15));
     }
+    set_input_guard_margin(Duration::from_millis(100));
     Ok(format!("已在 ({}, {}) {}滚动 {} 格", x, y, dir_label, amount))
 }
 
 fn drag(from: ResolvedPoint, to: ResolvedPoint, button: MouseButton) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let (sx, sy) = validate_and_guard_point(from.x, from.y)?;
     let (ex, ey) = validate_and_guard_point(to.x, to.y)?;
+    ensure_target_not_uipi_blocked(unsafe { WindowFromPoint(POINT { x: sx, y: sy }) })?;
     let (down, up, label) = button_flags(button);
 
     hold_input_guard(Duration::from_millis(800));
     move_pointer_to(sx, sy)?;
     std::thread::sleep(Duration::from_millis(40));
-    send(&[mouse_input(down)])?;
+    mark_mouse_button_held(button, true);
+    if let Err(err) = send(&[mouse_input(down)]) {
+        mark_mouse_button_held(button, false);
+        return Err(err);
+    }
     std::thread::sleep(Duration::from_millis(40));
 
     for step in 1..=DRAG_INTERPOLATION_STEPS {
+        if emergency_stop_requested() {
+            let _ = send(&[mouse_input(up)]);
+            mark_mouse_button_held(button, false);
+            release_pressed_inputs();
+            return Err(format!("{EMERGENCY_ABORTED_PREFIX}拖拽期间触发急停中止"));
+        }
         let ix = sx + ((ex - sx) * step) / DRAG_INTERPOLATION_STEPS;
         let iy = sy + ((ey - sy) * step) / DRAG_INTERPOLATION_STEPS;
         // 若中间路径经过自身窗口则停发但仍完成安全释放，避免卡住鼠标按键
@@ -644,9 +926,12 @@ fn drag(from: ResolvedPoint, to: ResolvedPoint, button: MouseButton) -> Result<S
         std::thread::sleep(Duration::from_millis(18));
     }
 
-    move_pointer_to(ex, ey)?;
+    let _ = move_pointer_to(ex, ey);
     std::thread::sleep(Duration::from_millis(30));
-    send(&[mouse_input(up)])?;
+    let up_res = send(&[mouse_input(up)]);
+    mark_mouse_button_held(button, false);
+    up_res?;
+    set_input_guard_margin(Duration::from_millis(100));
     Ok(format!("已用{}从 ({}, {}) 拖拽到 ({}, {})", label, sx, sy, ex, ey))
 }
 
@@ -920,6 +1205,10 @@ fn send_keystrokes(text: &str) -> Result<(), String> {
     let plan = plan_text(text);
     hold_input_guard(Duration::from_millis(300 + plan.len() as u64 * 2));
     for chunk in plan.chunks(32) {
+        if emergency_stop_requested() {
+            release_pressed_inputs();
+            return Err(format!("{EMERGENCY_ABORTED_PREFIX}键入期间触发急停中止"));
+        }
         let inputs: Vec<INPUT> = chunk
             .iter()
             .flat_map(|unit| match *unit {
@@ -933,24 +1222,37 @@ fn send_keystrokes(text: &str) -> Result<(), String> {
         send(&inputs)?;
         std::thread::sleep(Duration::from_millis(5));
     }
+    set_input_guard_margin(Duration::from_millis(100));
     Ok(())
 }
 
 fn type_text(target: Option<ResolvedPoint>, text: &str, mode: TypeMode) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let known_password = target.as_ref().is_some_and(|t| t.is_password);
     if let Some(ref pt) = target {
         let (x, y) = validate_and_guard_point(pt.x, pt.y)?;
+        ensure_target_not_uipi_blocked(unsafe { WindowFromPoint(POINT { x, y }) })?;
         hold_input_guard(Duration::from_millis(450));
         move_pointer_to(x, y)?;
         std::thread::sleep(Duration::from_millis(40));
-        send(&[mouse_input(MOUSEEVENTF_LEFTDOWN)])?;
+        mark_mouse_button_held(MouseButton::Left, true);
+        let down_res = send(&[mouse_input(MOUSEEVENTF_LEFTDOWN)]);
+        if let Err(err) = down_res {
+            mark_mouse_button_held(MouseButton::Left, false);
+            return Err(err);
+        }
         std::thread::sleep(Duration::from_millis(50));
-        send(&[mouse_input(MOUSEEVENTF_LEFTUP)])?;
+        let up_res = send(&[mouse_input(MOUSEEVENTF_LEFTUP)]);
+        mark_mouse_button_held(MouseButton::Left, false);
+        up_res?;
         std::thread::sleep(Duration::from_millis(80));
     }
 
     ensure_foreground_not_self()?;
     let fg_hwnd = unsafe { GetForegroundWindow() };
+    ensure_target_not_uipi_blocked(fg_hwnd)?;
     let fg_class = window_class(fg_hwnd);
     let is_password = known_password || (mode == TypeMode::Auto && uia::is_focused_password());
     let strategy = choose_type_strategy(mode, is_password, &fg_class);
@@ -967,7 +1269,10 @@ fn type_text(target: Option<ResolvedPoint>, text: &str, mode: TypeMode) -> Resul
         TypeStrategy::ClipboardPaste { use_shift_insert } => {
             let backend = Win32ClipboardBackend;
             match paste_text_with_backend(&backend, text, use_shift_insert) {
-                Ok(()) => "安全剪贴板粘贴（已无损还原原剪贴板）",
+                Ok(()) => {
+                    set_input_guard_margin(Duration::from_millis(100));
+                    "安全剪贴板粘贴（已无损还原原剪贴板）"
+                }
                 Err(err) if mode == TypeMode::Auto && !err.contains("管理员权限") => {
                     // 仅当非 UIPI 拦截导致的剪贴板打开/写入受限时降级回 Unicode 逐键
                     send_keystrokes(text)?;
@@ -987,14 +1292,21 @@ fn type_text(target: Option<ResolvedPoint>, text: &str, mode: TypeMode) -> Resul
 }
 
 fn shortcut(label: &str, keys: &[Key]) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     ensure_foreground_not_self()?;
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    ensure_target_not_uipi_blocked(fg_hwnd)?;
     hold_input_guard(Duration::from_millis(300));
     let inputs: Vec<INPUT> = keys
         .iter()
         .map(|k| key_input(*k, false))
         .chain(keys.iter().rev().map(|k| key_input(*k, true)))
         .collect();
-    send(&inputs)?;
+    let res = send(&inputs);
+    set_input_guard_margin(Duration::from_millis(100));
+    res?;
     Ok(format!(
         "已向前台窗口「{}」发送快捷键 [{}]",
         window_title(unsafe { GetForegroundWindow() }),
@@ -1293,7 +1605,12 @@ fn look(window: bool) -> Result<String, String> {
             }
             let title = window_title(hwnd);
             let cls = window_class(hwnd);
-            if title == OVERLAY_WINDOW_TITLE || title == "Program Manager" || cls == "Progman" || cls == "WorkerW" {
+            if title == OVERLAY_WINDOW_TITLE
+                || title == HUD_WINDOW_TITLE
+                || title == "Program Manager"
+                || cls == "Progman"
+                || cls == "WorkerW"
+            {
                 continue;
             }
             if title.trim().is_empty() && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
@@ -1329,6 +1646,12 @@ fn look(window: bool) -> Result<String, String> {
         bmp::row_stride(width),
         (image_width, image_height),
     );
+    // 在叠加 SoM 边框前采样原始画面亮度指纹，用于画面停滞熔断比对
+    let fingerprint = Some(vision::ScreenFingerprint::from_rgb(
+        &rgb,
+        image_width,
+        image_height,
+    ));
     let mapping = CaptureMapping {
         left: region.left,
         top: region.top,
@@ -1409,6 +1732,7 @@ fn look(window: bool) -> Result<String, String> {
         elements,
         som_degraded_reason,
         captured_at_ms,
+        fingerprint,
     });
 
     Ok(vision::attach_image(&vision::png_data_url(&png), &summary))

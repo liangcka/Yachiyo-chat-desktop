@@ -510,6 +510,7 @@ pub async fn run_subagent(
     let child_config = AgentLoopConfig {
         max_turns: Some(SUBAGENT_MAX_TURNS),
         is_subagent: true,
+        control_gate: None,
         ..config.clone()
     };
     let outcome = run_nested_loop(

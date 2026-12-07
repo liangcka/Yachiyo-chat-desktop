@@ -425,6 +425,41 @@ async fn handle_agent_approval(
     }
 }
 
+#[derive(Debug, Deserialize)]
+pub struct ComputerControlModeRequest {
+    #[serde(rename = "conversationId")]
+    pub conversation_id: Option<String>,
+    #[serde(rename = "sessionAutoApprove")]
+    pub session_auto_approve: bool,
+}
+
+async fn handle_computer_control_mode(
+    State(state): State<AppState>,
+    Json(payload): Json<ComputerControlModeRequest>,
+) -> impl IntoResponse {
+    if payload.session_auto_approve {
+        if let Err(err) = state.approvals.remember_session(
+            payload.conversation_id.as_deref(),
+            crate::computer::risk::DESKTOP_MEDIUM_AUTO_KEY,
+        ) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": err })),
+            );
+        }
+    } else {
+        state.approvals.forget_session(
+            payload.conversation_id.as_deref(),
+            crate::computer::risk::DESKTOP_MEDIUM_AUTO_KEY,
+        );
+    }
+    crate::computer::global_control_gate().set_session_auto_approve(payload.session_auto_approve);
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({ "sessionAutoApprove": payload.session_auto_approve })),
+    )
+}
+
 async fn handle_list_agent_approvals(State(state): State<AppState>) -> impl IntoResponse {
     let rules = state.approvals.list_persistent_rules();
     Json(serde_json::json!({ "rules": rules }))
@@ -797,6 +832,7 @@ fn create_api_router(state: AppState) -> Router {
         )
         .route("/api/chat", post(handle_chat))
         .route("/api/agent/approval", post(handle_agent_approval))
+        .route("/api/agent/computer-control/mode", post(handle_computer_control_mode))
         .route(
             "/api/agent/approvals",
             get(handle_list_agent_approvals).delete(handle_clear_agent_approvals),
@@ -884,8 +920,16 @@ pub async fn start_local_server(
     });
     let source_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
     let dist_path = from_executable.filter(|dir| dir.join("index.html").is_file()).unwrap_or(source_dist);
-    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port,
-        move |state| create_router(state, dist_path)).await
+    start_local_server_with(
+        key_store,
+        workspace_manager,
+        mcp_manager,
+        None,
+        gateway_token,
+        preferred_port,
+        move |state| create_router(state, dist_path),
+    )
+    .await
 }
 
 pub async fn start_local_server_with_frontend(
@@ -897,18 +941,60 @@ pub async fn start_local_server_with_frontend(
     assets: tauri::AssetResolver<tauri::Wry>,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let assets = Arc::new(assets);
-    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port, move |state| {
-        let cors = gateway_cors(state.port);
-        create_api_router(state)
-            .fallback(move |request| embedded_frontend(Arc::clone(&assets), request))
-            .layer(cors)
-    }).await
+    start_local_server_with(
+        key_store,
+        workspace_manager,
+        mcp_manager,
+        None,
+        gateway_token,
+        preferred_port,
+        move |state| {
+            let cors = gateway_cors(state.port);
+            create_api_router(state)
+                .fallback(move |request| embedded_frontend(Arc::clone(&assets), request))
+                .layer(cors)
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn start_local_server_with_shared(
+    key_store: Arc<KeyStore>,
+    workspace_manager: Arc<WorkspaceManager>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
+    approvals: Arc<crate::gateway::agent::permission::ApprovalRegistry>,
+    runs: Arc<crate::gateway::agent::run_registry::RunRegistry>,
+    gateway_token: String,
+    preferred_port: u16,
+    assets: tauri::AssetResolver<tauri::Wry>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let assets = Arc::new(assets);
+    start_local_server_with(
+        key_store,
+        workspace_manager,
+        mcp_manager,
+        Some((approvals, runs)),
+        gateway_token,
+        preferred_port,
+        move |state| {
+            let cors = gateway_cors(state.port);
+            create_api_router(state)
+                .fallback(move |request| embedded_frontend(Arc::clone(&assets), request))
+                .layer(cors)
+        },
+    )
+    .await
 }
 
 async fn start_local_server_with(
     key_store: Arc<KeyStore>,
     workspace_manager: Arc<WorkspaceManager>,
     mcp_manager: Arc<crate::mcp::McpManager>,
+    shared: Option<(
+        Arc<crate::gateway::agent::permission::ApprovalRegistry>,
+        Arc<crate::gateway::agent::run_registry::RunRegistry>,
+    )>,
     gateway_token: String,
     preferred_port: u16,
     router: impl FnOnce(AppState) -> Router,
@@ -938,7 +1024,18 @@ async fn start_local_server_with(
 
     let direct_client = gateway_client_builder().no_proxy().build().unwrap_or_default();
 
-    let run_records = key_store.storage_dir().join("run-records");
+    let (approvals, runs) = match shared {
+        Some((approvals, runs)) => (approvals, runs),
+        None => {
+            let run_records = key_store.storage_dir().join("run-records");
+            (
+                Arc::new(crate::gateway::agent::permission::ApprovalRegistry::with_storage(
+                    crate::crypto::keys::dirs_storage_path().join("agent-approvals.json"),
+                )),
+                Arc::new(crate::gateway::agent::run_registry::RunRegistry::with_records(run_records)),
+            )
+        }
+    };
     let state = AppState {
         key_store,
         workspace_manager,
@@ -946,11 +1043,9 @@ async fn start_local_server_with(
         direct_client,
         port: selected_port,
         token: gateway_token,
-        approvals: Arc::new(crate::gateway::agent::permission::ApprovalRegistry::with_storage(
-            crate::crypto::keys::dirs_storage_path().join("agent-approvals.json"),
-        )),
+        approvals,
         mcp_manager,
-        runs: Arc::new(crate::gateway::agent::run_registry::RunRegistry::with_records(run_records)),
+        runs,
     };
 
     let app = router(state);

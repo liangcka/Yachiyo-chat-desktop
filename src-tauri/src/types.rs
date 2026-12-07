@@ -308,6 +308,9 @@ pub enum ClientStreamEvent {
         /// 申请审批的工具调用，界面据此精确定位对应步骤
         #[serde(rename = "callId", default)]
         call_id: String,
+        /// 桌面操控或辅助干预附加的风险分级元数据
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        meta: Option<serde_json::Value>,
     },
     #[serde(rename = "permission_resolved")]
     PermissionResolved {

@@ -323,6 +323,19 @@ impl ApprovalRegistry {
         Ok(())
     }
 
+    /// 清除指定会话内的临时自动放行授权（如人工手动切换回「每步确认」）
+    pub fn forget_session(&self, session_id: Option<&str>, key: &str) {
+        let digest = scope_digest(key);
+        let bucket = session_bucket(session_id);
+        let mut sessions = self.session_scopes.lock().unwrap();
+        if let Some(set) = sessions.get_mut(bucket) {
+            set.remove(&digest);
+            if set.is_empty() {
+                sessions.remove(bucket);
+            }
+        }
+    }
+
     /// 显式永久记住规则并持久化到磁盘（未配置存储路径时退化为仅注册表内存永久集合）
     pub fn remember_persistent(
         &self,
@@ -496,4 +509,23 @@ pub fn approval_key(
         _ => format!("tool:{}:{}", name, args),
     };
     Ok(format!("{}\n{}", root.to_string_lossy(), category))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remember_and_forget_session_scope() {
+        let registry = ApprovalRegistry::default();
+        assert!(!registry.is_allowed_for(Some("conv-1"), "computer:session:medium"));
+        registry
+            .remember_session(Some("conv-1"), "computer:session:medium")
+            .expect("记录会话授权失败");
+        assert!(registry.is_allowed_for(Some("conv-1"), "computer:session:medium"));
+        assert!(!registry.is_allowed_for(Some("conv-2"), "computer:session:medium"));
+
+        registry.forget_session(Some("conv-1"), "computer:session:medium");
+        assert!(!registry.is_allowed_for(Some("conv-1"), "computer:session:medium"));
+    }
 }

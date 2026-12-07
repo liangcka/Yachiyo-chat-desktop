@@ -3,7 +3,8 @@
   "identifier": "control-overlay",
   "description": "全屏电脑控制遮罩：只需监听后端推送的控制状态",
   "windows": [
-    "control_overlay"
+    "control_overlay",
+    "control_hud"
   ],
   "permissions": [
     "core:event:default"

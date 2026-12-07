@@ -36,6 +36,22 @@
         "alwaysOnTop": true,
         "skipTaskbar": true,
         "visible": false,
+        "focusable": false,
+        "shadow": false
+      },
+      {
+        "label": "control_hud",
+        "title": "Yachiyo Control HUD",
+        "url": "index.html?window=hud",
+        "width": 640,
+        "height": 54,
+        "resizable": false,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "focusable": false,
         "shadow": false
       }
     ],

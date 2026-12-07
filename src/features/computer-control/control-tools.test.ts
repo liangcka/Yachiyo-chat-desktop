@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { ChatMessage } from "../../domain/chat";
-import { deriveControlSession, isComputerControlTool } from "./control-tools";
+import { deriveControlSession, isComputerControlTool, parseComputerPermissionMeta } from "./control-tools";
 
 describe("isComputerControlTool 电脑控制工具判定", () => {
   it("run_command 返回 false", () => {
@@ -101,5 +101,52 @@ describe("deriveControlSession", () => {
       }),
     ).toBeNull();
     expect(deriveControlSession({ ...base, messages: [] })).toBeNull();
+  });
+});
+
+describe("parseComputerPermissionMeta 风控元数据边界校验", () => {
+  it("正确解析合法的桌面操控风控与坐标元数据", () => {
+    const parsed = parseComputerPermissionMeta({
+      kind: "computer_control",
+      riskTier: "high",
+      riskReasons: ["password_field", "elevated_window", "unknown_reason"],
+      actionSummary: "正在向密码框键入文本",
+      intent: "向密码框键入文本",
+      targetLabel: "[12] Edit「密码」",
+      coordinates: { x: 420.6, y: 310.2 },
+      windowTitle: "系统安全验证",
+      isPassword: true,
+      allowSessionToggle: false,
+      sessionAutoEnabled: false,
+      detail: "检测到密码框",
+    });
+
+    expect(parsed).toEqual({
+      kind: "computer_control",
+      riskTier: "high",
+      riskReasons: ["password_field", "elevated_window"],
+      actionSummary: "正在向密码框键入文本",
+      intent: "向密码框键入文本",
+      targetLabel: "[12] Edit「密码」",
+      coordinates: { x: 421, y: 310 },
+      windowTitle: "系统安全验证",
+      isPassword: true,
+      allowSessionToggle: false,
+      sessionAutoEnabled: false,
+      detail: "检测到密码框",
+    });
+  });
+
+  it("非桌面风控结构或畸形风险等级返回 null 安全降级", () => {
+    expect(parseComputerPermissionMeta(null)).toBeNull();
+    expect(parseComputerPermissionMeta({ kind: "other", riskTier: "medium" })).toBeNull();
+    expect(
+      parseComputerPermissionMeta({
+        kind: "computer_control",
+        riskTier: "extreme",
+        actionSummary: "点击",
+        intent: "点击",
+      }),
+    ).toBeNull();
   });
 });

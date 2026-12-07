@@ -348,6 +348,22 @@ impl RunRegistry {
         Some(control.snapshot())
     }
 
+    /// 急停时中止所有活跃运行，确保后续工具调用立即收到取消信号
+    pub fn cancel_all(&self) -> Vec<RunSnapshot> {
+        let controls: Vec<Arc<RunControl>> = self
+            .active
+            .lock()
+            .map(|active| active.values().cloned().collect())
+            .unwrap_or_default();
+        controls
+            .into_iter()
+            .map(|control| {
+                control.cancelled.store(true, Ordering::SeqCst);
+                control.snapshot()
+            })
+            .collect()
+    }
+
     /// 只停止运行中的某条命令，运行本身继续，模型会收到命令被停止的结果
     pub fn stop_process(&self, run_id: &str, execution_id: &str) -> bool {
         self.control(run_id).is_some_and(|control| control.processes.stop(execution_id))
@@ -373,5 +389,45 @@ impl RunRegistry {
     pub fn accepts_approval(&self, run_id: &str, request_id: &str) -> bool {
         let Some(control) = self.control(run_id) else { return false };
         !control.cancelled.load(Ordering::SeqCst) && request_id.starts_with(&format!("{run_id}-"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancel_all_marks_every_active_run_cancelled() {
+        let registry = Arc::new(RunRegistry::default());
+        let r1 = registry
+            .begin(RunInfo {
+                run_id: "run-a".into(),
+                conversation_id: Some("conv-a".into()),
+                workspace: None,
+                provider: ProviderId::Deepseek,
+                model: "deepseek-chat".into(),
+                execution_mode: AgentExecutionMode::Confirm,
+                started_at: 1,
+            })
+            .expect("注册 run-a 失败");
+        let r2 = registry
+            .begin(RunInfo {
+                run_id: "run-b".into(),
+                conversation_id: Some("conv-b".into()),
+                workspace: None,
+                provider: ProviderId::Deepseek,
+                model: "deepseek-chat".into(),
+                execution_mode: AgentExecutionMode::Confirm,
+                started_at: 2,
+            })
+            .expect("注册 run-b 失败");
+
+        let cancelled = registry.cancel_all();
+        assert_eq!(cancelled.len(), 2);
+        assert!(r1.control().cancelled.load(Ordering::SeqCst));
+        assert!(r2.control().cancelled.load(Ordering::SeqCst));
+
+        r1.complete(RunEndStatus::Cancelled, Some("emergency_stop".into()));
+        r2.complete(RunEndStatus::Cancelled, Some("emergency_stop".into()));
     }
 }

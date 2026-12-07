@@ -164,11 +164,13 @@ fn test_agent_event_encoding() {
         tool_name: "write_file".to_string(),
         arguments: serde_json::json!({"path": "b.rs"}),
         call_id: "call-9".to_string(),
+        meta: Some(serde_json::json!({"category": "computer_control", "risk": "high"})),
     };
     let encoded = encode_client_event(&perm_req);
     assert!(encoded.starts_with("event: permission_request\ndata: "));
     assert!(encoded.contains("\"requestId\":\"req-9\""));
     assert!(encoded.contains("\"callId\":\"call-9\""));
+    assert!(encoded.contains("\"risk\":\"high\""));
 
     let perm_res = ClientStreamEvent::PermissionResolved {
         request_id: "req-9".to_string(),

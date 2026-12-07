@@ -33,12 +33,17 @@ if (isDesktopApp()) {
   });
 }
 
-const isControlOverlayWindow =typeof window !== "undefined" && window.location.search.includes("window=overlay");
+const windowSearch = typeof window !== "undefined" ? window.location.search : "";
+const controlOverlayMode = windowSearch.includes("window=hud")
+  ? "hud"
+  : windowSearch.includes("window=overlay")
+    ? "overlay"
+    : null;
 
 createRoot(rootElement).render(
   <StrictMode>
     <AppErrorBoundary>
-      {isControlOverlayWindow ? <ControlOverlayWindow /> : <App />}
+      {controlOverlayMode !== null ? <ControlOverlayWindow mode={controlOverlayMode} /> : <App />}
     </AppErrorBoundary>
   </StrictMode>,
 );

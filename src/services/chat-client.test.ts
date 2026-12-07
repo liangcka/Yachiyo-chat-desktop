@@ -601,5 +601,45 @@ describe("agent 事件解析", () => {
       { kind: "context_overflow", tokens: 7000, budgetTokens: 5000 },
     ]);
   });
+
+  it("解析 permission_request 时完整透传桌面操控风控元数据 meta", async () => {
+    const meta = {
+      kind: "computer_control",
+      riskTier: "high",
+      riskReasons: ["high_risk_shortcut"],
+      actionSummary: "正在发送快捷键 [Alt+F4]",
+      intent: "发送快捷键 [Alt+F4]",
+      isPassword: false,
+      allowSessionToggle: false,
+      sessionAutoEnabled: false,
+    };
+    serverFetch.mockResolvedValue(
+      sseResponse(
+        sse("permission_request", {
+          requestId: "run-9-call-1",
+          toolName: "mcp__windows_mcp__shortcut",
+          arguments: { shortcut: "Alt+F4" },
+          callId: "call-1",
+          meta,
+        }) + sse("done", { truncated: false }),
+      ),
+    );
+    const received: unknown[] = [];
+    await streamChat(sampleRequest, {
+      fetcher: serverFetch,
+      onDelta: () => undefined,
+      onPermissionRequest: (req) => received.push(req),
+    });
+
+    expect(received).toEqual([
+      {
+        requestId: "run-9-call-1",
+        toolName: "mcp__windows_mcp__shortcut",
+        arguments: { shortcut: "Alt+F4" },
+        callId: "call-1",
+        meta,
+      },
+    ]);
+  });
 });
 

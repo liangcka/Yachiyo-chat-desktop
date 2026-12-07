@@ -47,11 +47,17 @@ pub fn encode_client_event(event: &ClientStreamEvent) -> String {
             }
             format!("event: tool_result\ndata: {}\n\n", payload)
         }
-        ClientStreamEvent::PermissionRequest { request_id, tool_name, arguments, call_id } => {
-            format!(
-                "event: permission_request\ndata: {}\n\n",
-                json!({ "requestId": request_id, "toolName": tool_name, "arguments": arguments, "callId": call_id })
-            )
+        ClientStreamEvent::PermissionRequest { request_id, tool_name, arguments, call_id, meta } => {
+            let mut payload = json!({
+                "requestId": request_id,
+                "toolName": tool_name,
+                "arguments": arguments,
+                "callId": call_id,
+            });
+            if let Some(meta) = meta {
+                payload["meta"] = meta.clone();
+            }
+            format!("event: permission_request\ndata: {}\n\n", payload)
         }
         ClientStreamEvent::PermissionResolved { request_id, approved, reason } => {
             format!(

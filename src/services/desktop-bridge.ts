@@ -334,10 +334,23 @@ export async function closeDesktopWindow(): Promise<boolean> {
   return exitDesktopApp();
 }
 
-/** 电脑控制遮罩的状态，与 Rust 端 ControlOverlayPayload 对齐；paused 表示等待审批，状态条保留但交还鼠标 */
+export type ControlOverlayStatus =
+  | "idle"
+  | "running"
+  | "paused_permission"
+  | "paused_takeover"
+  | "paused_uipi"
+  | "paused_stalled";
+
+/** 电脑控制遮罩与 HUD 的同步状态；paused 表示人工接管、等待审批或协助干预期间交还鼠标 */
 export interface ControlOverlayState {
   active: boolean;
   paused: boolean;
+  status?: ControlOverlayStatus;
+  pauseReason?: string;
+  detail?: string;
+  actionSummary?: string;
+  sessionAutoApprove?: boolean;
 }
 
 /** 显示系统级全屏控制遮罩；后端对相同状态去重 */
@@ -388,10 +401,12 @@ export async function onControlOverlayStateChange(
   }
 }
 
-/** 遮罩客户区内的光标位置，物理像素 */
+/** 遮罩客户区内的光标位置（包含物理像素偏移与按当前显示器 DPI 换算后的 CSS 逻辑像素） */
 export interface OverlayCursorPosition {
   x: number;
   y: number;
+  logicalX?: number;
+  logicalY?: number;
 }
 
 /** 订阅后端推送的光标位置，用于渲染跟随动作的独立光标 */
@@ -407,7 +422,7 @@ export async function onOverlayCursorMove(
   }
 }
 
-/** 监听后端检测到全局 Esc 时广播的取消控制事件 */
+/** 监听后端检测到全局 Esc / 急停组合键或 HUD 急停按钮广播的取消控制事件 */
 export async function onEmergencyStopControl(callback: () => void): Promise<() => void> {
   if (!isDesktopApp()) return () => {};
   try {
@@ -418,6 +433,66 @@ export async function onEmergencyStopControl(callback: () => void): Promise<() =
     return unlisten;
   } catch {
     return () => {};
+  }
+}
+
+/** 订阅后端推送的点击/动作坐标事件，驱动透明遮罩上的非干扰涟漪反馈 */
+export async function onOverlayCursorAction(
+  callback: (position: OverlayCursorPosition) => void,
+): Promise<() => void> {
+  if (!isDesktopApp()) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen<OverlayCursorPosition>("control_cursor_action", (event) => callback(event.payload));
+  } catch {
+    return () => {};
+  }
+}
+
+/** 悬浮 HUD 点击红色「急停」按钮：立即释放键鼠修饰键并中止控制会话 */
+export async function controlHudEmergencyStop(): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("control_hud_emergency_stop");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 悬浮 HUD 点击「继续」按钮：解除物理接管/协助暂停并恢复运行 */
+export async function controlHudResume(): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("control_hud_resume");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 悬浮 HUD 点击「中止」按钮：拒绝继续并中止当前控制运行 */
+export async function controlHudAbort(): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke("control_hud_abort");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** 在「每步确认（默认安全档）」与「本次控制会话自动放行（仅中风险常规交互）」间切换 */
+export async function toggleComputerControlSessionAuto(enabled: boolean): Promise<boolean> {
+  if (!isDesktopApp()) return false;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<boolean>("toggle_computer_control_session_auto", { enabled });
+  } catch {
+    return false;
   }
 }
 
@@ -1022,5 +1097,10 @@ export const computerControlBridge = {
   getOverlayState: getControlOverlayState,
   onOverlayStateChange: onControlOverlayStateChange,
   onOverlayCursorMove,
+  onOverlayCursorAction,
   onEmergencyStop: onEmergencyStopControl,
+  emergencyStopHud: controlHudEmergencyStop,
+  resumeHud: controlHudResume,
+  abortHud: controlHudAbort,
+  toggleSessionAuto: toggleComputerControlSessionAuto,
 } as const;

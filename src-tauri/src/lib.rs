@@ -12,7 +12,7 @@ pub mod tools;
 pub mod types;
 
 use crypto::keys::KeyStore;
-use server::http::{generate_gateway_token, start_local_server_with_frontend};
+use server::http::{generate_gateway_token, start_local_server_with_shared};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -632,14 +632,37 @@ fn restrict_window_commands(
     move |invoke| {
         // 未声明应用 ACL 的现有命令默认对同源窗口可见，浮窗只需要三项专用命令。
         #[cfg(desktop)]
-        if invoke.message.webview().label() == quick_entry::WINDOW
-            && !matches!(
-                invoke.message.command(),
-                "get_quick_entry_context" | "hide_quick_entry" | "submit_quick_entry"
-            )
         {
-            invoke.resolver.reject("浮窗命令不可用。");
-            return true;
+            let webview = invoke.message.webview();
+            let label = webview.label();
+            if label == quick_entry::WINDOW
+                && !matches!(
+                    invoke.message.command(),
+                    "get_quick_entry_context" | "hide_quick_entry" | "submit_quick_entry"
+                )
+            {
+                invoke.resolver.reject("浮窗命令不可用。");
+                return true;
+            }
+            if label == control_overlay::OVERLAY_LABEL
+                && invoke.message.command() != "get_control_overlay_state"
+            {
+                invoke.resolver.reject("控制遮罩窗口命令不可用。");
+                return true;
+            }
+            if label == control_overlay::HUD_LABEL
+                && !matches!(
+                    invoke.message.command(),
+                    "get_control_overlay_state"
+                        | "control_hud_emergency_stop"
+                        | "control_hud_resume"
+                        | "control_hud_abort"
+                        | "toggle_computer_control_session_auto"
+                )
+            {
+                invoke.resolver.reject("控制悬浮条命令不可用。");
+                return true;
+            }
         }
         handler(invoke)
     }
@@ -685,10 +708,10 @@ pub fn run() {
         // 应用内更新：安装包签名由发布流程生成，公钥写在 tauri.conf.json
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
-        // 记住主窗口位置与尺寸；全屏控制遮罩窗口每次按需显示，不参与记忆
+        // 记住主窗口位置与尺寸；全屏控制遮罩与控制 HUD 窗口每次按需显示，不参与记忆
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&["control_overlay", "quick_entry"])
+                .with_denylist(&["control_overlay", "control_hud", "quick_entry"])
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -703,12 +726,24 @@ pub fn run() {
             log::info!(target: "yachiyo_diagnostics", "desktop.started");
             // 上次若在电脑控制中途被强制结束，系统光标会停留在空白状态，启动时先恢复
             computer::recover_system_cursor();
+            let shared_approvals = Arc::new(gateway::agent::permission::ApprovalRegistry::with_storage(
+                crypto::keys::dirs_storage_path().join("agent-approvals.json"),
+            ));
+            let shared_run_records = ks_for_server.storage_dir().join("run-records");
+            let shared_runs = Arc::new(gateway::agent::run_registry::RunRegistry::with_records(
+                shared_run_records,
+            ));
+            app.state::<control_overlay::ControlOverlayState>()
+                .bind_runtime(Arc::clone(&shared_runs), Arc::clone(&shared_approvals));
+            control_overlay::setup_overlay_observer(app.handle());
             // 同步完成端口绑定再进入事件循环：前端经 get_server_port 拼网关地址，
             // 若异步绑定尚未完成，端口漂移（28888 被占用）时首批请求会打到错误端口
-            match tauri::async_runtime::block_on(start_local_server_with_frontend(
+            match tauri::async_runtime::block_on(start_local_server_with_shared(
                 ks_for_server,
                 wm_for_server,
                 mcp_for_server,
+                shared_approvals,
+                shared_runs,
                 gateway_token,
                 28888,
                 app.asset_resolver(),
@@ -847,6 +882,10 @@ pub fn run() {
             control_overlay::show_control_overlay,
             control_overlay::hide_control_overlay,
             control_overlay::get_control_overlay_state,
+            control_overlay::control_hud_emergency_stop,
+            control_overlay::control_hud_resume,
+            control_overlay::control_hud_abort,
+            control_overlay::toggle_computer_control_session_auto,
         ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

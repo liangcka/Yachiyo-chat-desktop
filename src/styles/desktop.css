@@ -3465,6 +3465,121 @@
   box-shadow: none;
 }
 
+/* 桌面操控三级风控与熔断协助卡片扩展样式 */
+.permission-card--high-risk {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.permission-card--assist {
+  border-color: rgba(245, 158, 11, 0.58);
+}
+
+.permission-card__icon-badge--high {
+  color: #ef4444;
+}
+
+.permission-card__icon-badge--assist {
+  color: #f59e0b;
+}
+
+.permission-card__icon-badge--medium {
+  color: #3b82f6;
+}
+
+.permission-card__risk-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border-radius: 9999px;
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.permission-card__risk-badge--medium {
+  background: rgba(59, 130, 246, 0.14);
+  color: #3b82f6;
+}
+
+.permission-card__risk-badge--high {
+  background: rgba(239, 68, 68, 0.14);
+  color: #ef4444;
+}
+
+.permission-card__risk-badge--assist {
+  background: rgba(245, 158, 11, 0.16);
+  color: #d97706;
+}
+
+.permission-card__computer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.permission-card__warning {
+  padding: 7px 10px;
+  border-radius: 6px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.permission-card__warning--high {
+  background: rgba(239, 68, 68, 0.1);
+  border: 1px solid rgba(239, 68, 68, 0.35);
+  color: var(--dsw-alias-label-primary);
+}
+
+.permission-card__warning--assist {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.35);
+  color: var(--dsw-alias-label-primary);
+}
+
+.permission-card__warning-line {
+  margin: 0;
+}
+
+.permission-card__warning-line + .permission-card__warning-line {
+  margin-top: 3px;
+}
+
+.permission-card__computer-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--yx-alias-markdown-code-block);
+}
+
+.permission-card__computer-row {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.permission-card__computer-label {
+  flex-shrink: 0;
+  min-width: 56px;
+  font-size: 11px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.permission-card__computer-value {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+  color: var(--dsw-alias-label-primary);
+}
+
+.permission-card__computer-code {
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+
 /* 输入区工具栏的 Agent 模式开关（按钮形态的 dsh-chip） */
 
 .workspace-panel {

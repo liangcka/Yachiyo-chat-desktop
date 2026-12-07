@@ -1254,6 +1254,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             toolName: request.toolName,
             argumentsJson: JSON.stringify(request.arguments ?? {}),
             ...(request.callId !== undefined ? { callId: request.callId } : {}),
+            ...(request.meta !== undefined ? { meta: request.meta } : {}),
           };
           syncRunActivity();
           if (isForeground(conversationId)) emit({ ...run.pendingPermission, type: "permission-requested" });

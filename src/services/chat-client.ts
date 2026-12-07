@@ -144,7 +144,7 @@ export interface StreamChatOptions {
   /** Agent 工具执行结果回传；命令附带结构化执行记录 */
   onToolResult?: (result: { id: string; name: string; output: string; isError: boolean; durationMs: number; command?: CommandRecord }) => void;
   /** Agent 工具权限审批请求（等待 UI 通过 submitAgentApproval 回传决定） */
-  onPermissionRequest?: (request: { requestId: string; toolName: string; arguments: unknown; callId?: string }) => void;
+  onPermissionRequest?: (request: { requestId: string; toolName: string; arguments: unknown; callId?: string; meta?: unknown }) => void;
   /** 权限审批决议下发（批准、拒绝或超时） */
   onPermissionResolved?: (resolved: { requestId: string; approved: boolean; reason?: "approved" | "denied" | "timeout" }) => void;
   /** 运行进入取消收尾，列出仍在等待结束的操作 */
@@ -464,6 +464,7 @@ async function readEventStream(response: Response, options: StreamChatOptions): 
           toolName: payload.toolName,
           arguments: payload.arguments,
           ...(typeof payload.callId === "string" && payload.callId.length > 0 ? { callId: payload.callId } : {}),
+          ...(payload.meta !== undefined ? { meta: payload.meta } : {}),
         });
       } else if (fields.event === "permission_resolved") {
         if (typeof payload.requestId !== "string" || typeof payload.approved !== "boolean") throw new ChatClientError("STREAM_ERROR");

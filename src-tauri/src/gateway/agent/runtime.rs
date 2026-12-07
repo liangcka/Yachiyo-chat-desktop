@@ -72,6 +72,8 @@ pub struct AgentLoopConfig {
     pub locale: ChatLocale,
     /// 当前是否处于子 Agent 只读边界内运行；启用后在执行层拦截写类工具与高危/写入命令
     pub is_subagent: bool,
+    /// 可选桌面操控物理刹车与接管状态机（仅主 Agent 在桌面环境注入）
+    pub control_gate: Option<Arc<crate::computer::ControlGate>>,
 }
 
 impl Default for AgentLoopConfig {
@@ -89,6 +91,7 @@ impl Default for AgentLoopConfig {
             context_budget: None,
             locale: ChatLocale::ZhCn,
             is_subagent: false,
+            control_gate: None,
         }
     }
 }
@@ -136,6 +139,7 @@ pub trait TurnExecutor: Send + Sync {
     }
 }
 
+#[derive(Debug)]
 pub enum LoopOutcome {
     Completed { usage: TokenUsage },
     MaxTurnsReached { usage: TokenUsage },
@@ -175,10 +179,271 @@ pub const NOTICE_REASONING_EFFORT_REJECTED: &str = "REASONING_EFFORT_REJECTED";
 /// 取消标志的轮询周期：足够及时地断开上游，又不至于空转占用 CPU
 const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
+fn is_cancelled_or_stopped(
+    cancelled: &AtomicBool,
+    control_gate: Option<&crate::computer::ControlGate>,
+) -> bool {
+    cancelled.load(Ordering::Relaxed)
+        || control_gate.is_some_and(crate::computer::ControlGate::is_emergency_stopped)
+}
+
 async fn wait_cancelled(cancelled: &AtomicBool) {
     while !cancelled.load(Ordering::Relaxed) {
         tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
     }
+}
+
+async fn wait_cancelled_or_stopped(
+    cancelled: &AtomicBool,
+    control_gate: Option<&crate::computer::ControlGate>,
+) {
+    while !is_cancelled_or_stopped(cancelled, control_gate) {
+        tokio::time::sleep(CANCEL_POLL_INTERVAL).await;
+    }
+}
+
+/// 在等待人工审批或人工介入协助期间保持 SSE 心跳并感知急停/取消信号
+async fn wait_permission_decision(
+    gate: &ApprovalRegistry,
+    request_id: &str,
+    timeout_secs: u64,
+    cancelled: &AtomicBool,
+    control_gate: Option<&crate::computer::ControlGate>,
+    sink: &EventSink,
+    mut rx: tokio::sync::oneshot::Receiver<crate::gateway::agent::permission::ApprovalDecision>,
+) -> Result<(Option<crate::gateway::agent::permission::ApprovalDecision>, PermissionOutcome), LoopOutcome> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    let mut last_ping = Instant::now();
+    let decision = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break None;
+        }
+        tokio::select! {
+            decided = &mut rx => break decided.ok(),
+            _ = tokio::time::sleep(remaining) => break None,
+            _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                if is_cancelled_or_stopped(cancelled, control_gate) {
+                    gate.cancel(request_id);
+                    return Err(LoopOutcome::Cancelled { unknown: Vec::new() });
+                }
+                if last_ping.elapsed() >= Duration::from_secs(5) {
+                    sink(LoopEmit::Ping);
+                    last_ping = Instant::now();
+                }
+            }
+        }
+    };
+    gate.cancel(request_id);
+    if is_cancelled_or_stopped(cancelled, control_gate) {
+        return Err(LoopOutcome::Cancelled { unknown: Vec::new() });
+    }
+    let reason = match decision {
+        None => PermissionOutcome::Timeout,
+        Some(d) if d.approved => PermissionOutcome::Approved,
+        Some(_) => PermissionOutcome::Denied,
+    };
+    Ok((decision, reason))
+}
+
+/// 挂起当前桌面操控动作直到物理接管/协助暂停恢复；等待期间持续发送心跳保持 SSE 存活
+async fn wait_control_gate_ready(
+    control_gate: &crate::computer::ControlGate,
+    cancelled: &AtomicBool,
+    sink: &EventSink,
+) -> Result<(), String> {
+    let mut last_ping = Instant::now();
+    loop {
+        let wait_fut = control_gate.wait_until_ready(cancelled);
+        tokio::pin!(wait_fut);
+        tokio::select! {
+            res = &mut wait_fut => return res,
+            _ = tokio::time::sleep(Duration::from_secs(5)) => {
+                if last_ping.elapsed() >= Duration::from_secs(5) {
+                    sink(LoopEmit::Ping);
+                    last_ping = Instant::now();
+                }
+            }
+        }
+    }
+}
+
+/// UIPI 高权限边界或画面停滞熔断触发人工协助确认，允许用户从主窗口卡片或 HUD 继续/中止
+#[allow(clippy::too_many_arguments)]
+async fn await_human_assist(
+    gate: &ApprovalRegistry,
+    control_gate: Option<&crate::computer::ControlGate>,
+    run_id: &str,
+    assist_seq: &mut u32,
+    call: &ToolInvocation,
+    kind: crate::computer::AssistPauseKind,
+    reason: crate::computer::risk::ComputerRiskReason,
+    action_summary: &str,
+    window_title: Option<String>,
+    detail: &str,
+    session_auto_enabled: bool,
+    timeout_secs: u64,
+    cancelled: &AtomicBool,
+    sink: &EventSink,
+) -> Result<bool, LoopOutcome> {
+    *assist_seq += 1;
+    let request_id = format!("{run_id}-{}-assist-{assist_seq}", call.id);
+    let rx = gate.register(&request_id);
+    if let Some(cg) = control_gate {
+        cg.trigger_assist_pause(kind, detail.to_string(), Some(request_id.clone()));
+    }
+    let meta = crate::computer::risk::assist_permission_meta(
+        reason,
+        action_summary.to_string(),
+        window_title,
+        detail.to_string(),
+        session_auto_enabled,
+    );
+    sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
+        request_id: request_id.clone(),
+        tool_name: call.name.clone(),
+        arguments: call.arguments.clone(),
+        call_id: call.id.clone(),
+        meta: serde_json::to_value(&meta).ok(),
+    }));
+
+    let wait_res = wait_permission_decision(
+        gate,
+        &request_id,
+        timeout_secs,
+        cancelled,
+        control_gate,
+        sink,
+        rx,
+    )
+    .await;
+
+    if let Some(cg) = control_gate {
+        cg.clear_assist_pause();
+    }
+
+    let (decision, outcome_reason) = wait_res?;
+    let approved = decision.as_ref().is_some_and(|d| d.approved);
+    sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
+        request_id,
+        approved,
+        reason: outcome_reason,
+    }));
+    Ok(approved)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_computer_tool_post_exec(
+    call: &ToolInvocation,
+    output: String,
+    is_error: bool,
+    action_summary: &str,
+    window_title: Option<String>,
+    session_auto_enabled: bool,
+    latest_snapshot: Option<crate::computer::vision::CaptureSnapshot>,
+    stall_tracker: &mut crate::computer::risk::VisualStallTracker,
+    gate: &ApprovalRegistry,
+    control_gate: Option<&crate::computer::ControlGate>,
+    run_id: &str,
+    assist_seq: &mut u32,
+    timeout_secs: u64,
+    cancelled: &AtomicBool,
+    sink: &EventSink,
+) -> Result<(String, bool), LoopOutcome> {
+    if is_error && output.starts_with(crate::computer::UIPI_BLOCKED_PREFIX) {
+        let detail = output
+            .trim_start_matches(crate::computer::UIPI_BLOCKED_PREFIX)
+            .trim();
+        let continued = await_human_assist(
+            gate,
+            control_gate,
+            run_id,
+            assist_seq,
+            call,
+            crate::computer::AssistPauseKind::Uipi,
+            crate::computer::risk::ComputerRiskReason::UipiBlocked,
+            action_summary,
+            window_title,
+            detail,
+            session_auto_enabled,
+            timeout_secs,
+            cancelled,
+            sink,
+        )
+        .await?;
+        stall_tracker.reset_after_assist();
+        if continued {
+            return Ok((
+                format!(
+                    "{output}\n[用户已协助处理高权限窗口限制并选择继续。请先调用 look 重新观察当前桌面状态后再决定下一步。]"
+                ),
+                false,
+            ));
+        }
+        return Ok((
+            format!("{output}\n[用户已中止本次高权限协助，请停止继续操控桌面并向用户汇报现状。]"),
+            true,
+        ));
+    }
+
+    if is_error {
+        return Ok((output, true));
+    }
+
+    let verdict = if crate::computer::risk::strip_windows_mcp_prefix(&call.name) == Some("look") {
+        match latest_snapshot {
+            Some(snap) => match snap.fingerprint {
+                Some(fp) => {
+                    let region = crate::computer::vision::ScreenRect {
+                        left: snap.mapping.left,
+                        top: snap.mapping.top,
+                        right: snap.mapping.left + snap.mapping.width as i32,
+                        bottom: snap.mapping.top + snap.mapping.height as i32,
+                    };
+                    stall_tracker.record_look(fp, snap.target_hwnd, region)
+                }
+                None => crate::computer::risk::StallVerdict::Ok,
+            },
+            None => crate::computer::risk::StallVerdict::Ok,
+        }
+    } else {
+        stall_tracker.record_mutating_action(&call.name)
+    };
+
+    if let crate::computer::risk::StallVerdict::Stalled { detail, .. } = verdict {
+        let continued = await_human_assist(
+            gate,
+            control_gate,
+            run_id,
+            assist_seq,
+            call,
+            crate::computer::AssistPauseKind::Stalled,
+            crate::computer::risk::ComputerRiskReason::VisualStall,
+            action_summary,
+            window_title,
+            &detail,
+            session_auto_enabled,
+            timeout_secs,
+            cancelled,
+            sink,
+        )
+        .await?;
+        stall_tracker.reset_after_assist();
+        if continued {
+            return Ok((
+                format!(
+                    "{output}\n[安全熔断提示：{detail}。用户已检查并选择继续，请先观察页面最新状态或换用其他方式操作。]"
+                ),
+                false,
+            ));
+        }
+        return Ok((
+            format!("{output}\n[安全熔断中止：{detail}。用户已选择停止桌面控制，请结束当前尝试并说明阻塞原因。]"),
+            true,
+        ));
+    }
+
+    Ok((output, false))
 }
 
 /// 工具被用户拒绝时回填给模型的说明
@@ -324,6 +589,16 @@ pub async fn run_agent_loop_ext(
     };
     let mut progress = RunProgress::default();
     let mut delivery = DeliveryCheck::default();
+    let mut stall_tracker = crate::computer::risk::VisualStallTracker::new();
+    let mut assist_seq: u32 = 0;
+    if let Some(cg) = config.control_gate.as_deref() {
+        cg.clear_emergency_stop();
+        let auto = gate.is_allowed_for(
+            config.conversation_id.as_deref(),
+            crate::computer::risk::DESKTOP_MEDIUM_AUTO_KEY,
+        );
+        cg.set_run_context(config.conversation_id.clone(), auto);
+    }
     let mut turn: u32 = 0;
     loop {
         turn += 1;
@@ -331,7 +606,7 @@ pub async fn run_agent_loop_ext(
             return Ok(LoopOutcome::MaxTurnsReached { usage });
         }
         let mut turn_checkpoint_created = false;
-        if cancelled.load(Ordering::Relaxed) {
+        if is_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) {
             return cancelled_outcome();
         }
         if let Some(queue) = config.supplements.as_deref() {
@@ -464,7 +739,7 @@ pub async fn run_agent_loop_ext(
         let mut turn_parse_errors = 0usize;
         let mut index = 0;
         while index < calls.len() {
-            if cancelled.load(Ordering::Relaxed) { return cancelled_outcome(); }
+            if is_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) { return cancelled_outcome(); }
             // 连续的免审批只读调用互不依赖，整段并发执行，结果仍按调用顺序回填；参数校验失败的调用不参与并发执行
             let concurrent = calls[index..]
                 .iter()
@@ -546,95 +821,186 @@ pub async fn run_agent_loop_ext(
             };
             let mut approval_timed_out = false;
             let mut key_error: Option<String> = None;
-            let approved = match tool_risk(&call.name) {
-                _ if path_error.is_some() => false,
-                Some(ToolRisk::Read) if !external_read => true,
-                None => true,
-                Some(ToolRisk::Write) if config.execution_mode == AgentExecutionMode::Readonly => false,
-                _ if config.execution_mode == AgentExecutionMode::FullAuto => true,
-                _ => match approval_key(&call.name, &call.arguments, workspace_root) {
-                    Err(error) => {
-                        key_error = Some(error);
-                        false
+            let is_computer_control = call.name.starts_with(crate::computer::TOOL_PREFIX);
+            let mut computer_assessment: Option<(crate::computer::risk::RiskAssessment, bool)> = None;
+            let approved = if is_computer_control {
+                let session_authorized = gate.is_allowed_for(
+                    config.conversation_id.as_deref(),
+                    crate::computer::risk::DESKTOP_SESSION_AUTH_KEY,
+                );
+                let session_auto_enabled = gate.is_allowed_for(
+                    config.conversation_id.as_deref(),
+                    crate::computer::risk::DESKTOP_MEDIUM_AUTO_KEY,
+                );
+                let risk_ctx = config
+                    .control_gate
+                    .as_deref()
+                    .and_then(|cg| cg.override_risk_context(session_authorized, session_auto_enabled))
+                    .unwrap_or_else(|| {
+                        crate::computer::collect_risk_context(
+                            &call.name,
+                            &call.arguments,
+                            session_authorized,
+                            session_auto_enabled,
+                        )
+                    });
+                let assessment = crate::computer::risk::assess_computer_action(
+                    &call.name,
+                    &call.arguments,
+                    &risk_ctx,
+                );
+                if let Some(cg) = config.control_gate.as_deref() {
+                    cg.set_action_summary(&assessment.action_summary);
+                }
+                let blocked_by_readonly =
+                    path_error.is_some() || config.execution_mode == AgentExecutionMode::Readonly;
+                let auto_pass = !blocked_by_readonly
+                    && match assessment.tier {
+                        crate::computer::risk::ComputerRiskTier::Low => true,
+                        crate::computer::risk::ComputerRiskTier::Medium => {
+                            session_auto_enabled || config.execution_mode == AgentExecutionMode::FullAuto
+                        }
+                        crate::computer::risk::ComputerRiskTier::High => false,
+                    };
+                let approved = if blocked_by_readonly {
+                    false
+                } else if auto_pass {
+                    true
+                } else {
+                    let request_id = approval_request_id(&run_id, &call.id);
+                    let rx = gate.register(&request_id);
+                    let meta = assessment.into_permission_meta(session_auto_enabled, None);
+                    sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
+                        request_id: request_id.clone(),
+                        tool_name: call.name.clone(),
+                        arguments: call.arguments.clone(),
+                        call_id: call.id.clone(),
+                        meta: serde_json::to_value(&meta).ok(),
+                    }));
+                    let (decision, reason) = match wait_permission_decision(
+                        gate,
+                        &request_id,
+                        config.permission_timeout_secs,
+                        cancelled,
+                        config.control_gate.as_deref(),
+                        sink,
+                        rx,
+                    )
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(outcome) => return Ok(outcome),
+                    };
+                    if reason == PermissionOutcome::Timeout {
+                        approval_timed_out = true;
                     }
-                    Ok(key) => {
-                        if gate.is_allowed_for(config.conversation_id.as_deref(), &key) {
-                            true
-                        } else {
-                            let request_id = approval_request_id(&run_id, &call.id);
-                            let mut rx = gate.register(&request_id);
-                            sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
-                                request_id: request_id.clone(),
-                                tool_name: call.name.clone(),
-                                arguments: call.arguments.clone(),
-                                call_id: call.id.clone(),
-                            }));
-                            let deadline = Instant::now() + Duration::from_secs(config.permission_timeout_secs);
-                            let mut last_ping = Instant::now();
-                            let decision = loop {
-                                let remaining = deadline.saturating_duration_since(Instant::now());
-                                if remaining.is_zero() {
-                                    break None;
+                    let approved = decision.as_ref().is_some_and(|d| d.approved);
+                    sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
+                        request_id,
+                        approved,
+                        reason,
+                    }));
+                    if approved {
+                        if let Err(error) = gate.remember_session(
+                            config.conversation_id.as_deref(),
+                            crate::computer::risk::DESKTOP_SESSION_AUTH_KEY,
+                        ) {
+                            tracing::warn!("记录桌面操控会话接管权失败: {}", error);
+                        }
+                        if let Some(d) = decision {
+                            // 仅中风险常规交互可开启「本次控制会话自动放行」；高风险操作强制逐次确认
+                            if d.scope == ApprovalScope::Session
+                                && assessment.tier == crate::computer::risk::ComputerRiskTier::Medium
+                            {
+                                if let Err(error) = gate.remember_session(
+                                    config.conversation_id.as_deref(),
+                                    crate::computer::risk::DESKTOP_MEDIUM_AUTO_KEY,
+                                ) {
+                                    tracing::warn!("记录桌面操控会话自动放行失败: {}", error);
+                                } else if let Some(cg) = config.control_gate.as_deref() {
+                                    cg.set_session_auto_approve(true);
                                 }
-                                tokio::select! {
-                                    decided = &mut rx => break decided.ok(),
-                                    _ = tokio::time::sleep(remaining) => break None,
-                                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
-                                        if cancelled.load(Ordering::Relaxed) {
-                                            gate.cancel(&request_id);
-                                            return cancelled_outcome();
-                                        }
-                                        if last_ping.elapsed() >= Duration::from_secs(5) {
-                                            sink(LoopEmit::Ping);
-                                            last_ping = Instant::now();
+                            }
+                        }
+                    }
+                    approved
+                };
+                computer_assessment = Some((assessment, session_auto_enabled));
+                approved
+            } else {
+                match tool_risk(&call.name) {
+                    _ if path_error.is_some() => false,
+                    Some(ToolRisk::Read) if !external_read => true,
+                    None => true,
+                    Some(ToolRisk::Write) if config.execution_mode == AgentExecutionMode::Readonly => false,
+                    _ if config.execution_mode == AgentExecutionMode::FullAuto => true,
+                    _ => match approval_key(&call.name, &call.arguments, workspace_root) {
+                        Err(error) => {
+                            key_error = Some(error);
+                            false
+                        }
+                        Ok(key) => {
+                            if gate.is_allowed_for(config.conversation_id.as_deref(), &key) {
+                                true
+                            } else {
+                                let request_id = approval_request_id(&run_id, &call.id);
+                                let rx = gate.register(&request_id);
+                                sink(LoopEmit::Event(ClientStreamEvent::PermissionRequest {
+                                    request_id: request_id.clone(),
+                                    tool_name: call.name.clone(),
+                                    arguments: call.arguments.clone(),
+                                    call_id: call.id.clone(),
+                                    meta: None,
+                                }));
+                                let (decision, reason) = match wait_permission_decision(
+                                    gate,
+                                    &request_id,
+                                    config.permission_timeout_secs,
+                                    cancelled,
+                                    config.control_gate.as_deref(),
+                                    sink,
+                                    rx,
+                                )
+                                .await
+                                {
+                                    Ok(res) => res,
+                                    Err(outcome) => return Ok(outcome),
+                                };
+                                if reason == PermissionOutcome::Timeout {
+                                    approval_timed_out = true;
+                                }
+                                let approved = decision.as_ref().is_some_and(|d| d.approved);
+                                sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
+                                    request_id,
+                                    approved,
+                                    reason,
+                                }));
+                                if approved {
+                                    if let Some(d) = decision {
+                                        match d.scope {
+                                            ApprovalScope::Once => {}
+                                            ApprovalScope::Session => {
+                                                if let Err(error) = gate.remember_session(config.conversation_id.as_deref(), &key) {
+                                                    tracing::warn!("会话授权记录失败，本次调用仍按单次批准执行: {}", error);
+                                                }
+                                            }
+                                            ApprovalScope::Persistent => {
+                                                let meta = ApprovalRuleMeta::from_tool(&call.name, &call.arguments, workspace_root);
+                                                if let Err(error) = gate.remember_persistent(key, Some(meta)) {
+                                                    tracing::warn!("长期授权保存失败，本次调用仍按单次批准执行: {}", error);
+                                                }
+                                            }
                                         }
                                     }
                                 }
-                            };
-                            let approved = decision.as_ref().map(|d| d.approved).unwrap_or(false);
-                            gate.cancel(&request_id);
-                            // 审批期间运行被取消：即使批准与取消几乎同时到达，也不执行
-                            if cancelled.load(Ordering::Relaxed) {
-                                return cancelled_outcome();
+                                approved
                             }
-                            let reason = match decision {
-                                None => PermissionOutcome::Timeout,
-                                Some(d) if d.approved => PermissionOutcome::Approved,
-                                Some(_) => PermissionOutcome::Denied,
-                            };
-                            if reason == PermissionOutcome::Timeout {
-                                approval_timed_out = true;
-                            }
-                            sink(LoopEmit::Event(ClientStreamEvent::PermissionResolved {
-                                request_id,
-                                approved,
-                                reason,
-                            }));
-                            if approved {
-                                if let Some(d) = decision {
-                                    match d.scope {
-                                        ApprovalScope::Once => {}
-                                        ApprovalScope::Session => {
-                                            if let Err(error) = gate.remember_session(config.conversation_id.as_deref(), &key) {
-                                                tracing::warn!("会话授权记录失败，本次调用仍按单次批准执行: {}", error);
-                                            }
-                                        }
-                                        ApprovalScope::Persistent => {
-                                            let meta = ApprovalRuleMeta::from_tool(&call.name, &call.arguments, workspace_root);
-                                            if let Err(error) = gate.remember_persistent(key, Some(meta)) {
-                                                tracing::warn!("长期授权保存失败，本次调用仍按单次批准执行: {}", error);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            approved
                         }
                     }
                 }
             };
 
-            if cancelled.load(Ordering::Relaxed) { return cancelled_outcome(); }
+            if is_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) { return cancelled_outcome(); }
 
             let started = Instant::now();
             let mut command_outcome: Option<CommandOutcome> = None;
@@ -697,13 +1063,27 @@ pub async fn run_agent_loop_ext(
                     }
                 } else if call.name.starts_with("mcp__") {
                     if let Some(mcp) = mcp_manager {
+                        if is_computer_control {
+                            if let Some(cg) = config.control_gate.as_deref() {
+                                if wait_control_gate_ready(cg, cancelled, sink).await.is_err() {
+                                    return cancelled_outcome();
+                                }
+                                if let Some((ref assessment, _)) = computer_assessment {
+                                    if assessment.is_mutating_action {
+                                        if let Some(coords) = assessment.coordinates {
+                                            cg.emit_cursor_ripple(coords.x, coords.y);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         // MCP 调用的外部副作用无法撤回：取消时不直接丢弃，给它一段收尾时间，
                         // 仍未返回才放弃等待并如实标记结果未知
                         let call_future = mcp.execute_tool(&call.name, &call.arguments);
                         tokio::pin!(call_future);
                         let finished = tokio::select! {
                             result = &mut call_future => Some(result),
-                            _ = wait_cancelled(cancelled) => {
+                            _ = wait_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) => {
                                 sink(LoopEmit::Event(ClientStreamEvent::RunStatus {
                                     run_id: run_id.clone(),
                                     status: RunStatus::Cancelling,
@@ -717,14 +1097,60 @@ pub async fn run_agent_loop_ext(
                             }
                         };
                         match finished {
-                            Some(Ok(out)) => {
-                                let (text, image) = crate::computer::vision::split_image_output(out);
-                                if image.is_some() {
-                                    turn_image = image;
+                            Some(exec_res) => {
+                                let (mut text, mut is_err) = match exec_res {
+                                    Ok(out) => {
+                                        let (text, image) = crate::computer::vision::split_image_output(out);
+                                        if image.is_some() {
+                                            turn_image = image;
+                                        }
+                                        (text, false)
+                                    }
+                                    Err(err) => (err, true),
+                                };
+                                if (is_err && text.starts_with(crate::computer::EMERGENCY_ABORTED_PREFIX))
+                                    || is_cancelled_or_stopped(cancelled, config.control_gate.as_deref())
+                                {
+                                    return cancelled_outcome();
                                 }
-                                (text, false)
+                                if is_computer_control {
+                                    let (summary, win_title, auto_enabled) = computer_assessment
+                                        .as_ref()
+                                        .map(|(a, auto)| (a.action_summary.as_str(), a.window_title.clone(), *auto))
+                                        .unwrap_or((call.name.as_str(), None, false));
+                                    let latest_snapshot = if crate::computer::risk::strip_windows_mcp_prefix(&call.name) == Some("look") {
+                                        crate::computer::vision::last_snapshot()
+                                    } else {
+                                        None
+                                    };
+                                    match handle_computer_tool_post_exec(
+                                        call,
+                                        text,
+                                        is_err,
+                                        summary,
+                                        win_title,
+                                        auto_enabled,
+                                        latest_snapshot,
+                                        &mut stall_tracker,
+                                        gate,
+                                        config.control_gate.as_deref(),
+                                        &run_id,
+                                        &mut assist_seq,
+                                        config.permission_timeout_secs,
+                                        cancelled,
+                                        sink,
+                                    )
+                                    .await
+                                    {
+                                        Ok((next_text, next_err)) => {
+                                            text = next_text;
+                                            is_err = next_err;
+                                        }
+                                        Err(outcome) => return Ok(outcome),
+                                    }
+                                }
+                                (text, is_err)
                             }
-                            Some(Err(err)) => (err, true),
                             None => {
                                 let detail = format!("取消后 {} 秒内未返回，外部操作是否完成未知", MCP_CANCEL_GRACE.as_secs());
                                 record_result(call, format!("已取消：MCP 工具{detail}。"), true, started.elapsed().as_millis() as u64, None);
@@ -798,8 +1224,8 @@ pub async fn run_agent_loop_ext(
                 _ => output,
             };
             record_result(call, output, is_error, started.elapsed().as_millis() as u64, command_outcome.as_ref());
-            // 命令在取消时已终止并记录结果，随后结束运行
-            if cancelled.load(Ordering::Relaxed) {
+            // 命令或控制会话在取消/急停时已终止并记录结果，随后结束运行
+            if is_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) {
                 return cancelled_outcome();
             }
         }
@@ -1746,6 +2172,7 @@ pub fn run_agent_chat_stream(
             context_budget: Some(context_budget),
             locale: request.locale,
             is_subagent: false,
+            control_gate: Some(Arc::clone(crate::computer::global_control_gate())),
         };
         let supplements = Arc::clone(&run_handle.control().supplements);
         events.push(encode_client_event(&ClientStreamEvent::RunStarted {
@@ -1863,5 +2290,280 @@ pub const RUN_NOTE_CHECKPOINT_WARNING: &str = "checkpoint_warning";
 /// 解析请求携带的运行工作区；缺省表示该运行不绑定项目
 pub fn resolve_run_workspace(workspace: Option<&str>) -> Result<Option<std::path::PathBuf>, String> {
     workspace.map(crate::tools::resolve_workspace_dir).transpose()
+}
+
+#[cfg(test)]
+mod computer_control_unit_tests {
+    use super::*;
+    use crate::computer::vision::{CaptureMapping, CaptureSnapshot, ScreenFingerprint, VirtualScreenBounds};
+    use crate::gateway::agent::permission::ApprovalDecision;
+
+    fn dummy_call(id: &str, name: &str) -> ToolInvocation {
+        ToolInvocation {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn static_snapshot(luma: u8) -> CaptureSnapshot {
+        let vs = VirtualScreenBounds {
+            left: 0,
+            top: 0,
+            width: 1920,
+            height: 1080,
+        };
+        CaptureSnapshot {
+            sequence: 1,
+            mapping: CaptureMapping {
+                left: 0,
+                top: 0,
+                width: 1920,
+                height: 1080,
+                image_width: 960,
+                image_height: 540,
+            },
+            virtual_screen: vs,
+            monitors: vec![],
+            target_hwnd: Some(42),
+            window_title: Some("记事本".to_string()),
+            elements: vec![],
+            som_degraded_reason: None,
+            captured_at_ms: 100,
+            fingerprint: Some(ScreenFingerprint::from_uniform(luma)),
+        }
+    }
+
+    #[tokio::test]
+    async fn uipi_blocked_pauses_gate_and_resumes_on_human_assist() {
+        let gate = Arc::new(ApprovalRegistry::new());
+        let control_gate = Arc::new(crate::computer::ControlGate::new());
+        let events: Arc<std::sync::Mutex<Vec<ClientStreamEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |emit| {
+            if let LoopEmit::Event(ev) = emit {
+                sink_events.lock().unwrap().push(ev);
+            }
+        });
+        let cancelled = AtomicBool::new(false);
+        let mut tracker = crate::computer::risk::VisualStallTracker::new();
+        let mut assist_seq = 0u32;
+        let call = dummy_call("c1", "mcp__windows_mcp__click");
+
+        let gate_ref = Arc::clone(&gate);
+        let cg_ref = Arc::clone(&control_gate);
+        let responder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(cg_ref.snapshot().status, crate::computer::ControlHudStatus::PausedUipi);
+            let req_id = cg_ref.snapshot().pause_reason;
+            assert_eq!(req_id.as_deref(), Some("uipi"));
+            let (_, pending) = cg_ref.resume();
+            let pending_id = pending.expect("暂停态应记录协助请求 ID");
+            gate_ref.resolve(&pending_id, ApprovalDecision::once(true));
+        });
+
+        let (text, is_err) = handle_computer_tool_post_exec(
+            &call,
+            "UIPI_BLOCKED: 目标窗口需要管理员权限".to_string(),
+            true,
+            "点击确认按钮",
+            Some("任务管理器".to_string()),
+            false,
+            None,
+            &mut tracker,
+            &gate,
+            Some(&control_gate),
+            "run-uipi",
+            &mut assist_seq,
+            5,
+            &cancelled,
+            &sink,
+        )
+        .await
+        .expect("协助继续应正常返回");
+
+        responder.await.unwrap();
+        assert!(!is_err);
+        assert!(text.contains("请先调用 look"));
+        assert_eq!(control_gate.snapshot().status, crate::computer::ControlHudStatus::Running);
+
+        let captured = events.lock().unwrap();
+        assert!(captured.iter().any(|ev| matches!(
+            ev,
+            ClientStreamEvent::PermissionRequest { meta: Some(m), .. }
+                if m.get("riskTier").and_then(|v| v.as_str()) == Some("assist")
+        )));
+    }
+
+    #[tokio::test]
+    async fn visual_stall_triggers_circuit_breaker_and_resets_after_assist() {
+        let gate = Arc::new(ApprovalRegistry::new());
+        let control_gate = Arc::new(crate::computer::ControlGate::new());
+        let events: Arc<std::sync::Mutex<Vec<ClientStreamEvent>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink_events = Arc::clone(&events);
+        let sink: EventSink = Arc::new(move |emit| {
+            if let LoopEmit::Event(ev) = emit {
+                sink_events.lock().unwrap().push(ev);
+            }
+        });
+        let cancelled = AtomicBool::new(false);
+        let mut tracker = crate::computer::risk::VisualStallTracker::new();
+        let mut assist_seq = 0u32;
+
+        let snap = static_snapshot(128);
+        let look_call = dummy_call("look-0", "mcp__windows_mcp__look");
+        let click_call = dummy_call("click-1", "mcp__windows_mcp__click");
+
+        // 首次观察建基线，随后 3 轮「点击 -> 完全相同的截屏」命中画面停滞熔断
+        let _ = handle_computer_tool_post_exec(
+            &look_call,
+            "基线".to_string(),
+            false,
+            "观察画面",
+            Some("记事本".to_string()),
+            false,
+            Some(snap.clone()),
+            &mut tracker,
+            &gate,
+            Some(&control_gate),
+            "run-stall",
+            &mut assist_seq,
+            5,
+            &cancelled,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        for idx in 1..=2 {
+            let _ = handle_computer_tool_post_exec(
+                &click_call,
+                "已点击".to_string(),
+                false,
+                "点击按钮",
+                Some("记事本".to_string()),
+                false,
+                None,
+                &mut tracker,
+                &gate,
+                Some(&control_gate),
+                "run-stall",
+                &mut assist_seq,
+                5,
+                &cancelled,
+                &sink,
+            )
+            .await
+            .unwrap();
+            let _ = handle_computer_tool_post_exec(
+                &dummy_call(&format!("look-{idx}"), "mcp__windows_mcp__look"),
+                "仍一致".to_string(),
+                false,
+                "再次观察",
+                Some("记事本".to_string()),
+                false,
+                Some(snap.clone()),
+                &mut tracker,
+                &gate,
+                Some(&control_gate),
+                "run-stall",
+                &mut assist_seq,
+                5,
+                &cancelled,
+                &sink,
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(assist_seq, 0);
+
+        let _ = handle_computer_tool_post_exec(
+            &click_call,
+            "已点击".to_string(),
+            false,
+            "点击按钮",
+            Some("记事本".to_string()),
+            false,
+            None,
+            &mut tracker,
+            &gate,
+            Some(&control_gate),
+            "run-stall",
+            &mut assist_seq,
+            5,
+            &cancelled,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        let gate_ref = Arc::clone(&gate);
+        let cg_ref = Arc::clone(&control_gate);
+        let responder = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            assert_eq!(cg_ref.snapshot().status, crate::computer::ControlHudStatus::PausedStalled);
+            let (_, pending) = cg_ref.resume();
+            gate_ref.resolve(&pending.unwrap(), ApprovalDecision::once(true));
+        });
+
+        let (text, is_err) = handle_computer_tool_post_exec(
+            &dummy_call("look-3", "mcp__windows_mcp__look"),
+            "第三轮无变化".to_string(),
+            false,
+            "再次观察",
+            Some("记事本".to_string()),
+            false,
+            Some(snap),
+            &mut tracker,
+            &gate,
+            Some(&control_gate),
+            "run-stall",
+            &mut assist_seq,
+            5,
+            &cancelled,
+            &sink,
+        )
+        .await
+        .unwrap();
+
+        responder.await.unwrap();
+        assert_eq!(assist_seq, 1);
+        assert!(!is_err);
+        assert!(text.contains("安全熔断提示"));
+        assert_eq!(control_gate.snapshot().status, crate::computer::ControlHudStatus::Running);
+    }
+
+    #[tokio::test]
+    async fn control_gate_wait_unblocks_on_resume_and_aborts_on_emergency_stop() {
+        let control_gate = Arc::new(crate::computer::ControlGate::new());
+        let cancelled = AtomicBool::new(false);
+        let (sink, _events) = {
+            let sink: EventSink = Arc::new(|_| {});
+            (sink, ())
+        };
+
+        control_gate.trigger_takeover();
+        assert_eq!(control_gate.snapshot().status, crate::computer::ControlHudStatus::PausedTakeover);
+
+        let cg_resume = Arc::clone(&control_gate);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            cg_resume.resume();
+        });
+        wait_control_gate_ready(&control_gate, &cancelled, &sink)
+            .await
+            .expect("恢复控制后应立刻放行");
+
+        control_gate.trigger_takeover();
+        let cg_stop = Arc::clone(&control_gate);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(35)).await;
+            cg_stop.trigger_emergency_stop();
+        });
+        let err = wait_control_gate_ready(&control_gate, &cancelled, &sink)
+            .await
+            .expect_err("急停后挂起调用应立即中止");
+        assert!(err.starts_with(crate::computer::EMERGENCY_ABORTED_PREFIX));
+    }
 }
 

@@ -316,6 +316,19 @@ fn clipboard_text() -> Option<String> {
     }
 }
 
+pub fn active_shortcut_label(app: &AppHandle) -> Option<String> {
+    let state = app.state::<QuickEntry>();
+    let current = state.0.lock().ok()?;
+    if !current.preferences.enabled {
+        return None;
+    }
+    current
+        .registered
+        .as_ref()
+        .map(|(_, label)| label.clone())
+        .or_else(|| Some(current.preferences.shortcut.clone()))
+}
+
 #[cfg(windows)]
 fn foreground_title() -> Option<String> {
     use windows_sys::Win32::UI::WindowsAndMessaging::{

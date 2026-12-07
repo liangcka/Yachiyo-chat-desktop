@@ -43,6 +43,8 @@ export interface ChatState {
     argumentsJson: string;
     /** 申请审批的工具调用；旧网关缺省时按工具名与参数匹配步骤 */
     callId?: string;
+    /** 桌面操控或协助干预附加的风险分级元数据 */
+    meta?: unknown;
   };
 }
 
@@ -106,6 +108,7 @@ export type ChatAction =
       toolName: string;
       argumentsJson: string;
       callId?: string;
+      meta?: unknown;
     }
   | { type: "tool-output"; messageId: string; callId: string; liveOutput: string }
   | { type: "run-cancelling"; messageId: string; pending?: ReadonlyArray<PendingOperationRecord> }
@@ -437,6 +440,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           toolName: action.toolName,
           argumentsJson: action.argumentsJson,
           ...(action.callId !== undefined ? { callId: action.callId } : {}),
+          ...(action.meta !== undefined ? { meta: action.meta } : {}),
         },
       };
     case "tool-output":

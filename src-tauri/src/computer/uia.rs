@@ -570,6 +570,18 @@ pub fn is_focused_password() -> bool {
     matches!(timed, Ok(TimedOutcome::Completed(true)))
 }
 
+/// 快速检查屏幕物理坐标处的 UIA 元素是否为密码框（在独立 STA 线程 + 短超时运行，失败默认 false）
+pub fn is_point_password(x: i32, y: i32) -> bool {
+    let timed = run_in_sta_with_timeout(Duration::from_millis(120), move |_| {
+        let automation = UIAutomation::new_direct().map_err(|e| e.to_string())?;
+        let element = automation
+            .element_from_point(Point::new(x, y))
+            .map_err(|e| e.to_string())?;
+        Ok(element.is_password().unwrap_or(false))
+    });
+    matches!(timed, Ok(TimedOutcome::Completed(true)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

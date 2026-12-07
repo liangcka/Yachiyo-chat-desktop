@@ -6,6 +6,7 @@
 mod bmp;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod input;
+pub mod risk;
 #[cfg(windows)]
 mod uia;
 pub mod vision;
@@ -13,8 +14,10 @@ pub mod vision;
 mod win;
 
 use crate::mcp::McpTool;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub use input::Key;
@@ -25,20 +28,29 @@ pub const BUILTIN_SERVER_ID: &str = "windows_mcp";
 /// 暴露给模型的工具名前缀（`mcp__{服务 ID}__`），用于判断本次运行是否带有桌面控制
 pub const TOOL_PREFIX: &str = "mcp__windows_mcp__";
 
-/// 全屏控制遮罩窗口标题（与 tauri.conf.json 中 control_overlay 一致），注入前的自身窗口判定需排除它
+/// 全屏控制遮罩窗口标题（与 tauri.conf.json 中 control_overlay 一致）
 pub const OVERLAY_WINDOW_TITLE: &str = "Yachiyo Computer Control";
+/// 独立悬浮控制条窗口标题（与 tauri.conf.json 中 control_hud 一致）
+pub const HUD_WINDOW_TITLE: &str = "Yachiyo Control HUD";
+
+pub const UIPI_BLOCKED_PREFIX: &str = "UIPI_BLOCKED: ";
+pub const EMERGENCY_ABORTED_PREFIX: &str = "CONTROL_EMERGENCY_STOPPED: ";
 
 const UNSUPPORTED: &str = "桌面控制目前仅支持 Windows";
 const MAX_TYPE_CHARS: usize = 5000;
 const DEFAULT_WAIT_MS: u64 = 500;
 const MIN_WAIT_MS: u64 = 50;
 const MAX_WAIT_MS: u64 = 10_000;
+/// 第二层接管防抖阈值：物理鼠标位移超过 24px 即判定人工接管
+pub const TAKEOVER_DISTANCE_THRESHOLD_PX: i32 = 24;
 
 pub fn is_supported() -> bool {
     cfg!(windows)
 }
 
 static INPUT_GUARD_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// 正在被合成按下的鼠标键位掩码（bit0=Left, bit1=Right, bit2=Middle），供急停精确释放
+static ACTIVE_MOUSE_MASK: AtomicU8 = AtomicU8::new(0);
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -47,14 +59,603 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// 是否处于合成输入期间（含收尾余量）；全局 Esc 检测据此排除模型自己发送的按键
+/// 是否处于合成输入期间（含收尾余量）；全局 Esc 与 20ms 鼠标接管检测据此过滤程序自身动作
 pub fn synthetic_input_active() -> bool {
     now_ms() < INPUT_GUARD_UNTIL_MS.load(Ordering::SeqCst)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
-fn hold_input_guard(duration: Duration) {
+pub(crate) fn hold_input_guard(duration: Duration) {
     INPUT_GUARD_UNTIL_MS.fetch_max(now_ms() + duration.as_millis() as u64, Ordering::SeqCst);
+}
+
+/// 动作完成后把保护窗收紧为短余量，使 20ms 接管检测能立刻响应用户操作
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn set_input_guard_margin(duration: Duration) {
+    INPUT_GUARD_UNTIL_MS.store(now_ms() + duration.as_millis() as u64, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn clear_input_guard() {
+    INPUT_GUARD_UNTIL_MS.store(0, Ordering::SeqCst);
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn mark_mouse_button_held(button: MouseButton, down: bool) {
+    let bit = match button {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Right => 1 << 1,
+        MouseButton::Middle => 1 << 2,
+    };
+    if down {
+        ACTIVE_MOUSE_MASK.fetch_or(bit, Ordering::SeqCst);
+    } else {
+        ACTIVE_MOUSE_MASK.fetch_and(!bit, Ordering::SeqCst);
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(crate) fn take_active_mouse_button(vk: u16) -> bool {
+    let bit = match vk {
+        0x01 => 1 << 0,
+        0x02 => 1 << 1,
+        0x04 => 1 << 2,
+        _ => return false,
+    };
+    (ACTIVE_MOUSE_MASK.fetch_and(!bit, Ordering::SeqCst) & bit) != 0
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlHudStatus {
+    #[default]
+    Idle,
+    Running,
+    PausedPermission,
+    PausedTakeover,
+    PausedUipi,
+    PausedStalled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssistPauseKind {
+    Uipi,
+    Stalled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AssistPauseState {
+    kind: AssistPauseKind,
+    detail: String,
+    request_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ControlGateSnapshot {
+    pub active: bool,
+    pub paused: bool,
+    pub status: ControlHudStatus,
+    pub pause_reason: Option<String>,
+    pub detail: Option<String>,
+    pub action_summary: String,
+    pub session_auto_approve: bool,
+    pub active_conversation_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+struct ControlGateInner {
+    active: bool,
+    permission_paused: bool,
+    takeover_paused: bool,
+    assist_pause: Option<AssistPauseState>,
+    action_summary: String,
+    session_auto_approve: bool,
+    active_conversation_id: Option<String>,
+}
+
+impl ControlGateInner {
+    fn snapshot(&self) -> ControlGateSnapshot {
+        let status = if !self.active {
+            ControlHudStatus::Idle
+        } else if let Some(ref assist) = self.assist_pause {
+            match assist.kind {
+                AssistPauseKind::Uipi => ControlHudStatus::PausedUipi,
+                AssistPauseKind::Stalled => ControlHudStatus::PausedStalled,
+            }
+        } else if self.takeover_paused {
+            ControlHudStatus::PausedTakeover
+        } else if self.permission_paused {
+            ControlHudStatus::PausedPermission
+        } else {
+            ControlHudStatus::Running
+        };
+
+        let pause_reason = match status {
+            ControlHudStatus::PausedPermission => Some("permission".to_string()),
+            ControlHudStatus::PausedTakeover => Some("takeover".to_string()),
+            ControlHudStatus::PausedUipi => Some("uipi".to_string()),
+            ControlHudStatus::PausedStalled => Some("stalled".to_string()),
+            ControlHudStatus::Idle | ControlHudStatus::Running => None,
+        };
+
+        ControlGateSnapshot {
+            active: self.active,
+            paused: !matches!(status, ControlHudStatus::Idle | ControlHudStatus::Running),
+            status,
+            pause_reason,
+            detail: self.assist_pause.as_ref().map(|a| a.detail.clone()),
+            action_summary: self.action_summary.clone(),
+            session_auto_approve: self.session_auto_approve,
+            active_conversation_id: self.active_conversation_id.clone(),
+        }
+    }
+
+    fn is_execution_blocked(&self) -> bool {
+        self.takeover_paused || self.assist_pause.is_some()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ControlGateEvent {
+    StateChanged(ControlGateSnapshot),
+    CursorRipple { phys_x: i32, phys_y: i32 },
+}
+
+pub type ControlGateObserver = Arc<dyn Fn(ControlGateEvent) + Send + Sync>;
+
+/// 跨运行与悬浮窗共享的物理刹车与人工接管状态机
+pub struct ControlGate {
+    inner: Mutex<ControlGateInner>,
+    observer: Mutex<Option<ControlGateObserver>>,
+    notify: tokio::sync::Notify,
+    emergency_stopped: AtomicBool,
+    risk_context_override: Mutex<Option<risk::RiskContext>>,
+}
+
+impl Default for ControlGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl std::fmt::Debug for ControlGate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControlGate")
+            .field("snapshot", &self.snapshot())
+            .field("emergency_stopped", &self.emergency_stopped.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl ControlGate {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(ControlGateInner::default()),
+            observer: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            emergency_stopped: AtomicBool::new(false),
+            risk_context_override: Mutex::new(None),
+        }
+    }
+
+    /// 供测试注入隔离的屏幕/窗口风控上下文，避免单元测试依赖实时桌面焦点状态
+    pub fn set_risk_context_override(&self, ctx: Option<risk::RiskContext>) {
+        if let Ok(mut guard) = self.risk_context_override.lock() {
+            *guard = ctx;
+        }
+    }
+
+    pub fn override_risk_context(
+        &self,
+        session_authorized: bool,
+        session_auto_enabled: bool,
+    ) -> Option<risk::RiskContext> {
+        let mut ctx = self.risk_context_override.lock().ok()?.clone()?;
+        ctx.session_authorized = session_authorized;
+        ctx.session_auto_enabled = session_auto_enabled;
+        Some(ctx)
+    }
+
+    pub fn set_observer(&self, observer: Option<ControlGateObserver>) {
+        if let Ok(mut guard) = self.observer.lock() {
+            *guard = observer;
+        }
+    }
+
+    fn emit_observer(&self, event: ControlGateEvent) {
+        let cb = self.observer.lock().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb {
+            cb(event);
+        }
+    }
+
+    pub fn emit_cursor_ripple(&self, phys_x: i32, phys_y: i32) {
+        self.emit_observer(ControlGateEvent::CursorRipple { phys_x, phys_y });
+    }
+
+    pub fn snapshot(&self) -> ControlGateSnapshot {
+        self.inner.lock().unwrap().snapshot()
+    }
+
+    pub fn is_emergency_stopped(&self) -> bool {
+        self.emergency_stopped.load(Ordering::SeqCst)
+    }
+
+    pub fn clear_emergency_stop(&self) {
+        self.emergency_stopped.store(false, Ordering::SeqCst);
+    }
+
+    pub fn set_run_context(&self, conversation_id: Option<String>, session_auto_approve: bool) {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active_conversation_id = conversation_id;
+            inner.session_auto_approve = session_auto_approve;
+            inner.snapshot()
+        };
+        self.emit_observer(ControlGateEvent::StateChanged(snap));
+    }
+
+    pub fn set_session_auto_approve(&self, enabled: bool) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.session_auto_approve = enabled;
+            inner.snapshot()
+        };
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    pub fn set_action_summary(&self, summary: impl Into<String>) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.action_summary = summary.into();
+            inner.snapshot()
+        };
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    /// 同步前端推导的遮罩开关与审批暂停态；不会覆盖尚未恢复的人工接管/熔断状态
+    pub fn set_overlay_presence(&self, active: bool, permission_paused: bool) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            if !active {
+                inner.active = false;
+                inner.permission_paused = false;
+                inner.takeover_paused = false;
+                inner.assist_pause = None;
+                inner.action_summary.clear();
+            } else {
+                inner.active = true;
+                inner.permission_paused = permission_paused;
+            }
+            inner.snapshot()
+        };
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    pub fn trigger_takeover(&self) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active = true;
+            inner.takeover_paused = true;
+            inner.snapshot()
+        };
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    pub fn trigger_assist_pause(
+        &self,
+        kind: AssistPauseKind,
+        detail: impl Into<String>,
+        request_id: Option<String>,
+    ) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active = true;
+            inner.assist_pause = Some(AssistPauseState {
+                kind,
+                detail: detail.into(),
+                request_id,
+            });
+            inner.snapshot()
+        };
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    pub fn clear_assist_pause(&self) -> ControlGateSnapshot {
+        let snap = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.assist_pause = None;
+            inner.snapshot()
+        };
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        snap
+    }
+
+    /// 人工点击「继续」或按下恢复热键：解除接管/协助暂停并放行等待中的动作，返回关联待决审批 ID
+    pub fn resume(&self) -> (ControlGateSnapshot, Option<String>) {
+        let (snap, pending_req) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.takeover_paused = false;
+            let pending_req = inner.assist_pause.take().and_then(|a| a.request_id);
+            (inner.snapshot(), pending_req)
+        };
+        // 短暂抑制恢复瞬间的点击抬起抖动，防止刚点继续又立刻误判鼠标接管
+        hold_input_guard(Duration::from_millis(240));
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        (snap, pending_req)
+    }
+
+    /// 紧急急停/中止：置位急停标志、清空暂停并返回关联审批 ID 以便立即拒绝
+    pub fn trigger_emergency_stop(&self) -> (ControlGateSnapshot, Option<String>) {
+        self.emergency_stopped.store(true, Ordering::SeqCst);
+        let (snap, pending_req) = {
+            let mut inner = self.inner.lock().unwrap();
+            inner.active = false;
+            inner.permission_paused = false;
+            inner.takeover_paused = false;
+            let pending_req = inner.assist_pause.take().and_then(|a| a.request_id);
+            inner.action_summary.clear();
+            (inner.snapshot(), pending_req)
+        };
+        self.notify.notify_waiters();
+        self.emit_observer(ControlGateEvent::StateChanged(snap.clone()));
+        (snap, pending_req)
+    }
+
+    /// 挂起当前工具调用直到控制恢复或被急停/运行取消
+    pub async fn wait_until_ready(&self, cancelled: &AtomicBool) -> Result<(), String> {
+        loop {
+            if cancelled.load(Ordering::Relaxed) || self.is_emergency_stopped() {
+                return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+            }
+            let blocked = self.inner.lock().unwrap().is_execution_blocked();
+            if !blocked {
+                return Ok(());
+            }
+            let notified = self.notify.notified();
+            let _ = tokio::time::timeout(Duration::from_millis(120), notified).await;
+        }
+    }
+}
+
+static GLOBAL_CONTROL_GATE: OnceLock<Arc<ControlGate>> = OnceLock::new();
+
+pub fn global_control_gate() -> &'static Arc<ControlGate> {
+    GLOBAL_CONTROL_GATE.get_or_init(|| Arc::new(ControlGate::new()))
+}
+
+pub fn trigger_emergency_stop_now() -> (ControlGateSnapshot, Option<String>) {
+    clear_input_guard();
+    #[cfg(windows)]
+    win::release_pressed_inputs();
+    global_control_gate().trigger_emergency_stop()
+}
+
+pub fn emergency_stop_requested() -> bool {
+    global_control_gate().is_emergency_stopped()
+}
+
+/// 20ms 物理鼠标接管检测器：结合 `INPUT_GUARD` 过滤 AI 自身轨迹，区分小幅抖动与真实人工移动/点击
+#[derive(Debug, Clone, Default)]
+pub struct TakeoverDetector {
+    anchor: Option<(i32, i32)>,
+}
+
+impl TakeoverDetector {
+    pub fn reset(&mut self) {
+        self.anchor = None;
+    }
+
+    /// 每次 20ms 轮询调用；返回 true 表示人类接管鼠标（位移超过防抖阈值或主动按下鼠标键）
+    pub fn poll(
+        &mut self,
+        cursor_x: i32,
+        cursor_y: i32,
+        mouse_button_down: bool,
+        synthetic_active: bool,
+        already_paused: bool,
+    ) -> bool {
+        if already_paused {
+            self.anchor = None;
+            return false;
+        }
+        if synthetic_active {
+            // 合成输入期间持续同步最新坐标作为后续基准，避免 AI 自身大跨度移动在保护窗结束后误触发接管
+            self.anchor = Some((cursor_x, cursor_y));
+            return false;
+        }
+        if mouse_button_down {
+            self.anchor = None;
+            return true;
+        }
+        let Some((ax, ay)) = self.anchor else {
+            self.anchor = Some((cursor_x, cursor_y));
+            return false;
+        };
+        let dx = i64::from(cursor_x - ax);
+        let dy = i64::from(cursor_y - ay);
+        let limit = i64::from(TAKEOVER_DISTANCE_THRESHOLD_PX);
+        if dx * dx + dy * dy > limit * limit {
+            self.anchor = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HotkeySnapshot {
+    pub escape: bool,
+    pub ctrl: bool,
+    pub shift: bool,
+    pub alt: bool,
+    pub backspace: bool,
+    pub space: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalControlHotkey {
+    EmergencyStop,
+    Resume,
+}
+
+pub fn normalize_shortcut_key(raw: &str) -> String {
+    let mut parts: Vec<String> = raw
+        .split('+')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .map(|s| match s.as_str() {
+            "control" => "ctrl".to_string(),
+            "option" => "alt".to_string(),
+            "super" | "meta" | "cmd" | "windows" => "win".to_string(),
+            "back" => "backspace".to_string(),
+            "esc" => "escape".to_string(),
+            other => other.to_string(),
+        })
+        .collect();
+    parts.sort();
+    parts.dedup();
+    parts.join("+")
+}
+
+/// 判定全局物理热键：支持 Esc 与 Ctrl+Alt+Backspace 一键急停、暂停态 Ctrl+Shift+Space 恢复，并主动避开 Quick Entry 快捷键
+pub fn detect_global_control_hotkey(
+    keys: HotkeySnapshot,
+    synthetic_active: bool,
+    is_paused: bool,
+    quick_entry_shortcut: Option<&str>,
+) -> Option<GlobalControlHotkey> {
+    let qe = quick_entry_shortcut.map(normalize_shortcut_key);
+    if !synthetic_active && keys.escape && !keys.ctrl && !keys.shift && !keys.alt {
+        return Some(GlobalControlHotkey::EmergencyStop);
+    }
+    let stop_conflicts = qe.as_deref() == Some("alt+backspace+ctrl");
+    if !stop_conflicts && keys.ctrl && keys.alt && keys.backspace && !keys.shift {
+        return Some(GlobalControlHotkey::EmergencyStop);
+    }
+    let resume_conflicts = qe.as_deref() == Some("ctrl+shift+space");
+    if is_paused && !resume_conflicts && keys.ctrl && keys.shift && keys.space && !keys.alt {
+        return Some(GlobalControlHotkey::Resume);
+    }
+    None
+}
+
+/// 在 Windows 上采样当前物理鼠标位置、鼠标按键与热键状态
+pub fn sample_hardware_state() -> Option<(i32, i32, bool, HotkeySnapshot)> {
+    #[cfg(windows)]
+    {
+        Some(win::sample_hardware_state())
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 计算物理屏幕坐标在所属显示器内的局部 CSS 逻辑坐标，并返回目标显示器索引与边界，供多屏 HUD 对齐
+pub fn cursor_to_logical_monitor(phys_x: i32, phys_y: i32) -> Option<(vision::DisplayMonitorInfo, vision::LogicalScreenPoint)> {
+    #[cfg(windows)]
+    {
+        let layout = vision::ScreenLayout {
+            virtual_screen: win::virtual_screen(),
+            monitors: win::enumerate_monitors(),
+        };
+        let point = layout.phys_to_logical(phys_x, phys_y).ok()?;
+        let monitor = *layout.monitors.get(point.monitor_index)?;
+        Some((monitor, point))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (phys_x, phys_y);
+        None
+    }
+}
+
+/// 为指定原生窗口应用 `WDA_EXCLUDEFROMCAPTURE`（截屏隐身）与无焦点/穿透标志
+pub fn configure_hud_window(hwnd_raw: isize, click_through: bool) -> bool {
+    #[cfg(windows)]
+    {
+        win::configure_hud_window(hwnd_raw, click_through)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, click_through);
+        false
+    }
+}
+
+/// 把目标窗口放置到指定物理位置并保持置顶且不抢占当前窗口焦点
+pub fn position_hud_window(hwnd_raw: isize, left: i32, top: i32, width: i32, height: i32, topmost_above: Option<isize>) {
+    #[cfg(windows)]
+    {
+        win::position_hud_window(hwnd_raw, left, top, width, height, topmost_above);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, left, top, width, height, topmost_above);
+    }
+}
+
+/// 采样当前风控评估上下文（前台窗口、目标点提权/密码属性等）
+pub fn collect_risk_context(
+    tool_name: &str,
+    args: &serde_json::Value,
+    session_authorized: bool,
+    session_auto_enabled: bool,
+) -> risk::RiskContext {
+    let snapshot = vision::last_snapshot();
+    #[cfg(windows)]
+    {
+        let fg = win::foreground_window_meta();
+        let target_pt = risk::preview_target_coordinates(tool_name, args, snapshot.as_ref());
+        let pt_meta = target_pt.and_then(|(x, y)| win::point_window_meta(x, y));
+        let action = risk::strip_windows_mcp_prefix(tool_name).unwrap_or(tool_name);
+        let point_is_password = if matches!(action, "click" | "right_click" | "type") {
+            target_pt.is_some_and(|(x, y)| uia::is_point_password(x, y))
+        } else {
+            false
+        };
+        let focused_is_password = if action == "type" && target_pt.is_none() {
+            uia::is_focused_password()
+        } else {
+            false
+        };
+        risk::RiskContext {
+            session_authorized,
+            session_auto_enabled,
+            snapshot,
+            foreground_window_title: fg.as_ref().map(|m| m.title.clone()),
+            foreground_process_exe: fg.as_ref().map(|m| m.exe.clone()),
+            foreground_class_name: fg.as_ref().map(|m| m.class_name.clone()),
+            foreground_elevated: fg.as_ref().is_some_and(|m| m.elevated),
+            target_point_window_title: pt_meta.as_ref().map(|m| m.title.clone()),
+            target_point_process_exe: pt_meta.as_ref().map(|m| m.exe.clone()),
+            target_point_elevated: pt_meta.as_ref().is_some_and(|m| m.elevated),
+            focused_is_password,
+            point_is_password,
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (tool_name, args);
+        risk::RiskContext {
+            session_authorized,
+            session_auto_enabled,
+            snapshot,
+            ..Default::default()
+        }
+    }
 }
 
 /// 公开当前进程与屏幕坐标的 DPI 感知状态初始化入口（非 Windows 为空操作）
@@ -502,18 +1103,33 @@ fn settle_after(action: &Action) -> Duration {
 }
 
 pub async fn execute(tool: &str, args: &serde_json::Value) -> Result<String, String> {
+    if emergency_stop_requested() {
+        return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
+    }
     let action = parse_action(tool, args)?;
     #[cfg(windows)]
     {
         if let Action::Wait { duration } = action {
-            tokio::time::sleep(duration).await;
+            let mut remaining = duration;
+            let step = Duration::from_millis(20);
+            while !remaining.is_zero() {
+                if emergency_stop_requested() {
+                    return Err(format!("{EMERGENCY_ABORTED_PREFIX}等待期间触发急停中止"));
+                }
+                if global_control_gate().snapshot().paused {
+                    return Err("等待期间检测到人工接管或暂停，请等待恢复后重新观察屏幕".to_string());
+                }
+                let slice = remaining.min(step);
+                tokio::time::sleep(slice).await;
+                remaining = remaining.saturating_sub(slice);
+            }
             return Ok(format!("已等待 {} 毫秒", duration.as_millis()));
         }
         let settle = settle_after(&action);
         let output = tokio::task::spawn_blocking(move || win::perform(action))
             .await
             .map_err(|e| format!("桌面控制执行中断: {}", e))??;
-        if !settle.is_zero() {
+        if !settle.is_zero() && !emergency_stop_requested() {
             tokio::time::sleep(settle).await;
         }
         Ok(output)
@@ -958,6 +1574,7 @@ mod tests {
             elements: vec![sample_som(1, vs.left + 120, vs.top + 80, false)],
             som_degraded_reason: None,
             captured_at_ms: now_ms(),
+            fingerprint: None,
         });
         let som_click = parse_action("click", &json!({ "element_id": 1 })).unwrap();
         assert_eq!(
@@ -988,7 +1605,7 @@ mod tests {
     }
 
     #[test]
-    fn overlay_title_matches_window_config() {
+    fn overlay_and_hud_titles_match_window_config() {
         let config: serde_json::Value =
             serde_json::from_str(include_str!("../../tauri.conf.json")).expect("tauri.conf.json");
         let overlay = config["app"]["windows"]
@@ -996,6 +1613,139 @@ mod tests {
             .and_then(|windows| windows.iter().find(|w| w["label"] == "control_overlay"))
             .expect("control_overlay window");
         assert_eq!(overlay["title"], OVERLAY_WINDOW_TITLE);
+
+        let hud = config["app"]["windows"]
+            .as_array()
+            .and_then(|windows| windows.iter().find(|w| w["label"] == "control_hud"))
+            .expect("control_hud window");
+        assert_eq!(hud["title"], HUD_WINDOW_TITLE);
+    }
+
+    #[test]
+    fn takeover_detector_filters_input_guard_and_catches_real_takeover() {
+        let mut detector = TakeoverDetector::default();
+
+        // 1. 合成输入窗口期内大幅位移不触发接管，且锚点同步到新落点
+        assert!(!detector.poll(100, 100, false, true, false));
+        assert!(!detector.poll(900, 600, true, true, false));
+
+        // 2. 保护窗刚结束时保持静止或 ±3px 传感器抖动不误报
+        assert!(!detector.poll(900, 600, false, false, false));
+        assert!(!detector.poll(903, 598, false, false, false));
+
+        // 3. 平滑连续移动超过 24px 阈值时触发人工接管（例如每 20ms 移动 10px）
+        assert!(!detector.poll(910, 600, false, false, false));
+        assert!(!detector.poll(920, 600, false, false, false));
+        assert!(detector.poll(930, 600, false, false, false));
+
+        // 4. 暂停期间不重复触发且清空锚点，恢复后重新采样新起点
+        assert!(!detector.poll(200, 200, true, false, true));
+        assert!(!detector.poll(200, 200, false, false, false));
+
+        // 5. 静止状态下人类主动按下鼠标物理按键立即接管
+        assert!(detector.poll(200, 200, true, false, false));
+    }
+
+    #[test]
+    fn emergency_and_resume_hotkeys_avoid_quick_entry_conflicts() {
+        // Esc 仅在非合成输入窗口期触发急停
+        let esc = HotkeySnapshot {
+            escape: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_global_control_hotkey(esc, false, false, Some("Alt+Space")),
+            Some(GlobalControlHotkey::EmergencyStop)
+        );
+        assert_eq!(
+            detect_global_control_hotkey(esc, true, false, Some("Alt+Space")),
+            None
+        );
+
+        // Quick Entry 默认热键 Alt+Space 不触发任何急停或恢复
+        let alt_space = HotkeySnapshot {
+            alt: true,
+            space: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_global_control_hotkey(alt_space, false, true, Some("Alt+Space")),
+            None
+        );
+
+        // Ctrl+Alt+Backspace 全局硬急停，但若用户把 Quick Entry 设为同一快捷键则让步避免冲突
+        let ctrl_alt_back = HotkeySnapshot {
+            ctrl: true,
+            alt: true,
+            backspace: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_global_control_hotkey(ctrl_alt_back, true, false, Some("Alt+Space")),
+            Some(GlobalControlHotkey::EmergencyStop)
+        );
+        assert_eq!(
+            detect_global_control_hotkey(ctrl_alt_back, false, false, Some("Ctrl+Alt+Backspace")),
+            None
+        );
+
+        // Ctrl+Shift+Space 仅在暂停态恢复控制
+        let resume_chord = HotkeySnapshot {
+            ctrl: true,
+            shift: true,
+            space: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            detect_global_control_hotkey(resume_chord, false, false, Some("Alt+Space")),
+            None
+        );
+        assert_eq!(
+            detect_global_control_hotkey(resume_chord, false, true, Some("Alt+Space")),
+            Some(GlobalControlHotkey::Resume)
+        );
+        assert_eq!(
+            detect_global_control_hotkey(resume_chord, false, true, Some("Ctrl+Shift+Space")),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn control_gate_suspends_on_takeover_and_resumes_or_aborts() {
+        let gate = Arc::new(ControlGate::new());
+        gate.set_overlay_presence(true, false);
+        gate.trigger_takeover();
+        assert_eq!(gate.snapshot().status, ControlHudStatus::PausedTakeover);
+        assert!(gate.snapshot().paused);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let g2 = Arc::clone(&gate);
+        let c2 = Arc::clone(&cancelled);
+        let waiter = tokio::spawn(async move { g2.wait_until_ready(&c2).await });
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert!(!waiter.is_finished(), "接管暂停期间后续动作必须保持挂起");
+
+        let (resumed_snap, _) = gate.resume();
+        assert_eq!(resumed_snap.status, ControlHudStatus::Running);
+        assert!(waiter.await.unwrap().is_ok());
+
+        // 触发人工协助暂停并在急停时立即拒绝唤醒
+        gate.trigger_assist_pause(
+            AssistPauseKind::Uipi,
+            "目标窗口以管理员权限运行",
+            Some("req-uipi-1".to_string()),
+        );
+        assert_eq!(gate.snapshot().status, ControlHudStatus::PausedUipi);
+        let g3 = Arc::clone(&gate);
+        let c3 = Arc::clone(&cancelled);
+        let waiter2 = tokio::spawn(async move { g3.wait_until_ready(&c3).await });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let (stopped_snap, req_id) = gate.trigger_emergency_stop();
+        assert_eq!(stopped_snap.status, ControlHudStatus::Idle);
+        assert_eq!(req_id.as_deref(), Some("req-uipi-1"));
+        assert!(waiter2.await.unwrap().unwrap_err().contains(EMERGENCY_ABORTED_PREFIX));
     }
 
     #[test]

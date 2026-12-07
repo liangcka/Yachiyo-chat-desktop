@@ -1,10 +1,14 @@
 /* ==========================================================================
-   全屏系统级电脑控制覆盖层：细边框 + 浅蓝单行状态条 + 八千代光标
-   遮罩全程鼠标穿透，所有元素都不接收指针事件
+   系统级电脑控制双窗：
+   - overlay-window：全屏严格穿透边框、八千代逻辑坐标光标与点击涟漪
+   - hud-window：顶部居中可交互胶囊控制条（实时状态、模式切换、急停/继续/中止）
+   仅使用 transform/opacity 合成动画，并遵守 prefers-reduced-motion
    ========================================================================== */
 
 html.overlay-window,
-body.overlay-window {
+body.overlay-window,
+html.hud-window,
+body.hud-window {
   margin: 0;
   padding: 0;
   width: 100vw;
@@ -28,17 +32,29 @@ body.overlay-window {
   box-sizing: border-box;
 }
 
-/* ── 1. 屏幕四周细边框 ───────────────────────────────────────── */
+/* ── 1. 屏幕四周低干扰高亮边框 ───────────────────────────────── */
 
 .fullscreen-control-window__frame {
   position: absolute;
   inset: 0;
   box-sizing: border-box;
-  border: 2px solid #60a5fa;
+  border: 2px solid rgba(96, 165, 250, 0.85);
+  box-shadow: inset 0 0 18px rgba(59, 130, 246, 0.16);
   pointer-events: none;
+  transition: border-color 0.18s ease, box-shadow 0.18s ease;
 }
 
-/* ── 2. 顶部单行状态条：纯浅蓝底 + 白字 ─────────────────────── */
+.fullscreen-control-window__frame--paused {
+  border-color: rgba(245, 158, 11, 0.9);
+  box-shadow: inset 0 0 20px rgba(245, 158, 11, 0.18);
+}
+
+.fullscreen-control-window__frame--alert {
+  border-color: rgba(239, 68, 68, 0.92);
+  box-shadow: inset 0 0 22px rgba(239, 68, 68, 0.22);
+}
+
+/* ── 2. 兼容单测及无独立控制条时的顶部单行展示条 ───────────────── */
 
 .fullscreen-control-window__banner {
   margin-top: 20px;
@@ -56,7 +72,6 @@ body.overlay-window {
   line-height: 1.3;
   white-space: nowrap;
   pointer-events: none;
-  animation: bannerSlideDown 0.3s cubic-bezier(0.16, 1, 0.3, 1) forwards;
 }
 
 .fullscreen-control-window__hint {
@@ -65,10 +80,16 @@ body.overlay-window {
   font-weight: 500;
 }
 
+@media (prefers-reduced-motion: no-preference) {
+  .fullscreen-control-window__banner {
+    animation: bannerSlideDown 0.26s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  }
+}
+
 @keyframes bannerSlideDown {
   from {
     opacity: 0;
-    transform: translateY(-16px);
+    transform: translateY(-14px);
   }
   to {
     opacity: 1;
@@ -76,7 +97,7 @@ body.overlay-window {
   }
 }
 
-/* ── 3. 八千代光标：箭头尖端对准真实光标位置 ─────────────────── */
+/* ── 3. 八千代光标与点击涟漪 ───────────────────────────────────── */
 
 .fullscreen-control-window__cursor {
   position: absolute;
@@ -84,11 +105,9 @@ body.overlay-window {
   left: 0;
   width: 18px;
   height: 24px;
-  /* 箭头尖端在 SVG 的 (1, 1) */
   margin: -1px 0 0 -1px;
   pointer-events: none;
-  /* 由组件写入 translate(x, y)；轻微过渡让跳转的点击位置也能看出移动轨迹 */
-  transition: transform 0.08s linear;
+  transition: transform 0.06s linear;
   will-change: transform;
   filter: drop-shadow(0 1px 2px rgba(0, 0, 0, 0.35));
 }
@@ -99,4 +118,213 @@ body.overlay-window {
   stroke: #ffffff;
   stroke-width: 1.5;
   stroke-linejoin: round;
+}
+
+.fullscreen-control-window__ripple {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 28px;
+  height: 28px;
+  margin: -14px 0 0 -14px;
+  border-radius: 9999px;
+  border: 2px solid #60a5fa;
+  pointer-events: none;
+  opacity: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .fullscreen-control-window__ripple {
+    animation: cursorRipple 0.44s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  }
+}
+
+@keyframes cursorRipple {
+  0% {
+    opacity: 0.9;
+    transform: scale(0.35);
+  }
+  100% {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+/* ── 4. 独立悬浮 HUD 控制条（严格可点击，仅包裹胶囊本身） ─────── */
+
+.control-hud-root {
+  width: 100vw;
+  height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  box-sizing: border-box;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+}
+
+.control-hud-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  max-width: 620px;
+  min-height: 40px;
+  padding: 5px 8px 5px 10px;
+  box-sizing: border-box;
+  border-radius: 9999px;
+  background: rgba(15, 23, 42, 0.9);
+  border: 1px solid rgba(96, 165, 250, 0.55);
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.32);
+  color: #f8fafc;
+  backdrop-filter: blur(12px);
+}
+
+.control-hud-pill--paused {
+  border-color: rgba(245, 158, 11, 0.78);
+}
+
+.control-hud-pill--alert {
+  border-color: rgba(239, 68, 68, 0.85);
+}
+
+.control-hud__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 3px 9px;
+  border-radius: 9999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+}
+
+.control-hud__badge--running {
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+.control-hud__badge--paused {
+  background: rgba(245, 158, 11, 0.22);
+  color: #fcd34d;
+}
+
+.control-hud__badge--alert {
+  background: rgba(239, 68, 68, 0.25);
+  color: #fca5a5;
+}
+
+.control-hud__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .control-hud__badge--running .control-hud__dot {
+    animation: hudDotPulse 1.6s ease-in-out infinite;
+  }
+}
+
+@keyframes hudDotPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.8);
+  }
+}
+
+.control-hud__summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: #f1f5f9;
+}
+
+.control-hud__controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.control-hud__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  height: 28px;
+  padding: 0 11px;
+  border-radius: 9999px;
+  border: 1px solid transparent;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: opacity 0.15s ease, transform 0.12s ease, background-color 0.15s ease;
+}
+
+.control-hud__btn:focus-visible {
+  outline: 2px solid #93c5fd;
+  outline-offset: 2px;
+}
+
+.control-hud__btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.control-hud__btn--mode {
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.35);
+  color: #e2e8f0;
+}
+
+.control-hud__btn--mode.is-active {
+  background: rgba(59, 130, 246, 0.25);
+  border-color: rgba(96, 165, 250, 0.7);
+  color: #bfdbfe;
+}
+
+.control-hud__btn--resume {
+  background: #22c55e;
+  color: #052e16;
+}
+
+.control-hud__btn--abort {
+  background: rgba(248, 250, 252, 0.14);
+  border-color: rgba(248, 250, 252, 0.28);
+  color: #f8fafc;
+}
+
+.control-hud__btn--stop {
+  background: #ef4444;
+  color: #ffffff;
+}
+
+.control-hud__btn--stop:hover:not(:disabled) {
+  background: #dc2626;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fullscreen-control-window__banner,
+  .fullscreen-control-window__ripple,
+  .control-hud__dot {
+    animation: none;
+  }
+  .fullscreen-control-window__cursor,
+  .fullscreen-control-window__frame,
+  .control-hud__btn {
+    transition: none;
+  }
 }
