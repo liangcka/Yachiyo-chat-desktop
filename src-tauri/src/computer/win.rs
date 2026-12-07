@@ -1,47 +1,93 @@
-//! Win32 执行层：SendInput 注入键鼠、EnumWindows 枚举窗口、ShellExecute 启动应用、GDI 截取桌面。
-//! 坐标统一为物理像素（应用进程按显示器 DPI 感知运行，与 SetCursorPos/GetWindowRect 口径一致）。
+//! Win32 执行层：
+//! - 强制 Per-Monitor V2 DPI Awareness 与多屏显示器枚举；
+//! - 基于 `CaptureMapping` / `VirtualScreenBounds` 的 `MOUSEEVENTF_VIRTUALDESK` 绝对输入；
+//! - Z 序穿透自窗口隔离校验（`is_own_window` & `ensure_point_not_self`）；
+//! - `look` 集成 UIA+SoM（500ms 硬超时静默降级为纯视觉）；
+//! - 剪贴板快照备份 → `CF_UNICODETEXT` → `Ctrl+V`/`Shift+Insert` → 序列号校验无损还原的安全 `type_text`。
 
 use super::input::{plan_text, Key, TypeUnit};
-use super::vision::{self, CaptureMapping};
-use super::{bmp, hold_input_guard, Action, AppMode, MouseButton, OVERLAY_WINDOW_TITLE};
+use super::uia::{self, SomCollectionOutcome, SomCollectRequest};
+use super::vision::{
+    self, CaptureMapping, CaptureSnapshot, DisplayMonitorInfo, ScreenRect, VirtualScreenBounds,
+};
+use super::{
+    bmp, hold_input_guard, Action, AppMode, MouseButton, ResolvedPoint, ScrollDirection, TypeMode,
+    OVERLAY_WINDOW_TITLE,
+};
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::collections::HashSet;
-use std::time::{Duration, Instant};
+use std::sync::Once;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use windows_sys::core::BOOL;
-use windows_sys::Win32::Foundation::{CloseHandle, HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{CloseHandle, GlobalFree, HANDLE, HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits, ReleaseDC,
-    SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, SRCCOPY,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplayMonitors, GetDC, GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CAPTUREBLT, DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFO, SRCCOPY,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
+    GetClipboardFormatNameW, GetClipboardSequenceNumber, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
+};
+use windows_sys::Win32::System::Ole::{
+    CF_DIB, CF_DIBV5, CF_HDROP, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
+use windows_sys::Win32::UI::HiDpi::{
+    GetDpiForMonitor, SetProcessDpiAwareness, SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI, PROCESS_PER_MONITOR_DPI_AWARE,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
-    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
-    MOUSE_EVENT_FLAGS, VK_ESCAPE,
+    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, MOUSE_EVENT_FLAGS,
+    VK_CONTROL, VK_ESCAPE, VK_INSERT, VK_SHIFT,
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, EnumWindows, GetAncestor, GetCursorPos, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SetCursorPos,
-    SetForegroundWindow, SetSystemCursor, ShowWindow, SystemParametersInfoW, WindowFromPoint, GA_ROOT, OCR_APPSTARTING,
-    OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE,
-    OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_RESTORE, SW_SHOWNORMAL, SYSTEM_CURSOR_ID, WM_CLOSE,
+    CreateCursor, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    GetSystemMetrics, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow, SetSystemCursor, ShowWindow,
+    SystemParametersInfoW, WindowFromPoint, GA_ROOT, MONITORINFOF_PRIMARY, OCR_APPSTARTING,
+    OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS,
+    OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_SETCURSORS, SW_RESTORE,
+    SW_SHOWNORMAL, SYSTEM_CURSOR_ID, WHEEL_DELTA, WM_CLOSE,
 };
 
 const MAX_LISTED_WINDOWS: usize = 40;
+const MAX_SCREEN_UIA_WINDOWS: usize = 6;
 /// 启动应用后等待新窗口出现的上限；多数应用 1—3 秒内出窗，慢的启动器也足够
 const LAUNCH_WAIT: Duration = Duration::from_secs(10);
 const LAUNCH_POLL: Duration = Duration::from_millis(200);
 /// 新窗口出现后再等一小会儿，让它完成首帧绘制与控件树构建，inspect 才读得到元素
 const LAUNCH_SETTLE: Duration = Duration::from_millis(400);
+
+const CLIPBOARD_OPEN_RETRIES: usize = 10;
+const CLIPBOARD_OPEN_RETRY_INTERVAL: Duration = Duration::from_millis(15);
+const CLIPBOARD_RESTORE_DELAY: Duration = Duration::from_millis(160);
+const DRAG_INTERPOLATION_STEPS: i32 = 10;
+
+static DPI_AWARE_ONCE: Once = Once::new();
+
+/// 确保进程以 Per-Monitor V2 DPI Awareness 运行，使虚拟桌面、窗口矩形与光标位置均以物理像素对齐
+pub fn ensure_per_monitor_dpi_aware() {
+    DPI_AWARE_ONCE.call_once(|| unsafe {
+        if SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) == 0 {
+            let _ = SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE);
+        }
+    });
+}
 
 /// 需要替换为空白的标准系统光标（箭头、文本、手形、等待、缩放等），覆盖鼠标可能显示的全部形态
 const SYSTEM_CURSORS: [SYSTEM_CURSOR_ID; 13] = [
@@ -93,28 +139,21 @@ pub fn escape_key_down() -> bool {
 }
 
 pub fn perform(action: Action) -> Result<String, String> {
+    ensure_per_monitor_dpi_aware();
     match action {
         Action::App { name, mode } => app(&name, mode),
-        Action::Click { point, button, clicks } => click(point, button, clicks),
-        Action::Type { text } => type_text(&text),
+        Action::Click { target, button, clicks } => click(target, button, clicks),
+        Action::Move { target } => move_cursor(target),
+        Action::Scroll { target, direction, amount } => scroll(target, direction, amount),
+        Action::Drag { from, to, button } => drag(from, to, button),
+        Action::Type { target, text, mode } => type_text(target, &text, mode),
         Action::Shortcut { label, keys } => shortcut(&label, &keys),
+        Action::Wait { .. } => Ok("等待完成".to_string()),
         Action::Screenshot => screenshot(),
         Action::Look { window } => look(window),
         Action::Snapshot => Ok(snapshot()),
         Action::Inspect { query } => inspect(query.as_deref()),
     }
-}
-
-/// 枚举前台窗口的可点击元素；前台是八千代自身时拒绝
-fn inspect(query: Option<&str>) -> Result<String, String> {
-    let hwnd = unsafe { GetForegroundWindow() };
-    if hwnd.is_null() {
-        return Err("当前没有前台窗口，请先用 app 启动或切换到目标应用".to_string());
-    }
-    if is_own_window(hwnd) {
-        return Err("当前前台窗口是月见八千代自身，请先用 app（launch 或 focus）切换到目标应用再 inspect".to_string());
-    }
-    super::uia::inspect(hwnd as isize, &window_title(hwnd), query)
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -133,6 +172,12 @@ struct WindowInfo {
 fn window_title(hwnd: HWND) -> String {
     let mut buf = [0u16; 512];
     let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
+    String::from_utf16_lossy(&buf[..len.max(0) as usize])
+}
+
+fn window_class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 256];
+    let len = unsafe { GetClassNameW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
     String::from_utf16_lossy(&buf[..len.max(0) as usize])
 }
 
@@ -166,13 +211,20 @@ unsafe extern "system" fn collect_window(hwnd: HWND, lparam: LPARAM) -> BOOL {
     1
 }
 
-/// 可见且有标题的顶层窗口，按 Z 序（前台在前）；排除遮罩与桌面本身
-fn list_windows() -> Vec<WindowInfo> {
+/// 枚举全部可见顶层窗口（按 Z 序）
+fn enum_visible_top_hwnds() -> Vec<HWND> {
     let mut handles: Vec<HWND> = Vec::new();
     unsafe { EnumWindows(Some(collect_window), &mut handles as *mut Vec<HWND> as LPARAM) };
     handles
         .into_iter()
         .filter(|&hwnd| unsafe { IsWindowVisible(hwnd) } != 0)
+        .collect()
+}
+
+/// 可见且有标题的顶层窗口，按 Z 序（前台在前）；排除遮罩与桌面本身
+fn list_windows() -> Vec<WindowInfo> {
+    enum_visible_top_hwnds()
+        .into_iter()
         .filter_map(|hwnd| {
             let title = window_title(hwnd);
             if title.trim().is_empty() || title == OVERLAY_WINDOW_TITLE || title == "Program Manager" {
@@ -193,6 +245,36 @@ fn list_windows() -> Vec<WindowInfo> {
         .collect()
 }
 
+/// 收集本进程所有可见且非遮罩窗口的句柄与物理矩形（包含无标题浮窗，防止漏防）
+fn own_visible_windows() -> (u32, Vec<isize>, Vec<ScreenRect>) {
+    let own_pid = unsafe { GetCurrentProcessId() };
+    let mut hwnds = Vec::new();
+    let mut rects = Vec::new();
+    for hwnd in enum_visible_top_hwnds() {
+        if window_pid(hwnd) != own_pid {
+            continue;
+        }
+        let title = window_title(hwnd);
+        hwnds.push(hwnd as isize);
+        if title == OVERLAY_WINDOW_TITLE || unsafe { IsIconic(hwnd) } != 0 {
+            continue;
+        }
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+            let sr = ScreenRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            if sr.is_valid() {
+                rects.push(sr);
+            }
+        }
+    }
+    (own_pid, hwnds, rects)
+}
+
 /// 先按可执行文件名（忽略 .exe 与大小写）精确匹配，再按标题包含匹配；不匹配八千代自身窗口
 fn find_window(query: &str) -> Option<WindowInfo> {
     let needle = query.trim().to_lowercase();
@@ -207,8 +289,22 @@ fn find_window(query: &str) -> Option<WindowInfo> {
     Some(windows.swap_remove(index))
 }
 
-fn is_own_window(hwnd: HWND) -> bool {
-    !hwnd.is_null() && window_pid(hwnd) == unsafe { GetCurrentProcessId() } && window_title(hwnd) != OVERLAY_WINDOW_TITLE
+pub fn is_own_window(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+    let target = if root.is_null() { hwnd } else { root };
+    window_pid(target) == unsafe { GetCurrentProcessId() } && window_title(target) != OVERLAY_WINDOW_TITLE
+}
+
+/// 校验之前截屏绑定的目标窗口句柄是否仍存在、非最小化且非本应用自身
+pub fn is_window_active_target(hwnd_raw: isize) -> bool {
+    if hwnd_raw == 0 {
+        return false;
+    }
+    let hwnd = hwnd_raw as HWND;
+    unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 && !is_own_window(hwnd) }
 }
 
 /// 键盘输入发往前台窗口；前台是八千代自身时拒绝，避免模型改写自己的输入框或设置
@@ -219,13 +315,120 @@ fn ensure_foreground_not_self() -> Result<(), String> {
     Ok(())
 }
 
-/// 点击落在八千代自身窗口时拒绝，避免模型点击批准按钮或切换执行模式
-fn ensure_point_not_self(x: i32, y: i32) -> Result<(), String> {
-    let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-    if is_own_window(root) {
+/// 点击/悬停/拖拽落在八千代自身窗口时拒绝（结合 WindowFromPoint 与 Z 序最顶层穿透检查），
+/// 即使 `control_overlay` 遮罩处于前景或遇到无标题浮层也绝不误点自身界面
+pub fn ensure_point_not_self(x: i32, y: i32) -> Result<(), String> {
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if is_own_window(hit) {
         return Err(format!("坐标 ({}, {}) 位于月见八千代自身窗口上，桌面控制不能操作八千代界面", x, y));
     }
+    let own_pid = unsafe { GetCurrentProcessId() };
+    for hwnd in enum_visible_top_hwnds() {
+        if unsafe { IsIconic(hwnd) } != 0 {
+            continue;
+        }
+        let title = window_title(hwnd);
+        if title == OVERLAY_WINDOW_TITLE {
+            continue;
+        }
+        let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        if unsafe { GetWindowRect(hwnd, &mut rect) } == 0 {
+            continue;
+        }
+        let sr = ScreenRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        };
+        if sr.contains(x, y) {
+            if window_pid(hwnd) == own_pid {
+                return Err(format!("坐标 ({}, {}) 被月见八千代自身窗口覆盖，桌面控制不能操作八千代界面", x, y));
+            }
+            // 第一个覆盖该点的非遮罩可见顶层窗口已是外部窗口，停止检查更下层窗口
+            break;
+        }
+    }
     Ok(())
+}
+
+unsafe extern "system" fn collect_monitor(
+    hmonitor: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<DisplayMonitorInfo>);
+    let mut info: MONITORINFO = std::mem::zeroed();
+    info.cbSize = size_of::<MONITORINFO>() as u32;
+    if GetMonitorInfoW(hmonitor, &mut info) != 0 {
+        let mut dpi_x = vision::STANDARD_DPI;
+        let mut dpi_y = vision::STANDARD_DPI;
+        if GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
+            dpi_x = vision::STANDARD_DPI;
+            dpi_y = vision::STANDARD_DPI;
+        }
+        let r = info.rcMonitor;
+        list.push(DisplayMonitorInfo {
+            left: r.left,
+            top: r.top,
+            width: (r.right - r.left).max(1),
+            height: (r.bottom - r.top).max(1),
+            dpi_x: dpi_x.max(72),
+            dpi_y: dpi_y.max(72),
+            is_primary: (info.dwFlags & MONITORINFOF_PRIMARY) != 0,
+        });
+    }
+    1
+}
+
+pub fn enumerate_monitors() -> Vec<DisplayMonitorInfo> {
+    ensure_per_monitor_dpi_aware();
+    let mut monitors = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            null_mut(),
+            null(),
+            Some(collect_monitor),
+            &mut monitors as *mut Vec<DisplayMonitorInfo> as LPARAM,
+        );
+    }
+    monitors
+}
+
+pub fn virtual_screen() -> VirtualScreenBounds {
+    ensure_per_monitor_dpi_aware();
+    unsafe {
+        VirtualScreenBounds {
+            left: GetSystemMetrics(SM_XVIRTUALSCREEN),
+            top: GetSystemMetrics(SM_YVIRTUALSCREEN),
+            width: GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+            height: GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+        }
+    }
+}
+
+fn cursor_position() -> (i32, i32) {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe { GetCursorPos(&mut point) };
+    (point.x, point.y)
+}
+
+fn validate_and_guard_point(x: i32, y: i32) -> Result<(i32, i32), String> {
+    let screen = virtual_screen();
+    if !screen.contains(x, y) {
+        return Err(format!(
+            "坐标 ({}, {}) 超出屏幕范围 ({}, {}) - ({}, {})",
+            x,
+            y,
+            screen.left,
+            screen.top,
+            screen.left + screen.width - 1,
+            screen.top + screen.height - 1
+        ));
+    }
+    ensure_point_not_self(x, y)?;
+    Ok((x, y))
 }
 
 fn send(inputs: &[INPUT]) -> Result<(), String> {
@@ -242,7 +445,15 @@ fn send(inputs: &[INPUT]) -> Result<(), String> {
 fn keyboard_input(vk: u16, scan: u16, flags: KEYBD_EVENT_FLAGS) -> INPUT {
     INPUT {
         r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: vk, wScan: scan, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
     }
 }
 
@@ -255,24 +466,18 @@ fn key_input(key: Key, up: bool) -> INPUT {
 }
 
 fn mouse_input(flags: MOUSE_EVENT_FLAGS) -> INPUT {
-    INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 } },
-    }
+    mouse_input_data(flags, 0)
 }
 
-/// 绝对坐标移动：坐标按虚拟桌面归一化到 0..=65535
-fn mouse_move_absolute(x: i32, y: i32) -> INPUT {
-    let screen = virtual_screen();
-    let normalize = |value: i32, origin: i32, size: i32| ((value - origin) as i64 * 65535 / (size - 1).max(1) as i64) as i32;
+fn mouse_input_data(flags: MOUSE_EVENT_FLAGS, mouse_data: u32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
             mi: MOUSEINPUT {
-                dx: normalize(x, screen.left, screen.width),
-                dy: normalize(y, screen.top, screen.height),
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                dx: 0,
+                dy: 0,
+                mouseData: mouse_data,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: 0,
             },
@@ -280,68 +485,85 @@ fn mouse_move_absolute(x: i32, y: i32) -> INPUT {
     }
 }
 
-struct VirtualScreen {
-    left: i32,
-    top: i32,
-    width: i32,
-    height: i32,
+/// 三层绝对坐标移动：物理坐标 `(x, y)` → `MOUSEEVENTF_VIRTUALDESK` (0..=65535)
+fn mouse_move_absolute(x: i32, y: i32) -> Result<INPUT, String> {
+    let screen = virtual_screen();
+    let (dx, dy) = screen.to_virtual_desk(x, y)?;
+    Ok(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx,
+                dy,
+                mouseData: 0,
+                dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    })
 }
 
-fn virtual_screen() -> VirtualScreen {
-    unsafe {
-        VirtualScreen {
-            left: GetSystemMetrics(SM_XVIRTUALSCREEN),
-            top: GetSystemMetrics(SM_YVIRTUALSCREEN),
-            width: GetSystemMetrics(SM_CXVIRTUALSCREEN),
-            height: GetSystemMetrics(SM_CYVIRTUALSCREEN),
-        }
+fn move_pointer_to(x: i32, y: i32) -> Result<(), String> {
+    let abs_move = mouse_move_absolute(x, y)?;
+    if unsafe { SetCursorPos(x, y) } == 0 {
+        return Err(format!("无法把光标移动到 ({}, {})", x, y));
     }
+    // 游戏/部分自绘框依赖原始输入事件，补发一次虚拟桌面绝对移动
+    send(&[abs_move])
 }
 
-fn cursor_position() -> (i32, i32) {
-    let mut point = POINT { x: 0, y: 0 };
-    unsafe { GetCursorPos(&mut point) };
-    (point.x, point.y)
+/// 枚举前台窗口的可点击元素；前台是八千代自身时拒绝
+fn inspect(query: Option<&str>) -> Result<String, String> {
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.is_null() {
+        return Err("当前没有前台窗口，请先用 app 启动或切换到目标应用".to_string());
+    }
+    if is_own_window(hwnd) {
+        return Err("当前前台窗口是月见八千代自身，请先用 app（launch 或 focus）切换到目标应用再 inspect".to_string());
+    }
+    let (own_pid, own_hwnds, own_rects) = own_visible_windows();
+    let vs_rect = virtual_screen().as_rect();
+    uia::inspect(
+        hwnd as isize,
+        &window_title(hwnd),
+        query,
+        vs_rect,
+        own_pid,
+        own_hwnds,
+        own_rects,
+    )
 }
 
-fn click(point: Option<(i32, i32)>, button: MouseButton, clicks: u32) -> Result<String, String> {
-    let (x, y) = match point {
-        Some((x, y)) => {
-            let screen = virtual_screen();
-            if x < screen.left || y < screen.top || x >= screen.left + screen.width || y >= screen.top + screen.height {
-                return Err(format!(
-                    "坐标 ({}, {}) 超出屏幕范围 ({}, {}) - ({}, {})",
-                    x,
-                    y,
-                    screen.left,
-                    screen.top,
-                    screen.left + screen.width - 1,
-                    screen.top + screen.height - 1
-                ));
-            }
-            (x, y)
-        }
-        None => cursor_position(),
-    };
-    ensure_point_not_self(x, y)?;
-    // 点击前先识别目标元素，作为"点中了什么"的实时反馈
-    let target = super::uia::describe_point(x, y);
-    let (down, up, label) = match button {
+fn button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, &'static str) {
+    match button {
         MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, "左键"),
         MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, "右键"),
         MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, "中键"),
-    };
-    hold_input_guard(Duration::from_millis(400 + 120 * clicks as u64));
-    if point.is_some() {
-        if unsafe { SetCursorPos(x, y) } == 0 {
-            return Err(format!("无法把光标移动到 ({}, {})", x, y));
+    }
+}
+
+fn click(target: Option<ResolvedPoint>, button: MouseButton, clicks: u32) -> Result<String, String> {
+    let ((x, y), element_hint) = match &target {
+        Some(t) => {
+            let pt = validate_and_guard_point(t.x, t.y)?;
+            (pt, t.element_label.clone())
         }
-        // 游戏多读原始输入，SetCursorPos 不产生原始输入事件，游戏内光标不会跟着动；再经 SendInput 补一次绝对移动
-        send(&[mouse_move_absolute(x, y)])?;
+        None => {
+            let (cx, cy) = cursor_position();
+            ensure_point_not_self(cx, cy)?;
+            ((cx, cy), None)
+        }
+    };
+    // 点击前先识别目标元素，作为"点中了什么"的实时反馈
+    let feedback = element_hint.or_else(|| uia::describe_point(x, y));
+    let (down, up, label) = button_flags(button);
+    hold_input_guard(Duration::from_millis(400 + 120 * clicks as u64));
+    if target.is_some() {
+        move_pointer_to(x, y)?;
     }
     // 留出悬停时间，部分界面要先收到 mousemove 才会响应点击
     std::thread::sleep(Duration::from_millis(40));
-    // 按下与抬起分开送达：同一批注入会落在同一帧里，按帧轮询输入状态的游戏两者都看不到
     for index in 0..clicks {
         send(&[mouse_input(down)])?;
         std::thread::sleep(Duration::from_millis(50));
@@ -355,17 +577,348 @@ fn click(point: Option<(i32, i32)>, button: MouseButton, clicks: u32) -> Result<
         2 => "双击",
         _ => "三击",
     };
-    match target {
-        Some(target) => Ok(format!("已在 ({}, {}) {}{} → {}", x, y, label, times, target)),
+    match feedback {
+        Some(target_desc) => Ok(format!("已在 ({}, {}) {}{} → {}", x, y, label, times, target_desc)),
         None => Ok(format!("已在 ({}, {}) {}{}", x, y, label, times)),
     }
 }
 
-fn type_text(text: &str) -> Result<String, String> {
-    ensure_foreground_not_self()?;
+fn move_cursor(target: ResolvedPoint) -> Result<String, String> {
+    let (x, y) = validate_and_guard_point(target.x, target.y)?;
+    hold_input_guard(Duration::from_millis(300));
+    move_pointer_to(x, y)?;
+    let desc = target.element_label.or_else(|| uia::describe_point(x, y));
+    match desc {
+        Some(d) => Ok(format!("已将光标移动到 ({}, {}) → {}", x, y, d)),
+        None => Ok(format!("已将光标移动到 ({}, {})", x, y)),
+    }
+}
+
+fn scroll(target: Option<ResolvedPoint>, direction: ScrollDirection, amount: u32) -> Result<String, String> {
+    let (x, y) = match &target {
+        Some(t) => validate_and_guard_point(t.x, t.y)?,
+        None => {
+            let (cx, cy) = cursor_position();
+            ensure_point_not_self(cx, cy)?;
+            (cx, cy)
+        }
+    };
+    hold_input_guard(Duration::from_millis(350));
+    if target.is_some() {
+        move_pointer_to(x, y)?;
+        std::thread::sleep(Duration::from_millis(30));
+    }
+
+    let delta = WHEEL_DELTA as i32;
+    let (flag, step_delta, dir_label) = match direction {
+        ScrollDirection::Up => (MOUSEEVENTF_WHEEL, delta, "向上"),
+        ScrollDirection::Down => (MOUSEEVENTF_WHEEL, -delta, "向下"),
+        ScrollDirection::Right => (MOUSEEVENTF_HWHEEL, delta, "向右"),
+        ScrollDirection::Left => (MOUSEEVENTF_HWHEEL, -delta, "向左"),
+    };
+    for _ in 0..amount {
+        send(&[mouse_input_data(flag, step_delta as u32)])?;
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    Ok(format!("已在 ({}, {}) {}滚动 {} 格", x, y, dir_label, amount))
+}
+
+fn drag(from: ResolvedPoint, to: ResolvedPoint, button: MouseButton) -> Result<String, String> {
+    let (sx, sy) = validate_and_guard_point(from.x, from.y)?;
+    let (ex, ey) = validate_and_guard_point(to.x, to.y)?;
+    let (down, up, label) = button_flags(button);
+
+    hold_input_guard(Duration::from_millis(800));
+    move_pointer_to(sx, sy)?;
+    std::thread::sleep(Duration::from_millis(40));
+    send(&[mouse_input(down)])?;
+    std::thread::sleep(Duration::from_millis(40));
+
+    for step in 1..=DRAG_INTERPOLATION_STEPS {
+        let ix = sx + ((ex - sx) * step) / DRAG_INTERPOLATION_STEPS;
+        let iy = sy + ((ey - sy) * step) / DRAG_INTERPOLATION_STEPS;
+        // 若中间路径经过自身窗口则停发但仍完成安全释放，避免卡住鼠标按键
+        if ensure_point_not_self(ix, iy).is_ok() {
+            let _ = move_pointer_to(ix, iy);
+        }
+        std::thread::sleep(Duration::from_millis(18));
+    }
+
+    move_pointer_to(ex, ey)?;
+    std::thread::sleep(Duration::from_millis(30));
+    send(&[mouse_input(up)])?;
+    Ok(format!("已用{}从 ({}, {}) 拖拽到 ({}, {})", label, sx, sy, ex, ey))
+}
+
+// ============================================================================
+// 安全文本输入（IME 免疫剪贴板快照/粘贴/无损还原 + 逐键兜底）
+// ============================================================================
+
+/// 剪贴板二进制格式快照条目：`(Win32 格式 ID, HGLOBAL 原始字节)`
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClipboardSnapshot {
+    pub entries: Vec<(u32, Vec<u8>)>,
+}
+
+pub trait ClipboardBackend {
+    fn sequence_number(&self) -> u32;
+    fn open_with_retry(&self) -> Result<(), String>;
+    fn close(&self);
+    fn read_snapshot(&self) -> ClipboardSnapshot;
+    fn write_unicode_text(&self, utf16_nul: &[u16]) -> Result<(), String>;
+    fn restore_snapshot(&self, snapshot: &ClipboardSnapshot) -> Result<(), String>;
+    fn send_paste_shortcut(&self, use_shift_insert: bool) -> Result<(), String>;
+    fn sleep(&self, dur: Duration);
+}
+
+/// 将独立 `\n` 规范化为 Windows 标准 `\r\n`（保留原有 `\r\n`），提高原生 Edit 与现代控件兼容性
+pub fn normalize_clipboard_newlines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_cr = false;
+    for ch in text.chars() {
+        match ch {
+            '\r' => {
+                out.push('\r');
+                prev_cr = true;
+            }
+            '\n' => {
+                if !prev_cr {
+                    out.push('\r');
+                }
+                out.push('\n');
+                prev_cr = false;
+            }
+            other => {
+                prev_cr = false;
+                out.push(other);
+            }
+        }
+    }
+    out
+}
+
+/// 编码为以 `0u16` 结尾的 UTF-16 序列（过滤内部意外 NUL 以防提前截断）
+pub fn encode_utf16_nul(text: &str) -> Vec<u16> {
+    let mut units: Vec<u16> = text.encode_utf16().filter(|&u| u != 0).collect();
+    units.push(0);
+    units
+}
+
+fn is_safe_hglobal_format(fmt: u32, format_name: Option<&str>) -> bool {
+    if fmt == u32::from(CF_UNICODETEXT)
+        || fmt == u32::from(CF_TEXT)
+        || fmt == u32::from(CF_OEMTEXT)
+        || fmt == u32::from(CF_LOCALE)
+        || fmt == u32::from(CF_DIB)
+        || fmt == u32::from(CF_DIBV5)
+        || fmt == u32::from(CF_HDROP)
+    {
+        return true;
+    }
+    matches!(
+        format_name,
+        Some("HTML Format" | "Rich Text Format" | "text/html")
+    )
+}
+
+struct Win32ClipboardBackend;
+
+impl Win32ClipboardBackend {
+    fn format_name(fmt: u32) -> Option<String> {
+        if fmt < 0xC000 {
+            return None;
+        }
+        let mut buf = [0u16; 128];
+        let len = unsafe { GetClipboardFormatNameW(fmt, buf.as_mut_ptr(), buf.len() as i32) };
+        (len > 0).then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    unsafe fn write_hglobal_bytes(fmt: u32, bytes: &[u8]) -> Result<(), String> {
+        let len = bytes.len().max(1);
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, len);
+        if hmem.is_null() {
+            return Err("分配剪贴板全局内存失败".to_string());
+        }
+        let ptr = GlobalLock(hmem) as *mut u8;
+        if ptr.is_null() {
+            GlobalFree(hmem);
+            return Err("锁定剪贴板内存失败".to_string());
+        }
+        if !bytes.is_empty() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
+        } else {
+            *ptr = 0;
+        }
+        GlobalUnlock(hmem);
+        // SetClipboardData 成功后所有权移交给系统剪贴板，绝不再次 GlobalFree
+        if SetClipboardData(fmt, hmem as HANDLE).is_null() {
+            GlobalFree(hmem);
+            return Err(format!("写入剪贴板格式 {} 失败", fmt));
+        }
+        Ok(())
+    }
+}
+
+impl ClipboardBackend for Win32ClipboardBackend {
+    fn sequence_number(&self) -> u32 {
+        unsafe { GetClipboardSequenceNumber() }
+    }
+
+    fn open_with_retry(&self) -> Result<(), String> {
+        for attempt in 0..CLIPBOARD_OPEN_RETRIES {
+            if unsafe { OpenClipboard(null_mut()) } != 0 {
+                return Ok(());
+            }
+            if attempt + 1 < CLIPBOARD_OPEN_RETRIES {
+                std::thread::sleep(CLIPBOARD_OPEN_RETRY_INTERVAL);
+            }
+        }
+        Err("剪贴板正被其他程序占用，多次重试打开失败".to_string())
+    }
+
+    fn close(&self) {
+        unsafe { CloseClipboard() };
+    }
+
+    fn read_snapshot(&self) -> ClipboardSnapshot {
+        let mut entries = Vec::new();
+        unsafe {
+            let mut fmt = EnumClipboardFormats(0);
+            while fmt != 0 {
+                let name = Self::format_name(fmt);
+                if is_safe_hglobal_format(fmt, name.as_deref()) {
+                    let handle = GetClipboardData(fmt);
+                    if !handle.is_null() {
+                        let size = GlobalSize(handle);
+                        if size > 0 && size <= 32 * 1024 * 1024 {
+                            let ptr = GlobalLock(handle) as *const u8;
+                            if !ptr.is_null() {
+                                let bytes = std::slice::from_raw_parts(ptr, size).to_vec();
+                                GlobalUnlock(handle);
+                                entries.push((fmt, bytes));
+                            }
+                        }
+                    }
+                }
+                fmt = EnumClipboardFormats(fmt);
+            }
+        }
+        ClipboardSnapshot { entries }
+    }
+
+    fn write_unicode_text(&self, utf16_nul: &[u16]) -> Result<(), String> {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return Err("清空剪贴板失败".to_string());
+            }
+            let bytes = std::slice::from_raw_parts(
+                utf16_nul.as_ptr() as *const u8,
+                std::mem::size_of_val(utf16_nul),
+            );
+            Self::write_hglobal_bytes(u32::from(CF_UNICODETEXT), bytes)
+        }
+    }
+
+    fn restore_snapshot(&self, snapshot: &ClipboardSnapshot) -> Result<(), String> {
+        unsafe {
+            if EmptyClipboard() == 0 {
+                return Err("还原前清空剪贴板失败".to_string());
+            }
+            for (fmt, bytes) in &snapshot.entries {
+                let _ = Self::write_hglobal_bytes(*fmt, bytes);
+            }
+            Ok(())
+        }
+    }
+
+    fn send_paste_shortcut(&self, use_shift_insert: bool) -> Result<(), String> {
+        let keys = if use_shift_insert {
+            [
+                Key { vk: VK_SHIFT, extended: false },
+                Key { vk: VK_INSERT, extended: true },
+            ]
+        } else {
+            [
+                Key { vk: VK_CONTROL, extended: false },
+                Key { vk: b'V' as u16, extended: false },
+            ]
+        };
+        hold_input_guard(Duration::from_millis(450));
+        let inputs = [
+            key_input(keys[0], false),
+            key_input(keys[1], false),
+            key_input(keys[1], true),
+            key_input(keys[0], true),
+        ];
+        send(&inputs)
+    }
+
+    fn sleep(&self, dur: Duration) {
+        std::thread::sleep(dur);
+    }
+}
+
+/// 核心剪贴板粘贴与无损还原状态机：可脱离真实剪贴板进行完备单测
+pub fn paste_text_with_backend(
+    backend: &dyn ClipboardBackend,
+    text: &str,
+    use_shift_insert: bool,
+) -> Result<(), String> {
+    let normalized = normalize_clipboard_newlines(text);
+    let utf16 = encode_utf16_nul(&normalized);
+
+    backend.open_with_retry()?;
+    let snapshot = backend.read_snapshot();
+    let write_res = backend.write_unicode_text(&utf16);
+    let seq_after_write = backend.sequence_number();
+    backend.close();
+    write_res?;
+
+    let send_res = backend.send_paste_shortcut(use_shift_insert);
+    if send_res.is_ok() {
+        backend.sleep(CLIPBOARD_RESTORE_DELAY);
+    }
+
+    // 仅当期间没有新剪贴板写入时才执行还原，防止覆盖用户自己新复制的内容
+    if backend.sequence_number() == seq_after_write && backend.open_with_retry().is_ok() {
+        let _ = backend.restore_snapshot(&snapshot);
+        backend.close();
+    }
+
+    send_res
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TypeStrategy {
+    ClipboardPaste { use_shift_insert: bool },
+    Keystrokes,
+}
+
+pub fn choose_type_strategy(
+    mode: TypeMode,
+    is_password_target: bool,
+    foreground_class: &str,
+) -> TypeStrategy {
+    match mode {
+        TypeMode::Keystrokes => TypeStrategy::Keystrokes,
+        TypeMode::Paste => TypeStrategy::ClipboardPaste {
+            use_shift_insert: foreground_class == "ConsoleWindowClass",
+        },
+        TypeMode::Auto => {
+            if is_password_target {
+                TypeStrategy::Keystrokes
+            } else {
+                TypeStrategy::ClipboardPaste {
+                    use_shift_insert: foreground_class == "ConsoleWindowClass",
+                }
+            }
+        }
+    }
+}
+
+fn send_keystrokes(text: &str) -> Result<(), String> {
     let plan = plan_text(text);
     hold_input_guard(Duration::from_millis(300 + plan.len() as u64 * 2));
-    // 分批注入，避免目标程序消息队列一次涌入过多字符而丢字
     for chunk in plan.chunks(32) {
         let inputs: Vec<INPUT> = chunk
             .iter()
@@ -380,7 +933,57 @@ fn type_text(text: &str) -> Result<String, String> {
         send(&inputs)?;
         std::thread::sleep(Duration::from_millis(5));
     }
-    Ok(format!("已向前台窗口「{}」键入 {} 个字符", window_title(unsafe { GetForegroundWindow() }), text.chars().count()))
+    Ok(())
+}
+
+fn type_text(target: Option<ResolvedPoint>, text: &str, mode: TypeMode) -> Result<String, String> {
+    let known_password = target.as_ref().is_some_and(|t| t.is_password);
+    if let Some(ref pt) = target {
+        let (x, y) = validate_and_guard_point(pt.x, pt.y)?;
+        hold_input_guard(Duration::from_millis(450));
+        move_pointer_to(x, y)?;
+        std::thread::sleep(Duration::from_millis(40));
+        send(&[mouse_input(MOUSEEVENTF_LEFTDOWN)])?;
+        std::thread::sleep(Duration::from_millis(50));
+        send(&[mouse_input(MOUSEEVENTF_LEFTUP)])?;
+        std::thread::sleep(Duration::from_millis(80));
+    }
+
+    ensure_foreground_not_self()?;
+    let fg_hwnd = unsafe { GetForegroundWindow() };
+    let fg_class = window_class(fg_hwnd);
+    let is_password = known_password || (mode == TypeMode::Auto && uia::is_focused_password());
+    let strategy = choose_type_strategy(mode, is_password, &fg_class);
+
+    let method_note = match strategy {
+        TypeStrategy::Keystrokes => {
+            send_keystrokes(text)?;
+            if is_password {
+                "逐键安全键入（密码框保护）"
+            } else {
+                "逐键输入"
+            }
+        }
+        TypeStrategy::ClipboardPaste { use_shift_insert } => {
+            let backend = Win32ClipboardBackend;
+            match paste_text_with_backend(&backend, text, use_shift_insert) {
+                Ok(()) => "安全剪贴板粘贴（已无损还原原剪贴板）",
+                Err(err) if mode == TypeMode::Auto && !err.contains("管理员权限") => {
+                    // 仅当非 UIPI 拦截导致的剪贴板打开/写入受限时降级回 Unicode 逐键
+                    send_keystrokes(text)?;
+                    "剪贴板占用降级为逐键输入"
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    };
+
+    Ok(format!(
+        "已向前台窗口「{}」{} {} 个字符",
+        window_title(unsafe { GetForegroundWindow() }),
+        method_note,
+        text.chars().count()
+    ))
 }
 
 fn shortcut(label: &str, keys: &[Key]) -> Result<String, String> {
@@ -392,7 +995,11 @@ fn shortcut(label: &str, keys: &[Key]) -> Result<String, String> {
         .chain(keys.iter().rev().map(|k| key_input(*k, true)))
         .collect();
     send(&inputs)?;
-    Ok(format!("已向前台窗口「{}」发送快捷键 [{}]", window_title(unsafe { GetForegroundWindow() }), label))
+    Ok(format!(
+        "已向前台窗口「{}」发送快捷键 [{}]",
+        window_title(unsafe { GetForegroundWindow() }),
+        label
+    ))
 }
 
 fn focus_window(info: &WindowInfo) -> Result<(), String> {
@@ -407,13 +1014,18 @@ fn focus_window(info: &WindowInfo) -> Result<(), String> {
             SetForegroundWindow(info.hwnd);
         }
         if GetForegroundWindow() != info.hwnd {
-            return Err(format!("系统拒绝把「{}」切换到前台，请让彩叶手动点一下该窗口", info.title));
+            return Err(format!(
+                "系统拒绝把「{}」切换到前台，请让彩叶手动点一下该窗口",
+                info.title
+            ));
         }
     }
     Ok(())
 }
 
 fn app(name: &str, mode: AppMode) -> Result<String, String> {
+    // 窗口切换/启动/关闭后立即使上一轮截屏 element_id 快照失效，避免跨窗口误点
+    vision::invalidate_capture();
     match mode {
         AppMode::Launch => {
             if let Some(info) = find_window(name) {
@@ -435,9 +1047,14 @@ fn app(name: &str, mode: AppMode) -> Result<String, String> {
             }
             match wait_for_new_window(&before) {
                 Some(info) => {
-                    // 新窗口通常已在前台；被前台锁挡住时再切一次，切不过去也不算启动失败
                     let _ = focus_window(&info);
-                    Ok(format!("已启动「{}」，窗口「{}」（{}）已出现，当前前台：「{}」", name, info.title, info.exe, window_title(unsafe { GetForegroundWindow() })))
+                    Ok(format!(
+                        "已启动「{}」，窗口「{}」（{}）已出现，当前前台：「{}」",
+                        name,
+                        info.title,
+                        info.exe,
+                        window_title(unsafe { GetForegroundWindow() })
+                    ))
                 }
                 None => Ok(format!(
                     "已发出启动「{}」的请求，但 {} 秒内没有出现新窗口（可能启动较慢或只驻留在托盘），请用 snapshot 确认",
@@ -447,13 +1064,14 @@ fn app(name: &str, mode: AppMode) -> Result<String, String> {
             }
         }
         AppMode::Focus => {
-            let info = find_window(name).ok_or_else(|| format!("未找到与「{}」匹配的窗口，请先用 snapshot 查看", name))?;
+            let info = find_window(name)
+                .ok_or_else(|| format!("未找到与「{}」匹配的窗口，请先用 snapshot 查看", name))?;
             focus_window(&info)?;
             Ok(format!("已切换到「{}」（{}）", info.title, info.exe))
         }
         AppMode::Close => {
-            let info = find_window(name).ok_or_else(|| format!("未找到与「{}」匹配的窗口，请先用 snapshot 查看", name))?;
-            // WM_CLOSE 等同点击关闭按钮，程序可以提示保存，不会强行结束进程
+            let info = find_window(name)
+                .ok_or_else(|| format!("未找到与「{}」匹配的窗口，请先用 snapshot 查看", name))?;
             if unsafe { PostMessageW(info.hwnd, WM_CLOSE, 0, 0) } == 0 {
                 return Err(format!("向「{}」发送关闭请求失败", info.title));
             }
@@ -468,7 +1086,10 @@ fn wait_for_new_window(before: &HashSet<isize>) -> Option<WindowInfo> {
     let deadline = Instant::now() + LAUNCH_WAIT;
     while Instant::now() < deadline {
         std::thread::sleep(LAUNCH_POLL);
-        if let Some(info) = list_windows().into_iter().find(|w| w.pid != own && !before.contains(&(w.hwnd as isize))) {
+        if let Some(info) = list_windows()
+            .into_iter()
+            .find(|w| w.pid != own && !before.contains(&(w.hwnd as isize)))
+        {
             std::thread::sleep(LAUNCH_SETTLE);
             return Some(info);
         }
@@ -478,14 +1099,31 @@ fn wait_for_new_window(before: &HashSet<isize>) -> Option<WindowInfo> {
 
 fn snapshot() -> String {
     let screen = virtual_screen();
+    let monitors = enumerate_monitors();
     let (primary_w, primary_h) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
     let (cx, cy) = cursor_position();
     let foreground = unsafe { GetForegroundWindow() };
     let mut out = format!(
-        "坐标单位：物理像素\n虚拟桌面：({}, {}) 起，{}x{}；主屏 {}x{}\n光标：({}, {})\n可见窗口（Z 序，靠前者在上层）：\n",
-        screen.left, screen.top, screen.width, screen.height, primary_w, primary_h, cx, cy
+        "坐标单位：物理像素（Per-Monitor V2 DPI 感知）\n虚拟桌面：({}, {}) 起，{}x{}；主屏 {}x{}\n显示器拓扑：\n",
+        screen.left, screen.top, screen.width, screen.height, primary_w, primary_h
     );
+    for (idx, m) in monitors.iter().enumerate() {
+        let primary_tag = if m.is_primary { " [主屏]" } else { "" };
+        out.push_str(&format!(
+            "  - 显示器 #{}{}：原点 ({}, {}) 物理 {}x{} 缩放 {}% ({} DPI)\n",
+            idx + 1,
+            primary_tag,
+            m.left,
+            m.top,
+            m.width,
+            m.height,
+            m.scale_percent(),
+            m.dpi_x
+        ));
+    }
+    out.push_str(&format!("光标：({}, {})\n可见窗口（Z 序，靠前者在上层）：\n", cx, cy));
     let windows = list_windows();
+    let own_pid = unsafe { GetCurrentProcessId() };
     for info in windows.iter().take(MAX_LISTED_WINDOWS) {
         let mut tags = Vec::new();
         if info.hwnd == foreground {
@@ -494,10 +1132,14 @@ fn snapshot() -> String {
         if info.minimized {
             tags.push("最小化");
         }
-        if info.pid == unsafe { GetCurrentProcessId() } {
+        if info.pid == own_pid {
             tags.push("八千代自身");
         }
-        let tags = if tags.is_empty() { String::new() } else { format!("[{}] ", tags.join("/")) };
+        let tags = if tags.is_empty() {
+            String::new()
+        } else {
+            format!("[{}] ", tags.join("/"))
+        };
         let r = info.rect;
         out.push_str(&format!(
             "- {}{} — {} pid={} 位置 ({}, {}) 大小 {}x{}\n",
@@ -514,12 +1156,13 @@ fn snapshot() -> String {
     if windows.len() > MAX_LISTED_WINDOWS {
         out.push_str(&format!("（另有 {} 个窗口未列出）\n", windows.len() - MAX_LISTED_WINDOWS));
     }
-    out.push_str("要点击窗口内的按钮或输入框，请用 inspect 获取元素的准确坐标，不要凭窗口位置估算。\n");
+    out.push_str("建议用 look（支持 SoM 编号直达）或 inspect 定位界面元素。\n");
     out
 }
 
 /// 截取屏幕区域，返回 GetDIBits 的 24 位 BGR 像素（自下而上，行宽按 4 字节对齐）
 fn capture_region(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<u8>, String> {
+    ensure_per_monitor_dpi_aware();
     let stride = bmp::row_stride(width);
     let mut pixels = vec![0u8; stride * height as usize];
     unsafe {
@@ -528,9 +1171,28 @@ fn capture_region(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<u8
             return Err("无法获取屏幕设备上下文".to_string());
         }
         let mem_dc = CreateCompatibleDC(screen_dc);
+        if mem_dc.is_null() {
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("创建兼容内存 DC 失败".to_string());
+        }
         let bitmap = CreateCompatibleBitmap(screen_dc, width as i32, height as i32);
+        if bitmap.is_null() {
+            DeleteDC(mem_dc);
+            ReleaseDC(null_mut(), screen_dc);
+            return Err("创建截图位图失败（分辨率可能过大）".to_string());
+        }
         let previous = SelectObject(mem_dc, bitmap);
-        let copied = BitBlt(mem_dc, 0, 0, width as i32, height as i32, screen_dc, left, top, SRCCOPY | CAPTUREBLT);
+        let copied = BitBlt(
+            mem_dc,
+            0,
+            0,
+            width as i32,
+            height as i32,
+            screen_dc,
+            left,
+            top,
+            SRCCOPY | CAPTUREBLT,
+        );
         // GetDIBits 要求位图未被选入任何 DC
         SelectObject(mem_dc, previous);
         let mut info: BITMAPINFO = std::mem::zeroed();
@@ -547,7 +1209,15 @@ fn capture_region(left: i32, top: i32, width: u32, height: u32) -> Result<Vec<u8
             biClrUsed: 0,
             biClrImportant: 0,
         };
-        let lines = GetDIBits(mem_dc, bitmap, 0, height, pixels.as_mut_ptr() as *mut c_void, &mut info, DIB_RGB_COLORS);
+        let lines = GetDIBits(
+            mem_dc,
+            bitmap,
+            0,
+            height,
+            pixels.as_mut_ptr() as *mut c_void,
+            &mut info,
+            DIB_RGB_COLORS,
+        );
         DeleteObject(bitmap);
         DeleteDC(mem_dc);
         ReleaseDC(null_mut(), screen_dc);
@@ -563,8 +1233,8 @@ fn screenshot() -> Result<String, String> {
     let (width, height) = (screen.width.max(1) as u32, screen.height.max(1) as u32);
     let pixels = capture_region(screen.left, screen.top, width, height)?;
     let data = bmp::encode_bmp(width, height, &pixels)?;
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = std::env::temp_dir().join(format!("yachiyo-screenshot-{}.bmp", stamp));
@@ -572,35 +1242,379 @@ fn screenshot() -> Result<String, String> {
     Ok(format!("已截取整个桌面（{}x{}），保存到 {}", width, height, path.display()))
 }
 
-/// 截取画面交给模型查看：缩放到长边 1280 以内并记录换算关系，click 的 image_x/image_y 据此换回屏幕坐标
+/// 采集画面 + 在独立 STA 线程提取 UIA 控件（500ms 超时平滑降级）+ 绘制 SoM 编号框并绑定快照上下文
 fn look(window: bool) -> Result<String, String> {
     let screen = virtual_screen();
-    let mut region = (screen.left, screen.top, screen.left + screen.width, screen.top + screen.height);
+    let monitors = enumerate_monitors();
+    let mut region = screen.as_rect();
     let mut label = "整个屏幕".to_string();
+    let mut target_hwnd: Option<isize> = None;
+    let mut target_title: Option<String> = None;
+
     if window {
         let hwnd = unsafe { GetForegroundWindow() };
         let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        // 前台是八千代自身时截它没有意义，退回整个屏幕
-        if !hwnd.is_null() && !is_own_window(hwnd) && unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
-            let clipped = (rect.left.max(region.0), rect.top.max(region.1), rect.right.min(region.2), rect.bottom.min(region.3));
-            if clipped.2 - clipped.0 >= 16 && clipped.3 - clipped.1 >= 16 {
-                region = clipped;
-                label = format!("前台窗口「{}」", window_title(hwnd));
+        if !hwnd.is_null()
+            && !is_own_window(hwnd)
+            && unsafe { IsIconic(hwnd) } == 0
+            && unsafe { GetWindowRect(hwnd, &mut rect) } != 0
+        {
+            let win_rect = ScreenRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            if let Some(clipped) = win_rect.intersect(region) {
+                if clipped.width() >= 16 && clipped.height() >= 16 {
+                    region = clipped;
+                    let title = window_title(hwnd);
+                    label = format!("前台窗口「{}」", title);
+                    target_hwnd = Some(hwnd as isize);
+                    target_title = Some(title);
+                }
             }
         }
     }
-    let (left, top, right, bottom) = region;
-    let (width, height) = ((right - left).max(1) as u32, (bottom - top).max(1) as u32);
-    let pixels = capture_region(left, top, width, height)?;
+
+    let (own_pid, own_hwnds, own_rects) = own_visible_windows();
+    let (target_hwnds, target_rects) = if let Some(hwnd) = target_hwnd {
+        (vec![hwnd], vec![region])
+    } else {
+        // 全屏模式下按 Z 序扫描前若干个可见、非自身、非最小化的顶层窗口（含任务栏类容器）
+        let mut hwnds = Vec::new();
+        let mut rects = Vec::new();
+        for hwnd in enum_visible_top_hwnds() {
+            if hwnds.len() >= MAX_SCREEN_UIA_WINDOWS {
+                break;
+            }
+            if window_pid(hwnd) == own_pid || unsafe { IsIconic(hwnd) } != 0 {
+                continue;
+            }
+            let title = window_title(hwnd);
+            let cls = window_class(hwnd);
+            if title == OVERLAY_WINDOW_TITLE || title == "Program Manager" || cls == "Progman" || cls == "WorkerW" {
+                continue;
+            }
+            if title.trim().is_empty() && cls != "Shell_TrayWnd" && cls != "Shell_SecondaryTrayWnd" {
+                continue;
+            }
+            let mut rect = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if unsafe { GetWindowRect(hwnd, &mut rect) } != 0 {
+                let sr = ScreenRect {
+                    left: rect.left,
+                    top: rect.top,
+                    right: rect.right,
+                    bottom: rect.bottom,
+                };
+                if let Some(clipped) = sr.intersect(region) {
+                    if clipped.width() >= 16 && clipped.height() >= 16 {
+                        hwnds.push(hwnd as isize);
+                        rects.push(clipped);
+                    }
+                }
+            }
+        }
+        (hwnds, rects)
+    };
+
+    let width = region.width().max(1) as u32;
+    let height = region.height().max(1) as u32;
+    let pixels = capture_region(region.left, region.top, width, height)?;
     let (image_width, image_height) = vision::fit_size(width, height, vision::MAX_IMAGE_EDGE);
-    let rgb = vision::downscale_bgr_bottom_up(&pixels, width, height, bmp::row_stride(width), (image_width, image_height));
+    let mut rgb = vision::downscale_bgr_bottom_up(
+        &pixels,
+        width,
+        height,
+        bmp::row_stride(width),
+        (image_width, image_height),
+    );
+    let mapping = CaptureMapping {
+        left: region.left,
+        top: region.top,
+        width,
+        height,
+        image_width,
+        image_height,
+    };
+
+    let som_outcome = uia::collect_som_elements(SomCollectRequest {
+        target_hwnds,
+        clip_rect: region,
+        own_pid,
+        own_hwnds,
+        own_window_rects: own_rects,
+        target_rects,
+    });
+
+    let (elements, som_truncated, som_degraded_reason) = match som_outcome {
+        SomCollectionOutcome::Elements { elements, truncated } => {
+            vision::annotate_som_boxes(&mut rgb, &mapping, &elements);
+            (elements, truncated, None)
+        }
+        SomCollectionOutcome::Degraded { reason } => (Vec::new(), false, Some(reason)),
+    };
+
     let png = vision::encode_png(&rgb, image_width, image_height)?;
-    vision::remember_capture(CaptureMapping { left, top, width, height, image_width, image_height });
-    Ok(vision::attach_image(
-        &vision::png_data_url(&png),
-        &format!(
-            "已截取{}，图片 {}x{} 像素，对应屏幕区域 ({}, {}) - ({}, {})。要点击图中位置时，把图上的像素坐标作为 click 的 image_x / image_y 传入，系统会换算成屏幕坐标。",
-            label, image_width, image_height, left, top, right - 1, bottom - 1
-        ),
-    ))
+    let captured_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+
+    let mut summary = format!(
+        "已截取{}，图像 {}x{} 像素，对应屏幕物理区域 ({}, {}) - ({}, {})。",
+        label,
+        image_width,
+        image_height,
+        region.left,
+        region.top,
+        region.right - 1,
+        region.bottom - 1
+    );
+
+    if elements.is_empty() {
+        let reason = som_degraded_reason
+            .as_deref()
+            .unwrap_or("未检测到可交互 UIA 控件");
+        summary.push_str(&format!(
+            "\n当前为纯视觉模式（{}），请根据画面传入 click / move / scroll / drag 的 image_x 与 image_y。",
+            reason
+        ));
+    } else {
+        summary.push_str(&format!(
+            "\n已在图中标注 {} 个可交互控件（优先直接传 element_id 调用 click/right_click/type/move/scroll/drag；自绘空白区可用 image_x/image_y 兜底）：\n",
+            elements.len()
+        ));
+        for elem in &elements {
+            let name_part = if elem.name.is_empty() {
+                String::new()
+            } else {
+                format!(" \"{}\"", elem.name)
+            };
+            let pwd_tag = if elem.is_password { " [密码框]" } else { "" };
+            summary.push_str(&format!("[{}] {}{}{}\n", elem.id, elem.role, name_part, pwd_tag));
+        }
+        if som_truncated {
+            summary.push_str("（元素较多，仅标注前 80 个；未编入的元素可用 image_x/image_y 直接点击或用 inspect query 搜索）\n");
+        }
+    }
+
+    vision::remember_snapshot(CaptureSnapshot {
+        sequence: 0,
+        mapping,
+        virtual_screen: screen,
+        monitors,
+        target_hwnd,
+        window_title: target_title,
+        elements,
+        som_degraded_reason,
+        captured_at_ms,
+    });
+
+    Ok(vision::attach_image(&vision::png_data_url(&png), &summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct MockClipboardBackend {
+        seq: RefCell<u32>,
+        fail_open_times: RefCell<usize>,
+        is_open: RefCell<bool>,
+        snapshot: RefCell<ClipboardSnapshot>,
+        written_utf16: RefCell<Option<Vec<u16>>>,
+        sent_shift_insert: RefCell<Option<bool>>,
+        fail_send: bool,
+        bump_seq_on_sleep: bool,
+        slept: RefCell<Vec<Duration>>,
+    }
+
+    impl MockClipboardBackend {
+        fn new(initial: ClipboardSnapshot) -> Self {
+            Self {
+                seq: RefCell::new(10),
+                fail_open_times: RefCell::new(0),
+                is_open: RefCell::new(false),
+                snapshot: RefCell::new(initial),
+                written_utf16: RefCell::new(None),
+                sent_shift_insert: RefCell::new(None),
+                fail_send: false,
+                bump_seq_on_sleep: false,
+                slept: RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl ClipboardBackend for MockClipboardBackend {
+        fn sequence_number(&self) -> u32 {
+            *self.seq.borrow()
+        }
+
+        fn open_with_retry(&self) -> Result<(), String> {
+            let mut left = self.fail_open_times.borrow_mut();
+            if *left > 0 {
+                *left -= 1;
+                return Err("模拟剪贴板占用失败".to_string());
+            }
+            assert!(!*self.is_open.borrow(), "不可重入打开剪贴板");
+            *self.is_open.borrow_mut() = true;
+            Ok(())
+        }
+
+        fn close(&self) {
+            assert!(*self.is_open.borrow(), "关闭时剪贴板应处于打开态");
+            *self.is_open.borrow_mut() = false;
+        }
+
+        fn read_snapshot(&self) -> ClipboardSnapshot {
+            assert!(*self.is_open.borrow());
+            self.snapshot.borrow().clone()
+        }
+
+        fn write_unicode_text(&self, utf16_nul: &[u16]) -> Result<(), String> {
+            assert!(*self.is_open.borrow());
+            *self.written_utf16.borrow_mut() = Some(utf16_nul.to_vec());
+            *self.seq.borrow_mut() += 1;
+            let bytes: Vec<u8> = utf16_nul
+                .iter()
+                .flat_map(|u| u.to_le_bytes())
+                .collect();
+            *self.snapshot.borrow_mut() = ClipboardSnapshot {
+                entries: vec![(u32::from(CF_UNICODETEXT), bytes)],
+            };
+            Ok(())
+        }
+
+        fn restore_snapshot(&self, snapshot: &ClipboardSnapshot) -> Result<(), String> {
+            assert!(*self.is_open.borrow());
+            *self.snapshot.borrow_mut() = snapshot.clone();
+            *self.seq.borrow_mut() += 1;
+            Ok(())
+        }
+
+        fn send_paste_shortcut(&self, use_shift_insert: bool) -> Result<(), String> {
+            // 发送快捷键前绝不能仍然占着剪贴板锁，否则目标窗口无法读取剪贴板
+            assert!(!*self.is_open.borrow(), "发送 Ctrl+V 时剪贴板必须已关闭");
+            *self.sent_shift_insert.borrow_mut() = Some(use_shift_insert);
+            if self.fail_send {
+                return Err("输入被系统拦截".to_string());
+            }
+            Ok(())
+        }
+
+        fn sleep(&self, dur: Duration) {
+            self.slept.borrow_mut().push(dur);
+            if self.bump_seq_on_sleep {
+                *self.seq.borrow_mut() += 100;
+                *self.snapshot.borrow_mut() = ClipboardSnapshot {
+                    entries: vec![(999, b"user-new-copy".to_vec())],
+                };
+            }
+        }
+    }
+
+    #[test]
+    fn normalizes_newlines_and_encodes_utf16_with_nul() {
+        assert_eq!(normalize_clipboard_newlines("a\nb\r\nc"), "a\r\nb\r\nc");
+        let units = encode_utf16_nul("你好😀\0世界");
+        assert_eq!(*units.last().unwrap(), 0);
+        assert_eq!(
+            String::from_utf16(&units[..units.len() - 1]).unwrap(),
+            "你好😀世界"
+        );
+    }
+
+    #[test]
+    fn paste_text_snapshots_and_losslessly_restores_clipboard() {
+        let initial = ClipboardSnapshot {
+            entries: vec![
+                (u32::from(CF_UNICODETEXT), vec![0x65, 0x00, 0x00, 0x00]),
+                (u32::from(CF_DIB), vec![1, 2, 3, 4]),
+            ],
+        };
+        let mock = MockClipboardBackend::new(initial.clone());
+
+        paste_text_with_backend(&mock, "你好，八千代😀\n第二行", false).unwrap();
+
+        let written = mock.written_utf16.borrow().clone().unwrap();
+        assert_eq!(
+            String::from_utf16(&written[..written.len() - 1]).unwrap(),
+            "你好，八千代😀\r\n第二行"
+        );
+        assert_eq!(*mock.sent_shift_insert.borrow(), Some(false));
+        assert_eq!(*mock.slept.borrow(), vec![CLIPBOARD_RESTORE_DELAY]);
+        assert_eq!(*mock.snapshot.borrow(), initial);
+        assert!(!*mock.is_open.borrow());
+    }
+
+    #[test]
+    fn paste_text_skips_restore_when_external_copy_happens_during_delay() {
+        let initial = ClipboardSnapshot {
+            entries: vec![(u32::from(CF_UNICODETEXT), vec![1, 0, 0, 0])],
+        };
+        let mut mock = MockClipboardBackend::new(initial);
+        mock.bump_seq_on_sleep = true;
+
+        paste_text_with_backend(&mock, "测试", true).unwrap();
+
+        assert_eq!(*mock.sent_shift_insert.borrow(), Some(true));
+        // 序列号在延时期间变化，必须保留外部新复制的内容，不能覆盖回旧快照
+        assert_eq!(
+            mock.snapshot.borrow().entries,
+            vec![(999, b"user-new-copy".to_vec())]
+        );
+    }
+
+    #[test]
+    fn paste_text_restores_clipboard_even_when_send_input_fails() {
+        let initial = ClipboardSnapshot {
+            entries: vec![(u32::from(CF_UNICODETEXT), vec![9, 9, 0, 0])],
+        };
+        let mut mock = MockClipboardBackend::new(initial.clone());
+        mock.fail_send = true;
+
+        let err = paste_text_with_backend(&mock, "测试失败还原", false).unwrap_err();
+        assert!(err.contains("拦截"));
+        assert!(mock.slept.borrow().is_empty());
+        assert_eq!(*mock.snapshot.borrow(), initial);
+    }
+
+    #[test]
+    fn paste_text_fails_cleanly_if_clipboard_locked() {
+        let mock = MockClipboardBackend::new(ClipboardSnapshot::default());
+        *mock.fail_open_times.borrow_mut() = 1;
+        assert!(paste_text_with_backend(&mock, "abc", false).is_err());
+    }
+
+    #[test]
+    fn selects_safe_type_strategy_by_mode_password_and_console() {
+        assert_eq!(
+            choose_type_strategy(TypeMode::Auto, false, "Chrome_WidgetWin_1"),
+            TypeStrategy::ClipboardPaste {
+                use_shift_insert: false
+            }
+        );
+        assert_eq!(
+            choose_type_strategy(TypeMode::Auto, false, "ConsoleWindowClass"),
+            TypeStrategy::ClipboardPaste {
+                use_shift_insert: true
+            }
+        );
+        assert_eq!(
+            choose_type_strategy(TypeMode::Auto, true, "Chrome_WidgetWin_1"),
+            TypeStrategy::Keystrokes
+        );
+        assert_eq!(
+            choose_type_strategy(TypeMode::Paste, true, "ConsoleWindowClass"),
+            TypeStrategy::ClipboardPaste {
+                use_shift_insert: true
+            }
+        );
+        assert_eq!(
+            choose_type_strategy(TypeMode::Keystrokes, false, "Chrome_WidgetWin_1"),
+            TypeStrategy::Keystrokes
+        );
+    }
 }

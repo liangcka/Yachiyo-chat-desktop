@@ -230,8 +230,20 @@ async fn test_builtin_desktop_control_never_spawns_transport() {
 
     if cfg!(windows) {
         assert!(names.contains(&"mcp__windows_mcp__click"));
+        assert!(names.contains(&"mcp__windows_mcp__right_click"));
+        assert!(names.contains(&"mcp__windows_mcp__move"));
+        assert!(names.contains(&"mcp__windows_mcp__scroll"));
+        assert!(names.contains(&"mcp__windows_mcp__drag"));
+        assert!(names.contains(&"mcp__windows_mcp__wait"));
         assert!(status.is_online);
         assert_eq!(tested.unwrap().len(), status.tool_count);
+        let snap_text = executed.unwrap();
+        assert!(snap_text.contains("Per-Monitor V2 DPI"));
+        let waited = manager
+            .execute_tool("mcp__windows_mcp__wait", &serde_json::json!({ "duration_ms": 50 }))
+            .await
+            .unwrap();
+        assert!(waited.contains("50"));
     } else {
         assert!(names.is_empty());
         assert!(!status.is_online);

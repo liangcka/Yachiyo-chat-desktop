@@ -26,8 +26,10 @@ describe("isComputerControlTool 电脑控制工具判定", () => {
   });
 
   it("只把真正操作鼠标、键盘、窗口的工具判定为电脑控制", () => {
-    // 允许的 9 个工具
+    // 允许的控制工具
     expect(isComputerControlTool("click")).toBe(true);
+    expect(isComputerControlTool("right_click")).toBe(true);
+    expect(isComputerControlTool("drag")).toBe(true);
     expect(isComputerControlTool("type")).toBe(true);
     expect(isComputerControlTool("move")).toBe(true);
     expect(isComputerControlTool("scroll")).toBe(true);
@@ -36,8 +38,10 @@ describe("isComputerControlTool 电脑控制工具判定", () => {
     expect(isComputerControlTool("multiselect")).toBe(true);
     expect(isComputerControlTool("multiedit")).toBe(true);
     expect(isComputerControlTool("app")).toBe(true);
+    expect(isComputerControlTool("mcp__windows_mcp__right_click")).toBe(true);
+    expect(isComputerControlTool("mcp__windows_mcp__drag")).toBe(true);
 
-    // 移除的工具
+    // 非操控/已移除的工具
     expect(isComputerControlTool("shell")).toBe(false);
     expect(isComputerControlTool("powershell")).toBe(false);
     expect(isComputerControlTool("process")).toBe(false);
