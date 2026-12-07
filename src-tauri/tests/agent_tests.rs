@@ -36,6 +36,8 @@ fn test_history_to_agent_messages() {
             tool_calls: None,
             tool_call_id: None,
             tool_name: None,
+            reasoning: None,
+            native: None,
         },
         ClientHistoryMessage {
             role: "assistant".to_string(),
@@ -48,6 +50,8 @@ fn test_history_to_agent_messages() {
             }]),
             tool_call_id: None,
             tool_name: None,
+            reasoning: Some("需要检查目录结构".to_string()),
+            native: None,
         },
         ClientHistoryMessage {
             role: "tool".to_string(),
@@ -56,14 +60,17 @@ fn test_history_to_agent_messages() {
             tool_calls: None,
             tool_call_id: Some("call-1".to_string()),
             tool_name: Some("list_directory".to_string()),
+            reasoning: None,
+            native: None,
         },
     ];
     let agent_msgs = history_to_agent_messages(&history);
     assert_eq!(agent_msgs.len(), 3);
     assert!(matches!(&agent_msgs[0], AgentMessage::User { text, .. } if text == "看下项目"));
     match &agent_msgs[1] {
-        AgentMessage::Assistant { text, tool_calls, .. } => {
+        AgentMessage::Assistant { text, reasoning, tool_calls, .. } => {
             assert_eq!(text, "我先列目录");
+            assert_eq!(reasoning, "需要检查目录结构");
             assert_eq!(tool_calls.len(), 1);
             assert_eq!(tool_calls[0].name, "list_directory");
         }

@@ -7,6 +7,8 @@ import { parseMcpToolName } from "../../services/mcp-manager";
  */
 const CONTROL_ACTIONS: ReadonlySet<string> = new Set([
   "click",
+  "right_click",
+  "drag",
   "type",
   "move",
   "scroll",

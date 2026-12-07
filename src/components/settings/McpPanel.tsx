@@ -3,11 +3,15 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   Download,
+  FileText,
+  Globe,
   Loader2,
   Play,
   Plus,
   RefreshCw,
+  RotateCcw,
   Server,
   Sparkles,
   Terminal,
@@ -16,7 +20,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useId, useRef, useState } from "react";
 import { ConfirmDialog } from "../ConfirmDialog";
 import type { Locale } from "../../domain/chat";
 import { useLocale } from "../../i18n/locale-context";
@@ -24,12 +28,18 @@ import {
   BUILTIN_DESKTOP_CONTROL_ID,
   deleteMcpServer,
   exportClaudeMcpConfig,
+  getMcpServerStatus,
   importClaudeMcpConfig,
-  listMcpServers,
+  listMcpServerStatuses,
   MCP_PRESETS,
+  type McpConnectionState,
   type McpPreset,
   type McpServerConfig,
+  type McpServerStatus,
   type McpTool,
+  type McpTransportType,
+  reconnectMcpServer,
+  refreshMcpServerTools,
   saveMcpServer,
   testMcpServer,
   toggleMcpServer,
@@ -46,11 +56,12 @@ interface EditModalState {
   name: string;
   description: string;
   enabled: boolean;
-  transportType: "stdio" | "sse";
+  transportType: McpTransportType;
   command: string;
   argsText: string;
   envText: string;
   url: string;
+  headersText: string;
 }
 
 const INITIAL_EDIT_STATE: EditModalState = {
@@ -65,10 +76,11 @@ const INITIAL_EDIT_STATE: EditModalState = {
   argsText: "",
   envText: "",
   url: "",
+  headersText: "",
 };
 
 const zhCopy = {
-  loadFailed: (error: string) => `加载 MCP 服务列表失败: ${error}`,
+  loadFailed: (error: string) => `加载 MCP 服务状态失败: ${error}`,
   enabled: (id: string) => `服务「${id}」已启用`,
   disabled: (id: string) => `服务「${id}」已禁用`,
   toggleFailed: (id: string) => `更新服务「${id}」状态失败`,
@@ -76,15 +88,16 @@ const zhCopy = {
   confirmDeleteAction: "删除",
   deleted: (name: string) => `服务「${name}」已删除`,
   deleteFailed: (id: string) => `删除服务「${id}」失败`,
-  connected: (count: number) => `连接成功！发现 ${count} 个工具`,
+  reconnected: (name: string, count: number) => `服务「${name}」重连成功！已就绪 ${count} 个工具`,
+  reconnectFailed: (name: string, error: string) => `服务「${name}」重连失败: ${error}`,
+  refreshedTools: (name: string, count: number) => `已刷新服务「${name}」工具列表（共 ${count} 个）`,
+  refreshToolsFailed: (name: string, error: string) => `刷新服务「${name}」工具失败: ${error}`,
   testFailedDefault: "连接测试失败",
-  connectFailed: (error: string) => `连接失败: ${error}`,
-  connectError: (error: string) => `连接出错: ${error}`,
   idRequired: "服务 ID 不能为空",
   idInvalid: "服务 ID 仅支持英文字母、数字、下划线与连字符",
   idReserved: "该 ID 由内置电脑控制使用，请在「插件」页开关电脑控制",
   commandRequired: "请输入执行命令（例如 npx, uvx 等）",
-  urlRequired: "请输入远程 SSE / HTTP 服务端点 URL",
+  urlRequired: "请输入远程服务端点 URL",
   testPassed: (count: number) => `连接测试成功！发现 ${count} 个工具`,
   testFailed: (error: string) => `连接测试失败: ${error}`,
   unknownError: "未知错误",
@@ -94,21 +107,22 @@ const zhCopy = {
   exportFailed: "导出配置失败",
   exported: "已将 Claude Desktop 格式配置复制到剪贴板！",
   clipboardFailed: "复制到剪贴板失败，请允许剪贴板访问权限",
+  logsCopied: "已复制诊断日志到剪贴板",
   importEmpty: "请输入要导入的 JSON 内容",
   imported: (count: number) => `导入成功！共导入 ${count} 个服务配置`,
   importFailed: (error: string) => `导入失败: ${error}`,
   invalidFormat: "格式不合法",
   title: "MCP 扩展服务 (Model Context Protocol)",
-  description: "基于开放 MCP 标准连接外部工具与数据源。八千代在多轮思考中可自主调用这些服务提供的专业能力。",
+  description: "基于开放 MCP 标准长驻连接外部工具与数据源。支持持久 stdio 进程池、Streamable HTTP 与长驻 SSE 协议。",
   addServer: "添加 MCP 服务",
   importTitle: "支持导入 Claude Desktop (claude_desktop_config.json) 格式配置",
   importJson: "从 JSON 导入",
   exportTitle: "复制当前配置为 Claude Desktop 格式 JSON",
   exportConfig: "导出配置",
-  refreshTitle: "刷新配置列表",
-  refresh: "刷新",
+  refreshTitle: "刷新连接状态与工具缓存",
+  refresh: "刷新状态",
   configuredBefore: "已配置",
-  configuredMiddle: "个服务 · 已启用",
+  configuredMiddle: "个服务 · 已连接",
   configuredAfter: "个",
   presetsTitle: "常用 MCP 服务预设模版（一键填入）",
   listTitle: "已配置的 MCP 服务器",
@@ -116,17 +130,34 @@ const zhCopy = {
   emptyTitle: "暂未配置任何 MCP 服务",
   emptyDesc: "点击上方「常用 MCP 服务预设模版」快速体验 SQLite 查询或网页抓取，或从 Claude Desktop 配置中导入。",
   addFirst: "添加首个 MCP 服务",
-  testTitle: "测试连接并获取工具列表",
-  testConnection: "测试连接",
+  statusConnected: "已连接",
+  statusConnecting: "连接中",
+  statusError: "异常",
+  statusIdle: "未连接",
+  statusDisabled: "已禁用",
+  retryBadge: (count: number) => `已自动重试 ${count} 次`,
+  reconnect: "重连",
+  reconnectAria: (name: string) => `重连 ${name}`,
+  refreshTools: "刷新工具",
+  refreshToolsAria: (name: string) => `刷新 ${name} 工具列表`,
+  logs: "日志",
+  logsAria: (name: string) => `查看 ${name} stderr 诊断日志`,
   edit: "编辑",
+  editAria: (name: string) => `编辑 ${name}`,
   deleteTitle: "删除服务",
+  deleteAria: (name: string) => `删除 ${name}`,
   toggleLabel: (name: string) => `切换服务 ${name} 状态`,
   toolsBefore: "已发现",
   toolsAfter: "个工具能力",
+  stderrHeader: (count: number) => `stderr 诊断日志（最近 ${count} / 50 行）`,
+  stderrEmpty: "暂无 stderr 输出记录。",
+  stderrRefresh: "刷新日志",
+  stderrCopy: "复制日志",
   editTitle: "编辑 MCP 服务",
   transportLabel: "传输协议类型",
-  transportStdio: "本地命令行进程 (stdio)",
-  transportSse: "远程端点 (SSE / HTTP)",
+  transportStdio: "本地命令 (stdio)",
+  transportStreamableHttp: "Streamable HTTP",
+  transportSse: "长驻 SSE",
   idLabel: "服务 ID（必填，仅限字母数字下划线，作为工具命名空间）",
   idPlaceholder: "例如: sqlite, fetch, my_server",
   nameLabel: "显示名称",
@@ -139,12 +170,17 @@ const zhCopy = {
   argsPlaceholder: "例如: mcp-server-sqlite --db-path ./test.db",
   envLabel: "环境变量 (Environment，每行 KEY=VALUE)",
   urlLabel: "服务 URL (Server Endpoint)",
-  urlPlaceholder: "例如: http://127.0.0.1:8000/sse",
+  urlPlaceholderHttp: "例如: http://127.0.0.1:8000/mcp",
+  urlPlaceholderSse: "例如: http://127.0.0.1:8000/sse",
+  headersLabel: "自定义请求头 (Headers，每行 Key: Value 或 KEY=VALUE，可选)",
+  headersPlaceholder: "Authorization: Bearer your-token",
   modalPassed: (count: number) => `测试通过！已成功发现 ${count} 个工具。`,
   modalFailed: (error: string) => `连接失败: ${error}`,
+  testConnection: "测试连接",
   cancel: "取消",
   saveServer: "保存服务",
   importModalTitle: "从 JSON 导入 MCP 配置",
+  importTextareaLabel: "Claude Desktop JSON 配置内容",
   importHintBefore: "可直接粘贴 Claude Desktop 的",
   importHintMiddle: "（包含",
   importHintAfter: "字段）配置内容：",
@@ -154,7 +190,7 @@ const zhCopy = {
 type McpCopy = typeof zhCopy;
 
 const jaCopy: McpCopy = {
-  loadFailed: (error) => `MCP サーバー一覧を読み込めませんでした: ${error}`,
+  loadFailed: (error) => `MCP サーバー状態の読み込みに失敗しました: ${error}`,
   enabled: (id) => `サーバー「${id}」を有効にしました`,
   disabled: (id) => `サーバー「${id}」を無効にしました`,
   toggleFailed: (id) => `サーバー「${id}」の状態を更新できませんでした`,
@@ -162,15 +198,16 @@ const jaCopy: McpCopy = {
   confirmDeleteAction: "削除",
   deleted: (name) => `サーバー「${name}」を削除しました`,
   deleteFailed: (id) => `サーバー「${id}」を削除できませんでした`,
-  connected: (count) => `接続に成功しました。ツールが ${count} 個見つかりました`,
+  reconnected: (name, count) => `「${name}」に再接続しました（ツール ${count} 件）`,
+  reconnectFailed: (name, error) => `「${name}」の再接続に失敗しました: ${error}`,
+  refreshedTools: (name, count) => `「${name}」のツール一覧を更新しました（${count} 件）`,
+  refreshToolsFailed: (name, error) => `「${name}」のツール更新に失敗しました: ${error}`,
   testFailedDefault: "接続テストに失敗しました",
-  connectFailed: (error) => `接続に失敗しました: ${error}`,
-  connectError: (error) => `接続中にエラーが発生しました: ${error}`,
   idRequired: "サーバー ID を入力してください",
   idInvalid: "サーバー ID には英数字、アンダースコア、ハイフンのみ使用できます",
   idReserved: "この ID は内蔵のパソコン操作で使用しています。「プラグイン」でオン／オフを切り替えてください",
   commandRequired: "実行コマンドを入力してください（例: npx, uvx）",
-  urlRequired: "リモートの SSE / HTTP エンドポイント URL を入力してください",
+  urlRequired: "リモートエンドポイント URL を入力してください",
   testPassed: (count) => `接続テストに成功しました。ツールが ${count} 個見つかりました`,
   testFailed: (error) => `接続テストに失敗しました: ${error}`,
   unknownError: "不明なエラー",
@@ -179,22 +216,23 @@ const jaCopy: McpCopy = {
   saveFailed: "MCP サーバーを保存できませんでした",
   exportFailed: "設定をエクスポートできませんでした",
   exported: "Claude Desktop 形式の設定をクリップボードにコピーしました",
-  clipboardFailed: "クリップボードにコピーできませんでした。クリップボードへのアクセスを許可してください",
+  clipboardFailed: "クリップボードにコピーできませんでした。アクセス権限を確認してください",
+  logsCopied: "診断ログをクリップボードにコピーしました",
   importEmpty: "インポートする JSON を入力してください",
   imported: (count) => `インポートしました。サーバー設定 ${count} 件を追加しました`,
   importFailed: (error) => `インポートに失敗しました: ${error}`,
   invalidFormat: "形式が正しくありません",
   title: "MCP 拡張サーバー (Model Context Protocol)",
-  description: "オープンな MCP 規格で外部ツールやデータソースに接続します。八千代は考えながらこれらのサーバーの機能を自分で呼び出せます。",
+  description: "オープンな MCP 規格で外部ツールやデータソースへ常駐接続します。永続 stdio プール、Streamable HTTP、常駐 SSE に対応します。",
   addServer: "MCP サーバーを追加",
   importTitle: "Claude Desktop（claude_desktop_config.json）形式の設定をインポートできます",
   importJson: "JSON からインポート",
   exportTitle: "現在の設定を Claude Desktop 形式の JSON としてコピー",
   exportConfig: "設定をエクスポート",
-  refreshTitle: "設定一覧を更新",
-  refresh: "更新",
+  refreshTitle: "接続状態とツールキャッシュを更新",
+  refresh: "状態を更新",
   configuredBefore: "設定済み",
-  configuredMiddle: "件 · 有効",
+  configuredMiddle: "件 · 接続済み",
   configuredAfter: "件",
   presetsTitle: "よく使う MCP サーバーのテンプレート（ワンクリックで入力）",
   listTitle: "設定済みの MCP サーバー",
@@ -202,17 +240,34 @@ const jaCopy: McpCopy = {
   emptyTitle: "MCP サーバーはまだ設定されていません",
   emptyDesc: "上の「よく使う MCP サーバーのテンプレート」から SQLite の検索やウェブ取得を試すか、Claude Desktop の設定をインポートしてください。",
   addFirst: "最初の MCP サーバーを追加",
-  testTitle: "接続をテストしてツール一覧を取得",
-  testConnection: "接続テスト",
+  statusConnected: "接続済み",
+  statusConnecting: "接続中",
+  statusError: "エラー",
+  statusIdle: "未接続",
+  statusDisabled: "無効",
+  retryBadge: (count) => `自動再試行 ${count} 回`,
+  reconnect: "再接続",
+  reconnectAria: (name) => `${name} を再接続`,
+  refreshTools: "ツール更新",
+  refreshToolsAria: (name) => `${name} のツール一覧を更新`,
+  logs: "ログ",
+  logsAria: (name) => `${name} の stderr 診断ログを表示`,
   edit: "編集",
+  editAria: (name) => `${name} を編集`,
   deleteTitle: "サーバーを削除",
+  deleteAria: (name) => `${name} を削除`,
   toggleLabel: (name) => `サーバー ${name} の有効状態を切り替え`,
   toolsBefore: "見つかったツール：",
   toolsAfter: "個",
+  stderrHeader: (count) => `stderr 診断ログ（最新 ${count} / 50 行）`,
+  stderrEmpty: "stderr の出力はまだありません。",
+  stderrRefresh: "ログ更新",
+  stderrCopy: "ログをコピー",
   editTitle: "MCP サーバーを編集",
   transportLabel: "通信方式",
-  transportStdio: "ローカルのコマンドプロセス (stdio)",
-  transportSse: "リモートエンドポイント (SSE / HTTP)",
+  transportStdio: "ローカルコマンド (stdio)",
+  transportStreamableHttp: "Streamable HTTP",
+  transportSse: "常駐 SSE",
   idLabel: "サーバー ID（必須。英数字とアンダースコアのみ。ツールの名前空間になります）",
   idPlaceholder: "例: sqlite, fetch, my_server",
   nameLabel: "表示名",
@@ -225,12 +280,17 @@ const jaCopy: McpCopy = {
   argsPlaceholder: "例: mcp-server-sqlite --db-path ./test.db",
   envLabel: "環境変数 (Environment、1 行に KEY=VALUE)",
   urlLabel: "サーバー URL (Server Endpoint)",
-  urlPlaceholder: "例: http://127.0.0.1:8000/sse",
+  urlPlaceholderHttp: "例: http://127.0.0.1:8000/mcp",
+  urlPlaceholderSse: "例: http://127.0.0.1:8000/sse",
+  headersLabel: "カスタムヘッダー (Headers、1 行に Key: Value または KEY=VALUE、任意)",
+  headersPlaceholder: "Authorization: Bearer your-token",
   modalPassed: (count) => `テストに成功しました。ツールが ${count} 個見つかりました。`,
   modalFailed: (error) => `接続に失敗しました: ${error}`,
+  testConnection: "接続テスト",
   cancel: "キャンセル",
   saveServer: "サーバーを保存",
   importModalTitle: "JSON から MCP 設定をインポート",
+  importTextareaLabel: "Claude Desktop JSON 設定",
   importHintBefore: "Claude Desktop の",
   importHintMiddle: "（",
   importHintAfter: "フィールドを含む）の内容をそのまま貼り付けられます：",
@@ -244,16 +304,64 @@ function isUserServer(server: McpServerConfig): boolean {
   return server.id !== BUILTIN_DESKTOP_CONTROL_ID;
 }
 
+function formatHeadersText(headers?: Record<string, string>): string {
+  return Object.entries(headers ?? {})
+    .map(([k, v]) => `${k}: ${v}`)
+    .join("\n");
+}
+
+function parseHeadersText(text: string): Record<string, string> {
+  const headers: Record<string, string> = {};
+  for (const rawLine of text.split("\n")) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const colonIdx = trimmed.indexOf(":");
+    const eqIdx = trimmed.indexOf("=");
+    const sepIdx =
+      colonIdx > 0 && (eqIdx < 0 || colonIdx < eqIdx) ? colonIdx : eqIdx;
+    if (sepIdx > 0) {
+      const key = trimmed.slice(0, sepIdx).trim();
+      const value = trimmed.slice(sepIdx + 1).trim();
+      if (key) headers[key] = value;
+    }
+  }
+  return headers;
+}
+
+function transportBadgeText(type: McpTransportType): string {
+  if (type === "streamable_http") return "STREAMABLE HTTP";
+  return type.toUpperCase();
+}
+
+function statusBadgeInfo(
+  state: McpConnectionState,
+  lastError: string | null | undefined,
+  labels: McpCopy,
+): { className: string; text: string } {
+  switch (state) {
+    case "connected":
+      return { className: "mcp-status-badge mcp-status-badge--connected", text: labels.statusConnected };
+    case "connecting":
+      return { className: "mcp-status-badge mcp-status-badge--connecting", text: labels.statusConnecting };
+    case "disabled":
+      return { className: "mcp-status-badge mcp-status-badge--disabled", text: labels.statusDisabled };
+    case "error":
+      return lastError
+        ? { className: "mcp-status-badge mcp-status-badge--error", text: labels.statusError }
+        : { className: "mcp-status-badge mcp-status-badge--idle", text: labels.statusIdle };
+  }
+}
+
 export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
   const locale = useLocale();
   const labels = MCP_COPY[locale];
-  const [servers, setServers] = useState<McpServerConfig[]>([]);
+  const formIdPrefix = useId();
+  const [statuses, setStatuses] = useState<McpServerStatus[]>([]);
   const [pendingDelete, setPendingDelete] = useState<{ id: string; name: string }>();
   const [loading, setLoading] = useState<boolean>(true);
-  const [testingId, setTestingId] = useState<string | null>(null);
-  const [expandedServerId, setExpandedServerId] = useState<string | null>(null);
-  const [serverToolsMap, setServerToolsMap] = useState<Record<string, McpTool[]>>({});
-  const [serverTestErrorMap, setServerTestErrorMap] = useState<Record<string, string>>({});
+  const [busyAction, setBusyAction] = useState<{ id: string; kind: "reconnect" | "refresh" } | null>(null);
+  const [expandedToolsId, setExpandedToolsId] = useState<string | null>(null);
+  const [expandedLogsId, setExpandedLogsId] = useState<string | null>(null);
 
   // 模态弹窗状态
   const [editModal, setEditModal] = useState<EditModalState>(INITIAL_EDIT_STATE);
@@ -267,7 +375,15 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     error?: string;
   } | null>(null);
 
-  const notify = React.useCallback(
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  const notify = useCallback(
     (msg: string, tone: "info" | "error" = "info") => {
       if (showToast) {
         showToast(msg, tone);
@@ -278,47 +394,98 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     [showToast],
   );
 
-  const reloadServers = async () => {
-    setLoading(true);
-    try {
-      const list = await listMcpServers();
-      setServers(list.filter(isUserServer));
-    } catch (e) {
-      notify(labels.loadFailed(String(e)), "error");
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
+  const reloadStatuses = useCallback(
+    async (withSpinner = true) => {
+      if (withSpinner) setLoading(true);
       try {
-        const list = await listMcpServers();
-        if (cancelled) return;
-        setServers(list.filter(isUserServer));
+        const list = await listMcpServerStatuses();
+        if (!mountedRef.current) return;
+        setStatuses(list.filter((st) => isUserServer(st.config)));
       } catch (e) {
-        if (cancelled) return;
+        if (!mountedRef.current) return;
         notify(labels.loadFailed(String(e)), "error");
       } finally {
-        if (!cancelled) {
+        if (withSpinner && mountedRef.current) {
           setLoading(false);
         }
       }
-    })();
+    },
+    [labels, notify],
+  );
+
+  useEffect(() => {
+    let cancelled = false;
+    void listMcpServerStatuses()
+      .then((list) => {
+        if (cancelled) return;
+        setStatuses(list.filter((st) => isUserServer(st.config)));
+      })
+      .catch((e) => {
+        if (cancelled) return;
+        notify(labels.loadFailed(String(e)), "error");
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      });
     return () => {
       cancelled = true;
     };
   }, [labels, notify]);
 
+  // 存在处于连接中状态的启停服务时，短周期轮询直至过渡到稳定态
+  const hasConnecting = statuses.some((st) => st.config.enabled && st.state === "connecting");
+  useEffect(() => {
+    if (!hasConnecting) return;
+    const timer = window.setInterval(() => {
+      void reloadStatuses(false);
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [hasConnecting, reloadStatuses]);
+
+  // 子模态弹窗打开时优先拦截 Esc，避免连带关闭外层设置弹窗
+  useEffect(() => {
+    if (!editModal.open && !importModalOpen) return;
+    const handleCaptureKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== "Escape") return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (editModal.open) {
+        setEditModal(INITIAL_EDIT_STATE);
+      } else if (importModalOpen) {
+        setImportModalOpen(false);
+      }
+    };
+    window.addEventListener("keydown", handleCaptureKeyDown, { capture: true });
+    return () => window.removeEventListener("keydown", handleCaptureKeyDown, { capture: true });
+  }, [editModal.open, importModalOpen]);
+
+  const replaceServerStatus = (nextStatus: McpServerStatus) => {
+    setStatuses((prev) =>
+      prev.map((item) => (item.config.id === nextStatus.config.id ? nextStatus : item)),
+    );
+  };
+
   const handleToggle = async (id: string, currentEnabled: boolean) => {
     const nextEnabled = !currentEnabled;
     const ok = await toggleMcpServer(id, nextEnabled);
     if (ok) {
-      setServers((prev) =>
-        prev.map((s) => (s.id === id ? { ...s, enabled: nextEnabled } : s)),
+      setStatuses((prev) =>
+        prev.map((st) =>
+          st.config.id === id
+            ? {
+                ...st,
+                state: nextEnabled ? "connecting" : "disabled",
+                is_online: false,
+                last_error: nextEnabled ? st.last_error : null,
+                config: { ...st.config, enabled: nextEnabled },
+              }
+            : st,
+        ),
       );
       notify(nextEnabled ? labels.enabled(id) : labels.disabled(id), "info");
+      void reloadStatuses(false);
     } else {
       notify(labels.toggleFailed(id), "error");
     }
@@ -330,38 +497,76 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     setPendingDelete(undefined);
     const ok = await deleteMcpServer(id);
     if (ok) {
-      setServers((prev) => prev.filter((s) => s.id !== id));
+      setStatuses((prev) => prev.filter((st) => st.config.id !== id));
       notify(labels.deleted(name || id), "info");
     } else {
       notify(labels.deleteFailed(id), "error");
     }
   };
 
-  const handleTestServer = async (config: McpServerConfig) => {
-    setTestingId(config.id);
-    setServerTestErrorMap((prev) => {
-      const copy = { ...prev };
-      delete copy[config.id];
-      return copy;
-    });
-
+  const handleReconnect = async (config: McpServerConfig) => {
+    setBusyAction({ id: config.id, kind: "reconnect" });
     try {
-      const res = await testMcpServer(config);
-      if (res.success && res.tools) {
-        setServerToolsMap((prev) => ({ ...prev, [config.id]: res.tools! }));
-        setExpandedServerId(config.id);
-        notify(labels.connected(res.tools.length), "info");
+      const res = await reconnectMcpServer(config.id);
+      if (res.status) {
+        replaceServerStatus(res.status);
       } else {
-        const errMsg = res.error || labels.testFailedDefault;
-        setServerTestErrorMap((prev) => ({ ...prev, [config.id]: errMsg }));
-        notify(labels.connectFailed(errMsg), "error");
+        void reloadStatuses(false);
+      }
+      if (res.success && res.status) {
+        if (res.status.tools.length > 0) {
+          setExpandedToolsId(config.id);
+        }
+        notify(labels.reconnected(config.name, res.status.tools.length), "info");
+      } else {
+        const errMsg = res.error || res.status?.last_error || labels.testFailedDefault;
+        notify(labels.reconnectFailed(config.name, errMsg), "error");
       }
     } catch (e) {
-      const errMsg = String(e);
-      setServerTestErrorMap((prev) => ({ ...prev, [config.id]: errMsg }));
-      notify(labels.connectError(errMsg), "error");
+      notify(labels.reconnectFailed(config.name, String(e)), "error");
     } finally {
-      setTestingId(null);
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const handleRefreshTools = async (config: McpServerConfig) => {
+    setBusyAction({ id: config.id, kind: "refresh" });
+    try {
+      const res = await refreshMcpServerTools(config.id);
+      if (res.status) {
+        replaceServerStatus(res.status);
+      } else {
+        void reloadStatuses(false);
+      }
+      if (res.success && res.status) {
+        if (res.status.tools.length > 0) {
+          setExpandedToolsId(config.id);
+        }
+        notify(labels.refreshedTools(config.name, res.status.tools.length), "info");
+      } else {
+        const errMsg = res.error || res.status?.last_error || labels.testFailedDefault;
+        notify(labels.refreshToolsFailed(config.name, errMsg), "error");
+      }
+    } catch (e) {
+      notify(labels.refreshToolsFailed(config.name, String(e)), "error");
+    } finally {
+      if (mountedRef.current) setBusyAction(null);
+    }
+  };
+
+  const handleRefreshLogs = async (id: string) => {
+    const fresh = await getMcpServerStatus(id);
+    if (fresh && mountedRef.current) {
+      replaceServerStatus(fresh);
+    }
+  };
+
+  const handleCopyLogs = async (logs: string[]) => {
+    try {
+      await navigator.clipboard.writeText(logs.join("\n"));
+      notify(labels.logsCopied, "info");
+    } catch {
+      notify(labels.clipboardFailed, "error");
     }
   };
 
@@ -380,6 +585,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     let argsText = "";
     let envText = "";
     let url = "";
+    let headersText = "";
 
     if (s.transport.type === "stdio") {
       command = s.transport.command;
@@ -389,6 +595,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         .join("\n");
     } else {
       url = s.transport.url;
+      headersText = formatHeadersText(s.transport.headers);
     }
 
     setEditModal({
@@ -403,6 +610,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
       argsText,
       envText,
       url,
+      headersText,
     });
   };
 
@@ -412,6 +620,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     let argsText = "";
     let envText = "";
     let url = "";
+    let headersText = "";
 
     if (preset.config.transport.type === "stdio") {
       command = preset.config.transport.command;
@@ -421,6 +630,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         .join("\n");
     } else {
       url = preset.config.transport.url;
+      headersText = formatHeadersText(preset.config.transport.headers);
     }
 
     setEditModal({
@@ -435,6 +645,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
       argsText,
       envText,
       url,
+      headersText,
     });
   };
 
@@ -467,8 +678,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         .filter(Boolean);
 
       const env: Record<string, string> = {};
-      const envLines = editModal.envText.split("\n");
-      for (const line of envLines) {
+      for (const line of editModal.envText.split("\n")) {
         const trimmed = line.trim();
         if (!trimmed || trimmed.startsWith("#")) continue;
         const eqIdx = trimmed.indexOf("=");
@@ -491,23 +701,33 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
           env,
         },
       };
-    } else {
-      const trimmedUrl = editModal.url.trim();
-      if (!trimmedUrl) {
-        notify(labels.urlRequired, "error");
-        return null;
-      }
-      return {
-        id: trimmedId,
-        name: trimmedName,
-        description: editModal.description.trim() || undefined,
-        enabled: editModal.enabled,
-        transport: {
-          type: "sse",
-          url: trimmedUrl,
-        },
-      };
     }
+
+    const trimmedUrl = editModal.url.trim();
+    if (!trimmedUrl) {
+      notify(labels.urlRequired, "error");
+      return null;
+    }
+    const headers = parseHeadersText(editModal.headersText);
+
+    return {
+      id: trimmedId,
+      name: trimmedName,
+      description: editModal.description.trim() || undefined,
+      enabled: editModal.enabled,
+      transport:
+        editModal.transportType === "streamable_http"
+          ? {
+              type: "streamable_http",
+              url: trimmedUrl,
+              headers,
+            }
+          : {
+              type: "sse",
+              url: trimmedUrl,
+              headers,
+            },
+    };
   };
 
   const handleModalTest = async () => {
@@ -528,7 +748,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
       setModalTestResult({ success: false, error: String(e) });
       notify(labels.testError(String(e)), "error");
     } finally {
-      setModalTesting(false);
+      if (mountedRef.current) setModalTesting(false);
     }
   };
 
@@ -540,7 +760,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
     if (ok) {
       notify(labels.saved(cfg.name), "info");
       setEditModal(INITIAL_EDIT_STATE);
-      void reloadServers();
+      void reloadStatuses(false);
     } else {
       notify(labels.saveFailed, "error");
     }
@@ -573,16 +793,18 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         notify(labels.imported(res.count ?? 0), "info");
         setImportModalOpen(false);
         setImportJsonText("");
-        void reloadServers();
+        void reloadStatuses(false);
       } else {
         notify(labels.importFailed(res.error ?? labels.invalidFormat), "error");
       }
     } catch (e) {
       notify(labels.importFailed(String(e)), "error");
     } finally {
-      setIsImporting(false);
+      if (mountedRef.current) setIsImporting(false);
     }
   };
+
+  const connectedCount = statuses.filter((st) => st.state === "connected").length;
 
   return (
     <div className="settings-panel-view settings-panel-view--mcp">
@@ -639,7 +861,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
             <button
               type="button"
               className="settings-btn"
-              onClick={reloadServers}
+              onClick={() => void reloadStatuses(true)}
               disabled={loading}
               style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
               title={labels.refreshTitle}
@@ -650,9 +872,9 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
           </div>
 
           <div style={{ fontSize: "12px", color: "var(--dsw-alias-label-secondary)" }}>
-            {labels.configuredBefore} <strong>{servers.length}</strong> {labels.configuredMiddle}{" "}
-            <strong style={{ color: "var(--accent-brand, #3b82f6)" }}>
-              {servers.filter((s) => s.enabled).length}
+            {labels.configuredBefore} <strong>{statuses.length}</strong> {labels.configuredMiddle}{" "}
+            <strong style={{ color: connectedCount > 0 ? "#10b981" : "var(--dsw-alias-label-secondary)" }}>
+              {connectedCount}
             </strong>{" "}
             {labels.configuredAfter}
           </div>
@@ -706,7 +928,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                     color: "var(--accent-brand, #3b82f6)",
                   }}
                 >
-                  {preset.config.transport.type}
+                  {transportBadgeText(preset.config.transport.type)}
                 </span>
               </div>
               <div
@@ -740,7 +962,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
             <Loader2 size={18} className="spin-animate" style={{ margin: "0 auto 8px" }} />
             {labels.loading}
           </div>
-        ) : servers.length === 0 ? (
+        ) : statuses.length === 0 ? (
           <div
             style={{
               padding: "36px 20px",
@@ -776,11 +998,17 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
           </div>
         ) : (
           <div style={{ display: "flex", flexDirection: "column", gap: "10px", marginTop: "6px" }}>
-            {servers.map((s) => {
-              const isTesting = testingId === s.id;
-              const tools = serverToolsMap[s.id] ?? [];
-              const testErr = serverTestErrorMap[s.id];
-              const isExpanded = expandedServerId === s.id;
+            {statuses.map((st) => {
+              const s = st.config;
+              const isReconnecting = busyAction?.id === s.id && busyAction.kind === "reconnect";
+              const isRefreshing = busyAction?.id === s.id && busyAction.kind === "refresh";
+              const isBusy = busyAction?.id === s.id;
+              const tools = st.tools ?? [];
+              const stderrLogs = st.stderr_logs ?? [];
+              const showLogsButton = s.transport.type === "stdio" || stderrLogs.length > 0;
+              const isToolsExpanded = expandedToolsId === s.id;
+              const isLogsExpanded = expandedLogsId === s.id;
+              const badge = statusBadgeInfo(st.state, st.last_error, labels);
 
               return (
                 <div
@@ -799,26 +1027,11 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                       justifyContent: "space-between",
                       padding: "12px 16px",
                       gap: "12px",
+                      flexWrap: "wrap",
                     }}
                   >
-                    {/* 左侧信息 */}
-                    <div style={{ display: "flex", alignItems: "flex-start", gap: "10px", flex: 1, minWidth: 0 }}>
-                      <div
-                        style={{
-                          width: "8px",
-                          height: "8px",
-                          borderRadius: "50%",
-                          marginTop: "6px",
-                          flexShrink: 0,
-                          background: !s.enabled
-                            ? "var(--dsw-alias-label-tertiary)"
-                            : testErr
-                              ? "#ef4444"
-                              : tools.length > 0
-                                ? "#10b981"
-                                : "var(--accent-brand, #3b82f6)",
-                        }}
-                      />
+                    {/* 左侧信息与状态灯 */}
+                    <div style={{ display: "flex", alignItems: "flex-start", gap: "10px", flex: 1, minWidth: "220px" }}>
                       <div style={{ display: "flex", flexDirection: "column", gap: "3px", minWidth: 0, flex: 1 }}>
                         <div style={{ display: "flex", alignItems: "center", gap: "8px", flexWrap: "wrap" }}>
                           <strong
@@ -830,6 +1043,10 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                           >
                             {s.name}
                           </strong>
+                          <span className={badge.className}>
+                            <span className="mcp-status-dot" aria-hidden="true" />
+                            <span>{badge.text}</span>
+                          </span>
                           <span
                             style={{
                               fontSize: "11px",
@@ -848,15 +1065,24 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                               background:
                                 s.transport.type === "stdio"
                                   ? "rgba(139, 92, 246, 0.15)"
-                                  : "rgba(16, 185, 129, 0.15)",
+                                  : s.transport.type === "streamable_http"
+                                    ? "rgba(59, 130, 246, 0.15)"
+                                    : "rgba(16, 185, 129, 0.15)",
                               color:
                                 s.transport.type === "stdio"
                                   ? "#8b5cf6"
-                                  : "#10b981",
+                                  : s.transport.type === "streamable_http"
+                                    ? "#3b82f6"
+                                    : "#10b981",
                             }}
                           >
-                            {s.transport.type.toUpperCase()}
+                            {transportBadgeText(s.transport.type)}
                           </span>
+                          {st.reconnect_attempts > 0 && st.state !== "connected" && (
+                            <span style={{ fontSize: "10.5px", color: "var(--dsw-alias-label-tertiary)" }}>
+                              {labels.retryBadge(st.reconnect_attempts)}
+                            </span>
+                          )}
                         </div>
 
                         {s.description && (
@@ -887,45 +1113,80 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                             : s.transport.url}
                         </div>
 
-                        {testErr && (
+                        {s.enabled && st.last_error && (
                           <div
+                            role="alert"
                             style={{
                               fontSize: "11px",
                               color: "#ef4444",
-                              marginTop: "2px",
+                              marginTop: "4px",
                               display: "flex",
-                              alignItems: "center",
+                              alignItems: "flex-start",
                               gap: "4px",
                             }}
                           >
-                            <AlertCircle size={12} />
-                            <span>{testErr}</span>
+                            <AlertCircle size={12} style={{ marginTop: "2px", flexShrink: 0 }} />
+                            <span>{st.last_error}</span>
                           </div>
                         )}
                       </div>
                     </div>
 
                     {/* 右侧操作按钮 */}
-                    <div style={{ display: "flex", alignItems: "center", gap: "8px", flexShrink: 0 }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: "6px", flexShrink: 0, flexWrap: "wrap" }}>
                       <button
                         type="button"
                         className="settings-btn"
-                        onClick={() => handleTestServer(s)}
-                        disabled={isTesting}
+                        aria-label={labels.reconnectAria(s.name)}
+                        onClick={() => void handleReconnect(s)}
+                        disabled={!s.enabled || isBusy}
                         style={{ display: "inline-flex", alignItems: "center", gap: "4px", padding: "4px 8px" }}
-                        title={labels.testTitle}
                       >
-                        {isTesting ? (
+                        {isReconnecting ? (
                           <Loader2 size={13} className="spin-animate" />
                         ) : (
-                          <Play size={13} />
+                          <RotateCcw size={13} />
                         )}
-                        <span style={{ fontSize: "11.5px" }}>{labels.testConnection}</span>
+                        <span style={{ fontSize: "11.5px" }}>{labels.reconnect}</span>
                       </button>
 
                       <button
                         type="button"
                         className="settings-btn"
+                        aria-label={labels.refreshToolsAria(s.name)}
+                        onClick={() => void handleRefreshTools(s)}
+                        disabled={!s.enabled || isBusy}
+                        style={{ display: "inline-flex", alignItems: "center", gap: "4px", padding: "4px 8px" }}
+                      >
+                        {isRefreshing ? (
+                          <Loader2 size={13} className="spin-animate" />
+                        ) : (
+                          <RefreshCw size={13} />
+                        )}
+                        <span style={{ fontSize: "11.5px" }}>{labels.refreshTools}</span>
+                      </button>
+
+                      {showLogsButton && (
+                        <button
+                          type="button"
+                          className="settings-btn"
+                          aria-label={labels.logsAria(s.name)}
+                          aria-expanded={isLogsExpanded}
+                          onClick={() => setExpandedLogsId(isLogsExpanded ? null : s.id)}
+                          style={{ display: "inline-flex", alignItems: "center", gap: "4px", padding: "4px 8px" }}
+                        >
+                          <FileText size={13} />
+                          <span style={{ fontSize: "11.5px" }}>
+                            {labels.logs}
+                            {stderrLogs.length > 0 ? ` (${stderrLogs.length})` : ""}
+                          </span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        className="settings-btn"
+                        aria-label={labels.editAria(s.name)}
                         onClick={() => handleOpenEditModal(s)}
                         style={{ padding: "4px 8px", fontSize: "11.5px" }}
                       >
@@ -935,6 +1196,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                       <button
                         type="button"
                         className="settings-btn"
+                        aria-label={labels.deleteAria(s.name)}
                         onClick={() => handleDelete(s.id, s.name)}
                         style={{ padding: "4px 6px", color: "var(--dsw-alias-label-tertiary)" }}
                         title={labels.deleteTitle}
@@ -948,7 +1210,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                         role="switch"
                         aria-checked={s.enabled}
                         className={`settings-toggle-switch ${s.enabled ? "settings-toggle-switch--active" : ""}`}
-                        onClick={() => handleToggle(s.id, s.enabled)}
+                        onClick={() => void handleToggle(s.id, s.enabled)}
                         aria-label={labels.toggleLabel(s.name)}
                       >
                         <span className="settings-toggle-knob" />
@@ -967,7 +1229,8 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                     >
                       <button
                         type="button"
-                        onClick={() => setExpandedServerId(isExpanded ? null : s.id)}
+                        aria-expanded={isToolsExpanded}
+                        onClick={() => setExpandedToolsId(isToolsExpanded ? null : s.id)}
                         style={{
                           display: "flex",
                           alignItems: "center",
@@ -983,10 +1246,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                       >
                         <Wrench size={12} />
                         <span>{labels.toolsBefore} <strong>{tools.length}</strong> {labels.toolsAfter}</span>
-                        {isExpanded ? <ChevronUp size={13} style={{ marginLeft: "auto" }} /> : <ChevronDown size={13} style={{ marginLeft: "auto" }} />}
+                        {isToolsExpanded ? (
+                          <ChevronUp size={13} style={{ marginLeft: "auto" }} />
+                        ) : (
+                          <ChevronDown size={13} style={{ marginLeft: "auto" }} />
+                        )}
                       </button>
 
-                      {isExpanded && (
+                      {isToolsExpanded && (
                         <div style={{ marginTop: "8px", display: "flex", flexDirection: "column", gap: "6px" }}>
                           {tools.map((t) => (
                             <div
@@ -1015,6 +1282,38 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                       )}
                     </div>
                   )}
+
+                  {/* stderr 诊断日志面板 */}
+                  {isLogsExpanded && (
+                    <div className="mcp-stderr-drawer">
+                      <div className="mcp-stderr-drawer__header">
+                        <span>{labels.stderrHeader(stderrLogs.length)}</span>
+                        <div style={{ display: "flex", gap: "6px" }}>
+                          <button
+                            type="button"
+                            className="settings-btn settings-btn--sm"
+                            onClick={() => void handleRefreshLogs(s.id)}
+                          >
+                            <RefreshCw size={11} style={{ marginRight: "4px" }} />
+                            <span>{labels.stderrRefresh}</span>
+                          </button>
+                          {stderrLogs.length > 0 && (
+                            <button
+                              type="button"
+                              className="settings-btn settings-btn--sm"
+                              onClick={() => void handleCopyLogs(stderrLogs)}
+                            >
+                              <Copy size={11} style={{ marginRight: "4px" }} />
+                              <span>{labels.stderrCopy}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                      <pre className="mcp-stderr-console">
+                        {stderrLogs.length > 0 ? stderrLogs.join("\n") : labels.stderrEmpty}
+                      </pre>
+                    </div>
+                  )}
                 </div>
               );
             })}
@@ -1027,6 +1326,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         <div
           role="dialog"
           aria-modal="true"
+          aria-labelledby={`${formIdPrefix}-edit-title`}
           style={{
             position: "fixed",
             inset: 0,
@@ -1042,7 +1342,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
           <div
             style={{
               width: "100%",
-              maxWidth: "520px",
+              maxWidth: "540px",
               maxHeight: "90vh",
               overflowY: "auto",
               background: "var(--dsw-alias-bg-base)",
@@ -1056,12 +1356,16 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
             }}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" }}>
+              <h3
+                id={`${formIdPrefix}-edit-title`}
+                style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" }}
+              >
                 {editModal.isNew ? labels.addServer : labels.editTitle}
               </h3>
               <button
                 type="button"
                 className="settings-link-btn"
+                aria-label={labels.cancel}
                 onClick={() => setEditModal(INITIAL_EDIT_STATE)}
                 style={{ padding: "4px" }}
               >
@@ -1074,21 +1378,30 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
               <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "6px" }}>
                 {labels.transportLabel}
               </div>
-              <div style={{ display: "flex", gap: "8px" }}>
+              <div style={{ display: "flex", gap: "8px", flexWrap: "wrap" }}>
                 <button
                   type="button"
                   className={`settings-btn ${editModal.transportType === "stdio" ? "settings-btn--primary" : ""}`}
                   onClick={() => setEditModal((prev) => ({ ...prev, transportType: "stdio" }))}
-                  style={{ flex: 1, padding: "8px" }}
+                  style={{ flex: 1, minWidth: "130px", padding: "8px" }}
                 >
                   <Terminal size={14} style={{ marginRight: "4px", verticalAlign: "middle" }} />
                   {labels.transportStdio}
                 </button>
                 <button
                   type="button"
+                  className={`settings-btn ${editModal.transportType === "streamable_http" ? "settings-btn--primary" : ""}`}
+                  onClick={() => setEditModal((prev) => ({ ...prev, transportType: "streamable_http" }))}
+                  style={{ flex: 1, minWidth: "130px", padding: "8px" }}
+                >
+                  <Globe size={14} style={{ marginRight: "4px", verticalAlign: "middle" }} />
+                  {labels.transportStreamableHttp}
+                </button>
+                <button
+                  type="button"
                   className={`settings-btn ${editModal.transportType === "sse" ? "settings-btn--primary" : ""}`}
                   onClick={() => setEditModal((prev) => ({ ...prev, transportType: "sse" }))}
-                  style={{ flex: 1, padding: "8px" }}
+                  style={{ flex: 1, minWidth: "110px", padding: "8px" }}
                 >
                   <Server size={14} style={{ marginRight: "4px", verticalAlign: "middle" }} />
                   {labels.transportSse}
@@ -1098,10 +1411,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
 
             {/* 服务唯一 ID */}
             <div>
-              <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+              <label
+                htmlFor={`${formIdPrefix}-id`}
+                style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+              >
                 {labels.idLabel}
-              </div>
+              </label>
               <input
+                id={`${formIdPrefix}-id`}
                 type="text"
                 value={editModal.id}
                 disabled={!editModal.isNew}
@@ -1122,10 +1439,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
 
             {/* 服务显示名称 */}
             <div>
-              <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+              <label
+                htmlFor={`${formIdPrefix}-name`}
+                style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+              >
                 {labels.nameLabel}
-              </div>
+              </label>
               <input
+                id={`${formIdPrefix}-name`}
                 type="text"
                 value={editModal.name}
                 onChange={(e) => setEditModal((prev) => ({ ...prev, name: e.target.value }))}
@@ -1145,10 +1466,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
 
             {/* 描述信息 */}
             <div>
-              <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+              <label
+                htmlFor={`${formIdPrefix}-desc`}
+                style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+              >
                 {labels.descLabel}
-              </div>
+              </label>
               <input
+                id={`${formIdPrefix}-desc`}
                 type="text"
                 value={editModal.description}
                 onChange={(e) => setEditModal((prev) => ({ ...prev, description: e.target.value }))}
@@ -1166,14 +1491,18 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
               />
             </div>
 
-            {/* stdio 表单项 */}
+            {/* stdio / 远程传输表单项 */}
             {editModal.transportType === "stdio" ? (
               <>
                 <div>
-                  <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+                  <label
+                    htmlFor={`${formIdPrefix}-cmd`}
+                    style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+                  >
                     {labels.commandLabel}
-                  </div>
+                  </label>
                   <input
+                    id={`${formIdPrefix}-cmd`}
                     type="text"
                     value={editModal.command}
                     onChange={(e) => setEditModal((prev) => ({ ...prev, command: e.target.value }))}
@@ -1193,10 +1522,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                 </div>
 
                 <div>
-                  <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+                  <label
+                    htmlFor={`${formIdPrefix}-args`}
+                    style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+                  >
                     {labels.argsLabel}
-                  </div>
+                  </label>
                   <input
+                    id={`${formIdPrefix}-args`}
                     type="text"
                     value={editModal.argsText}
                     onChange={(e) => setEditModal((prev) => ({ ...prev, argsText: e.target.value }))}
@@ -1216,10 +1549,14 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                 </div>
 
                 <div>
-                  <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
+                  <label
+                    htmlFor={`${formIdPrefix}-env`}
+                    style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+                  >
                     {labels.envLabel}
-                  </div>
+                  </label>
                   <textarea
+                    id={`${formIdPrefix}-env`}
                     rows={2}
                     value={editModal.envText}
                     onChange={(e) => setEditModal((prev) => ({ ...prev, envText: e.target.value }))}
@@ -1239,33 +1576,71 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                 </div>
               </>
             ) : (
-              <div>
-                <div style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}>
-                  {labels.urlLabel}
+              <>
+                <div>
+                  <label
+                    htmlFor={`${formIdPrefix}-url`}
+                    style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+                  >
+                    {labels.urlLabel}
+                  </label>
+                  <input
+                    id={`${formIdPrefix}-url`}
+                    type="text"
+                    value={editModal.url}
+                    onChange={(e) => setEditModal((prev) => ({ ...prev, url: e.target.value }))}
+                    placeholder={
+                      editModal.transportType === "streamable_http"
+                        ? labels.urlPlaceholderHttp
+                        : labels.urlPlaceholderSse
+                    }
+                    style={{
+                      width: "100%",
+                      padding: "8px 10px",
+                      borderRadius: "6px",
+                      border: "1px solid var(--dsw-alias-border-l1)",
+                      background: "var(--dsw-alias-bg-layer-2)",
+                      color: "var(--dsw-alias-label-primary)",
+                      fontSize: "12.5px",
+                      fontFamily: "monospace",
+                      boxSizing: "border-box",
+                    }}
+                  />
                 </div>
-                <input
-                  type="text"
-                  value={editModal.url}
-                  onChange={(e) => setEditModal((prev) => ({ ...prev, url: e.target.value }))}
-                  placeholder={labels.urlPlaceholder}
-                  style={{
-                    width: "100%",
-                    padding: "8px 10px",
-                    borderRadius: "6px",
-                    border: "1px solid var(--dsw-alias-border-l1)",
-                    background: "var(--dsw-alias-bg-layer-2)",
-                    color: "var(--dsw-alias-label-primary)",
-                    fontSize: "12.5px",
-                    fontFamily: "monospace",
-                    boxSizing: "border-box",
-                  }}
-                />
-              </div>
+
+                <div>
+                  <label
+                    htmlFor={`${formIdPrefix}-headers`}
+                    style={{ fontSize: "12px", fontWeight: 600, color: "var(--dsw-alias-label-primary)", display: "block", marginBottom: "4px" }}
+                  >
+                    {labels.headersLabel}
+                  </label>
+                  <textarea
+                    id={`${formIdPrefix}-headers`}
+                    rows={2}
+                    value={editModal.headersText}
+                    onChange={(e) => setEditModal((prev) => ({ ...prev, headersText: e.target.value }))}
+                    placeholder={labels.headersPlaceholder}
+                    style={{
+                      width: "100%",
+                      padding: "8px 10px",
+                      borderRadius: "6px",
+                      border: "1px solid var(--dsw-alias-border-l1)",
+                      background: "var(--dsw-alias-bg-layer-2)",
+                      color: "var(--dsw-alias-label-primary)",
+                      fontSize: "12px",
+                      fontFamily: "monospace",
+                      boxSizing: "border-box",
+                    }}
+                  />
+                </div>
+              </>
             )}
 
             {/* 测试结果提示 */}
             {modalTestResult && (
               <div
+                role={modalTestResult.success ? "status" : "alert"}
                 style={{
                   padding: "8px 12px",
                   borderRadius: "6px",
@@ -1296,7 +1671,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
               <button
                 type="button"
                 className="settings-btn"
-                onClick={handleModalTest}
+                onClick={() => void handleModalTest()}
                 disabled={modalTesting}
                 style={{ display: "inline-flex", alignItems: "center", gap: "6px" }}
               >
@@ -1315,7 +1690,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
                 <button
                   type="button"
                   className="settings-btn settings-btn--primary"
-                  onClick={handleSaveModal}
+                  onClick={() => void handleSaveModal()}
                 >
                   {labels.saveServer}
                 </button>
@@ -1330,6 +1705,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
         <div
           role="dialog"
           aria-modal="true"
+          aria-labelledby={`${formIdPrefix}-import-title`}
           style={{
             position: "fixed",
             inset: 0,
@@ -1357,12 +1733,16 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
             }}
           >
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-              <h3 style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" }}>
+              <h3
+                id={`${formIdPrefix}-import-title`}
+                style={{ margin: 0, fontSize: "15px", fontWeight: 600, color: "var(--dsw-alias-label-primary)" }}
+              >
                 {labels.importModalTitle}
               </h3>
               <button
                 type="button"
                 className="settings-link-btn"
+                aria-label={labels.cancel}
                 onClick={() => setImportModalOpen(false)}
                 style={{ padding: "4px" }}
               >
@@ -1376,7 +1756,11 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
               <code>mcpServers</code> {labels.importHintAfter}
             </p>
 
+            <label htmlFor={`${formIdPrefix}-import-json`} className="visually-hidden">
+              {labels.importTextareaLabel}
+            </label>
             <textarea
+              id={`${formIdPrefix}-import-json`}
               rows={8}
               value={importJsonText}
               onChange={(e) => setImportJsonText(e.target.value)}
@@ -1405,7 +1789,7 @@ export const McpPanel: React.FC<McpPanelProps> = ({ showToast }) => {
               <button
                 type="button"
                 className="settings-btn settings-btn--primary"
-                onClick={handleImportConfig}
+                onClick={() => void handleImportConfig()}
                 disabled={isImporting}
               >
                 {isImporting ? <Loader2 size={13} className="spin-animate" /> : <Upload size={13} />}

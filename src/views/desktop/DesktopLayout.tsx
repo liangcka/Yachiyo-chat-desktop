@@ -6,7 +6,14 @@ import { useTheme } from "../../app/use-theme";
 import { useEditorWorkspace } from "../../app/use-editor-workspace";
 import type { SharedViewProps } from "../layout-types";
 import { DesktopChatArea } from "./DesktopChatArea";
-import { OpenReviewContext, type ReviewTarget } from "../../components/chat/review-context";
+import {
+  OpenArtifactContext,
+  OpenReviewContext,
+  type ArtifactTarget,
+  type ReviewTarget,
+} from "../../components/chat/review-context";
+import type { ArtifactSelectionRequest } from "../../components/desktop/ArtifactsPaneView";
+import { isDesktopApp } from "../../services/app-platform";
 import { DesktopSidebar } from "./sidebar";
 import { DesktopTopBar } from "./DesktopTopBar";
 import { DesktopRightPane, type ReviewRequest } from "./DesktopRightPane";
@@ -180,8 +187,29 @@ export function DesktopLayout(props: SharedViewProps) {
   const [reviewRequest, setReviewRequest] = useState<ReviewRequest>();
   const handleOpenRightReview = useCallback((target?: ReviewTarget) => {
     setRightPaneOpen(true);
+    try {
+      localStorage.setItem(STORAGE_RIGHT_PANE_OPEN, "true");
+    } catch {
+      /* 隐私模式下 localStorage 不可用 */
+    }
     handleSelectRightTab("review");
     setReviewRequest((current) => ({ nonce: (current?.nonce ?? 0) + 1, ...(target !== undefined ? { target } : {}) }));
+  }, [handleSelectRightTab]);
+
+  const [artifactRequest, setArtifactRequest] = useState<ArtifactSelectionRequest>();
+  const handleOpenArtifact = useCallback((target: ArtifactTarget) => {
+    setRightPaneOpen(true);
+    try {
+      localStorage.setItem(STORAGE_RIGHT_PANE_OPEN, "true");
+    } catch {
+      /* 隐私模式下 localStorage 不可用 */
+    }
+    handleSelectRightTab("artifacts");
+    setArtifactRequest((current) => ({
+      nonce: (current?.nonce ?? 0) + 1,
+      artifactId: target.artifactId,
+      ...(target.version !== undefined ? { version: target.version } : {}),
+    }));
   }, [handleSelectRightTab]);
 
   // 拖拽态标志：拖拽期间禁用 grid 过渡动画防止抖动
@@ -211,6 +239,22 @@ export function DesktopLayout(props: SharedViewProps) {
     setSettingsTab(tab);
     setSettingsOpen(true);
   }, []);
+
+  const handleFixArtifact = useCallback(
+    (prompt: string) => {
+      if (
+        isDesktopApp() &&
+        props.llmEntries.find((entry) => entry.id === props.llmActiveEntryId) === undefined
+      ) {
+        props.showToast(props.copy.desktopKeyRequired, "error");
+        handleOpenSettings("models");
+        return;
+      }
+      switchCenterView("chat");
+      void props.controller.send(prompt);
+    },
+    [handleOpenSettings, props, switchCenterView],
+  );
 
   // 桌面端全局快捷键支持 (Ctrl/Cmd+N 新建, Ctrl/Cmd+1/2 切换视图, Ctrl/Cmd+B 切换成果面板, Ctrl/Cmd+[ 折叠侧边栏, Ctrl/Cmd+, 打开设置, Esc 关闭设置)
   useEffect(() => {
@@ -419,14 +463,16 @@ export function DesktopLayout(props: SharedViewProps) {
         <div className="desktop-shell__center" data-center-view={centerView}>
           <div className="desktop-shell__chat">
             <OpenReviewContext.Provider value={handleOpenRightReview}>
-              <DesktopChatArea
-                {...props}
-                onOpenSettings={handleOpenSettings}
-                onRenameConversation={props.onRename}
-                onToggleRightPane={toggleRightPane}
-                rightPaneOpen={rightPaneOpen}
-                resolvedTheme={resolved}
-              />
+              <OpenArtifactContext.Provider value={handleOpenArtifact}>
+                <DesktopChatArea
+                  {...props}
+                  onOpenSettings={handleOpenSettings}
+                  onRenameConversation={props.onRename}
+                  onToggleRightPane={toggleRightPane}
+                  rightPaneOpen={rightPaneOpen}
+                  resolvedTheme={resolved}
+                />
+              </OpenArtifactContext.Provider>
             </OpenReviewContext.Provider>
           </div>
 
@@ -456,6 +502,7 @@ export function DesktopLayout(props: SharedViewProps) {
             <DesktopRightPane
               activeTab={rightPaneTab}
               {...(reviewRequest !== undefined ? { reviewRequest } : {})}
+              {...(artifactRequest !== undefined ? { artifactRequest } : {})}
               editorWorkspace={editorWorkspace}
               onClose={() => {
                 setRightPaneOpen(false);
@@ -469,6 +516,7 @@ export function DesktopLayout(props: SharedViewProps) {
                 editorWorkspace.resetTabs();
                 if (activeProject !== null) emitWorkspaceFilesChanged({ workspace: activeProject });
               }}
+              onFixArtifact={handleFixArtifact}
               onOpenFile={(path) => {
                 void editorWorkspace.openFile(path);
                 switchCenterView("editor");

@@ -1692,8 +1692,13 @@ pub fn run_agent_chat_stream(
             custom_model,
         };
 
+        let resolved_window = request
+            .agent
+            .as_ref()
+            .and_then(|a| a.context_window)
+            .or_else(|| crate::gateway::agent::context_budget::model_context_window(&executor.model));
         let context_budget = ContextBudget::for_window(
-            request.agent.as_ref().and_then(|a| a.context_window),
+            resolved_window,
             estimate_tokens(&executor.system_prompt) + estimate_tokens(&serde_json::Value::from(executor.tools_schema.clone()).to_string()),
         );
         let run_id = request.agent.as_ref().and_then(|a| a.run_id.clone()).unwrap_or_else(generate_run_id);

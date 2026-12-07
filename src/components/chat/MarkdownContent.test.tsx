@@ -1,6 +1,8 @@
 import { render, screen, within } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import userEvent from "@testing-library/user-event";
+import { describe, expect, it, vi } from "vitest";
 import { MarkdownContent } from "./MarkdownContent";
+import { OpenArtifactContext } from "./review-context";
 
 describe("MarkdownContent 块级结构", () => {
   it("渲染标题与分隔线", () => {
@@ -41,5 +43,28 @@ describe("MarkdownContent 块级结构", () => {
     const { container } = render(<MarkdownContent text={"配置如下：\n\n```ts\nconst a = 1;\n```\n\n完成"} />);
     const content = container.querySelector(".markdown-content")!;
     expect([...content.children].map((child) => child.className)).toEqual(["markdown-p", "markdown-code-block", "markdown-p"]);
+  });
+
+  it("助手消息的 Artifact 折叠为可点击卡片并支持触发右侧画布预览与展开源码", async () => {
+    const user = userEvent.setup();
+    const openArtifact = vi.fn();
+    render(
+      <OpenArtifactContext.Provider value={openArtifact}>
+        <MarkdownContent
+          isAssistant
+          messageId="msg-art-1"
+          text={'请查看：\n\n<antArtifact id="demo-card" type="text/html" title="仪表盘"><div>ok</div></antArtifact>'}
+        />
+      </OpenArtifactContext.Provider>,
+    );
+
+    expect(screen.getByText("仪表盘")).toBeInTheDocument();
+    expect(screen.getByText("HTML")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "在画布预览" }));
+    expect(openArtifact).toHaveBeenCalledWith({ artifactId: "demo-card" });
+
+    await user.click(screen.getByTitle("展开源码"));
+    expect(screen.getByText("<div>ok</div>")).toBeInTheDocument();
   });
 });

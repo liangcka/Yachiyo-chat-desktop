@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../../domain/chat";
@@ -170,5 +170,193 @@ describe("ArtifactsPaneView", () => {
 
     await user.click(screen.getByRole("button", { name: /查看改动/ }));
     expect(onOpenReview).toHaveBeenCalledWith({ runId: "run-1", workspace: "D:/alpha" });
+  });
+
+  it("流式生成期间默认显示源码视图以防闪烁，闭合后自动无缝切入实时预览", () => {
+    const streamingMessages: ChatMessage[] = [
+      {
+        id: "msg-stream",
+        conversationId: "conv-1",
+        role: "assistant",
+        text: '<antArtifact id="card-app" type="text/html" title="实时卡片"><div>生成中...',
+        createdAt: 10,
+        status: "streaming",
+      },
+    ];
+
+    const { container, rerender } = render(
+      <ArtifactsPaneView messages={streamingMessages} imageUrls={new Map()} />,
+    );
+
+    // 流式期间展示源码态，且不挂载 iframe
+    expect(screen.getByRole("status")).toHaveTextContent("正在流式生成");
+    expect(screen.getByRole("tab", { name: "源码" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByRole("tab", { name: "预览" })).toBeDisabled();
+    expect(container.querySelector("iframe")).toBeNull();
+    expect(container.querySelector(".artifact-canvas__source")).toHaveTextContent("<div>生成中...");
+
+    // 代码块闭合后自动无缝切入实时预览
+    const closedMessages: ChatMessage[] = [
+      {
+        id: "msg-stream",
+        conversationId: "conv-1",
+        role: "assistant",
+        text: '<antArtifact id="card-app" type="text/html" title="实时卡片"><div>完成</div></antArtifact>',
+        createdAt: 10,
+        status: "complete",
+      },
+    ];
+    rerender(<ArtifactsPaneView messages={closedMessages} imageUrls={new Map()} />);
+
+    expect(screen.getByRole("tab", { name: "预览" })).toHaveAttribute("aria-selected", "true");
+    const iframe = container.querySelector("iframe");
+    expect(iframe).not.toBeNull();
+    expect(iframe?.getAttribute("sandbox")).toBe("allow-scripts");
+  });
+
+  it("支持同 ID 多版本切换、源码/预览切换、复制、下载、刷新与双标签页共存", async () => {
+    const user = userEvent.setup();
+    const onToast = vi.fn();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText },
+    });
+
+    const createUrlSpy = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:mock-download");
+    const revokeUrlSpy = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => undefined);
+    const clickSpy = vi.spyOn(HTMLAnchorElement.prototype, "click").mockImplementation(() => undefined);
+
+    try {
+      const messages: ChatMessage[] = [
+        {
+          id: "a1",
+          conversationId: "conv-1",
+          role: "assistant",
+          text: '<antArtifact id="proto" type="text/html" title="原型"><h1>v1</h1></antArtifact>',
+          createdAt: 10,
+          status: "complete",
+        },
+        {
+          id: "a2",
+          conversationId: "conv-1",
+          role: "assistant",
+          text: '<antArtifact id="proto" type="text/html" title="原型"><h1>v2</h1></antArtifact>',
+          createdAt: 20,
+          status: "complete",
+          toolSteps: [
+            {
+              id: "step-1",
+              name: "write_file",
+              argumentsJson: JSON.stringify({ path: "index.html", content: "<h1>v2</h1>" }),
+              result: { output: "ok", isError: false, durationMs: 10 },
+            },
+          ],
+        },
+      ];
+
+      const { container } = render(
+        <ArtifactsPaneView
+          messages={messages}
+          imageUrls={new Map()}
+          onToast={onToast}
+          resolvedTheme="light"
+        />,
+      );
+
+      // 双标签页：默认「实时产物」，可切换「执行记录」
+      expect(screen.getByRole("tab", { name: /实时产物/ })).toHaveAttribute("aria-selected", "true");
+      const versionSelect = screen.getByRole("combobox", { name: "切换产物版本" });
+      expect(versionSelect).toHaveValue("latest");
+
+      // 切回 v1 并切换到源码查看
+      await user.selectOptions(versionSelect, "1");
+      await user.click(screen.getByRole("tab", { name: "源码" }));
+      expect(container.querySelector(".artifact-canvas__source")).toHaveTextContent("<h1>v1</h1>");
+
+      // 切回最新版并复制、下载、刷新
+      await user.selectOptions(versionSelect, "latest");
+      expect(container.querySelector(".artifact-canvas__source")).toHaveTextContent("<h1>v2</h1>");
+
+      await user.click(screen.getByRole("button", { name: "复制源码" }));
+      expect(writeText).toHaveBeenCalledWith("<h1>v2</h1>");
+      expect(onToast).toHaveBeenCalledWith("已复制源码", "info");
+
+      await user.click(screen.getByRole("button", { name: "下载文件" }));
+      expect(createUrlSpy).toHaveBeenCalledTimes(1);
+      expect(clickSpy).toHaveBeenCalledTimes(1);
+      expect(revokeUrlSpy).toHaveBeenCalledWith("blob:mock-download");
+
+      await user.click(screen.getByRole("tab", { name: "预览" }));
+      const firstSrcdoc = container.querySelector("iframe")!.getAttribute("srcdoc")!;
+      await user.click(screen.getByRole("button", { name: "刷新预览" }));
+      const refreshedSrcdoc = container.querySelector("iframe")!.getAttribute("srcdoc")!;
+      expect(refreshedSrcdoc).not.toBe(firstSrcdoc);
+
+      // 切换到执行记录标签
+      await user.click(screen.getByRole("tab", { name: /执行记录/ }));
+      expect(screen.getByText("index.html")).toBeInTheDocument();
+    } finally {
+      createUrlSpy.mockRestore();
+      revokeUrlSpy.mockRestore();
+      clickSpy.mockRestore();
+    }
+  });
+
+  it("沙箱报错后点击一键修复可将 Artifact 上下文与错误堆栈回传聊天控制器", async () => {
+    const user = userEvent.setup();
+    const onFixArtifact = vi.fn();
+    const messages: ChatMessage[] = [
+      {
+        id: "m1",
+        conversationId: "conv-1",
+        role: "assistant",
+        text: '<antArtifact id="viz" type="application/vnd.ant.mermaid" title="架构图">graph TD\nA --> B</antArtifact>',
+        createdAt: 100,
+        status: "complete",
+      },
+    ];
+
+    const { container } = render(
+      <ArtifactsPaneView
+        messages={messages}
+        imageUrls={new Map()}
+        onFixArtifact={onFixArtifact}
+      />,
+    );
+
+    const iframe = container.querySelector("iframe")!;
+    const channel = /"channel":"([^"]+)"/u.exec(iframe.getAttribute("srcdoc") ?? "")![1]!;
+    const mockWin = { postMessage: vi.fn() } as unknown as Window;
+    Object.defineProperty(iframe, "contentWindow", { configurable: true, value: mockWin });
+
+    act(() => {
+      fireEvent(
+        window,
+        new MessageEvent("message", {
+          origin: "null",
+          source: mockWin,
+          data: {
+            source: "yachiyo-artifact-sandbox",
+            channel,
+            kind: "error",
+            error: {
+              phase: "render",
+              message: "Syntax error in graph",
+              stack: "Error: Syntax error in graph\n    at parse",
+            },
+          },
+        }),
+      );
+    });
+
+    await screen.findByRole("alert");
+    await user.click(screen.getByRole("button", { name: "一键修复" }));
+    expect(onFixArtifact).toHaveBeenCalledTimes(1);
+    const fixPrompt = onFixArtifact.mock.calls[0]![0] as string;
+    expect(fixPrompt).toContain('id="viz"');
+    expect(fixPrompt).toContain('title="架构图"');
+    expect(fixPrompt).toContain("Syntax error in graph");
+    expect(fixPrompt).toContain("graph TD\nA --> B");
   });
 });

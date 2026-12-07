@@ -13,6 +13,10 @@ export interface StreamChatMessage {
   /** role: "tool" 消息对应的调用 id 与工具名 */
   toolCallId?: string;
   toolName?: string;
+  /** 历史 assistant 消息的思维链原文 */
+  reasoning?: string;
+  /** 厂商原生内容块（供支持的网关跨轮原样回传） */
+  native?: unknown[];
 }
 
 export interface StreamChatRequest {

@@ -582,8 +582,15 @@ async fn handle_save_mcp_server(
     State(state): State<AppState>,
     Json(payload): Json<crate::mcp::McpServerConfig>,
 ) -> impl IntoResponse {
+    let id = payload.id.clone();
+    let enabled = payload.enabled;
     match state.mcp_manager.save_server(payload) {
-        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Ok(_) => {
+            if enabled {
+                state.mcp_manager.warmup_server(&id);
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -610,7 +617,12 @@ async fn handle_toggle_mcp_server(
     Json(payload): Json<ToggleServerRequest>,
 ) -> impl IntoResponse {
     match state.mcp_manager.toggle_server(&id, payload.enabled) {
-        Ok(_) => (StatusCode::OK, Json(serde_json::json!({ "success": true }))),
+        Ok(_) => {
+            if payload.enabled {
+                state.mcp_manager.warmup_server(&id);
+            }
+            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": e })),
@@ -634,15 +646,73 @@ async fn handle_test_mcp_server(
     }
 }
 
+async fn handle_list_mcp_statuses(State(state): State<AppState>) -> impl IntoResponse {
+    let statuses = state.mcp_manager.list_server_statuses();
+    Json(serde_json::json!({ "statuses": statuses }))
+}
+
+async fn handle_get_mcp_server_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.mcp_manager.get_server_status(&id).await {
+        Ok(status) => (StatusCode::OK, Json(serde_json::json!({ "status": status }))).into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_reconnect_mcp_server(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.mcp_manager.reconnect_server(&id).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "success": true, "status": status })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "success": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_refresh_mcp_tools(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Response {
+    match state.mcp_manager.refresh_server_tools(&id).await {
+        Ok(status) => (
+            StatusCode::OK,
+            Json(serde_json::json!({ "success": true, "status": status })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "success": false, "error": e })),
+        )
+            .into_response(),
+    }
+}
+
 async fn handle_import_mcp_config(
     State(state): State<AppState>,
     Json(payload): Json<ImportConfigRequest>,
 ) -> impl IntoResponse {
     match state.mcp_manager.import_claude_config(&payload.json) {
-        Ok(count) => (
-            StatusCode::OK,
-            Json(serde_json::json!({ "success": true, "count": count })),
-        ),
+        Ok(count) => {
+            state.mcp_manager.warmup_enabled_servers();
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({ "success": true, "count": count })),
+            )
+        }
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({ "success": false, "error": e })),
@@ -702,17 +772,24 @@ fn allowed_origins(port: u16) -> Vec<HeaderValue> {
 }
 
 pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
-    let cors = CorsLayer::new()
-        .allow_origin(AllowOrigin::list(allowed_origins(state.port)))
+    let cors = gateway_cors(state.port);
+    let index_html = dist_path.join("index.html");
+    create_api_router(state)
+        .fallback_service(ServeDir::new(&dist_path).fallback(ServeFile::new(index_html)))
+        .layer(cors)
+}
+
+fn gateway_cors(port: u16) -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins(port)))
         .allow_methods([Method::GET, Method::POST, Method::DELETE, Method::OPTIONS])
         .allow_headers(AllowHeaders::list(vec![
             header::CONTENT_TYPE,
             HeaderName::from_static(GATEWAY_TOKEN_HEADER),
-        ]));
+        ]))
+}
 
-    let index_html = dist_path.join("index.html");
-    let static_service = ServeDir::new(&dist_path).fallback(ServeFile::new(index_html));
-
+fn create_api_router(state: AppState) -> Router {
     Router::new()
         .route(
             "/api/session",
@@ -740,6 +817,10 @@ pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
         .route("/api/mcp/servers", get(handle_list_mcp_servers).post(handle_save_mcp_server))
         .route("/api/mcp/servers/{id}", delete(handle_delete_mcp_server))
         .route("/api/mcp/servers/{id}/toggle", post(handle_toggle_mcp_server))
+        .route("/api/mcp/servers/{id}/status", get(handle_get_mcp_server_status))
+        .route("/api/mcp/servers/{id}/reconnect", post(handle_reconnect_mcp_server))
+        .route("/api/mcp/servers/{id}/refresh-tools", post(handle_refresh_mcp_tools))
+        .route("/api/mcp/statuses", get(handle_list_mcp_statuses))
         .route("/api/mcp/test", post(handle_test_mcp_server))
         .route("/api/mcp/import", post(handle_import_mcp_config))
         .route("/api/mcp/export", get(handle_export_mcp_config))
@@ -748,9 +829,47 @@ pub fn create_router(state: AppState, dist_path: PathBuf) -> Router {
             state.clone(),
             require_gateway_token,
         ))
-        .fallback_service(static_service)
-        .layer(cors)
         .with_state(state)
+}
+
+fn valid_frontend_path(path: &str) -> bool {
+    !path.contains(['%', '\\', ':'])
+        && !matches!(path, "/api" | "/quick-entry.html")
+        && !path.starts_with("/api/")
+        && !path.split('/').any(|segment| matches!(segment, "." | ".."))
+}
+
+async fn embedded_frontend(
+    assets: Arc<tauri::AssetResolver<tauri::Wry>>,
+    request: axum::extract::Request,
+) -> axum::response::Response {
+    if !matches!(*request.method(), Method::GET | Method::HEAD) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let path = request.uri().path();
+    if !valid_frontend_path(path) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(asset) = assets.get(path.to_owned()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if asset.mime_type().starts_with("text/html")
+        && std::path::Path::new(path).extension().is_some_and(|ext| ext != "html")
+    {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let body = if request.method() == Method::HEAD {
+        axum::body::Body::empty()
+    } else {
+        axum::body::Body::from(asset.bytes)
+    };
+    let mut response = axum::http::Response::builder()
+        .header(header::CONTENT_TYPE, asset.mime_type)
+        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff");
+    if let Some(csp) = asset.csp_header {
+        response = response.header(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response.body(body).unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub async fn start_local_server(
@@ -760,10 +879,40 @@ pub async fn start_local_server(
     gateway_token: String,
     preferred_port: u16,
 ) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
-    let dist_path = std::env::current_dir()
-        .unwrap_or_else(|_| PathBuf::from("."))
-        .join("dist");
+    let from_executable = std::env::current_exe().ok().and_then(|path| {
+        path.parent().map(|parent| parent.join("dist"))
+    });
+    let source_dist = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../dist");
+    let dist_path = from_executable.filter(|dir| dir.join("index.html").is_file()).unwrap_or(source_dist);
+    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port,
+        move |state| create_router(state, dist_path)).await
+}
 
+pub async fn start_local_server_with_frontend(
+    key_store: Arc<KeyStore>,
+    workspace_manager: Arc<WorkspaceManager>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
+    gateway_token: String,
+    preferred_port: u16,
+    assets: tauri::AssetResolver<tauri::Wry>,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
+    let assets = Arc::new(assets);
+    start_local_server_with(key_store, workspace_manager, mcp_manager, gateway_token, preferred_port, move |state| {
+        let cors = gateway_cors(state.port);
+        create_api_router(state)
+            .fallback(move |request| embedded_frontend(Arc::clone(&assets), request))
+            .layer(cors)
+    }).await
+}
+
+async fn start_local_server_with(
+    key_store: Arc<KeyStore>,
+    workspace_manager: Arc<WorkspaceManager>,
+    mcp_manager: Arc<crate::mcp::McpManager>,
+    gateway_token: String,
+    preferred_port: u16,
+    router: impl FnOnce(AppState) -> Router,
+) -> Result<(u16, tokio::task::JoinHandle<()>), String> {
     let mut selected_port = preferred_port;
     let mut listener = None;
 
@@ -804,7 +953,7 @@ pub async fn start_local_server(
         runs: Arc::new(crate::gateway::agent::run_registry::RunRegistry::with_records(run_records)),
     };
 
-    let app = create_router(state, dist_path);
+    let app = router(state);
 
     info!("Yachiyo local server listening on http://127.0.0.1:{}", selected_port);
 
@@ -820,6 +969,17 @@ pub async fn start_local_server(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_frontend_rejects_non_asset_paths() {
+        assert!(valid_frontend_path("/"));
+        assert!(valid_frontend_path("/assets/index-a.js"));
+        assert!(!valid_frontend_path("/api/missing"));
+        assert!(!valid_frontend_path("/quick-entry.html"));
+        assert!(!valid_frontend_path("/../keys.enc"));
+        assert!(!valid_frontend_path("/%2e%2e/keys.enc"));
+        assert!(!valid_frontend_path("/C:\\keys.enc"));
+    }
 
     #[test]
     fn gateway_token_is_high_entropy_hex() {
@@ -1047,6 +1207,101 @@ mod tests {
         assert_eq!(clear_res.status(), reqwest::StatusCode::OK);
         assert!(!approvals.is_allowed(&key));
         assert!(approvals.list_persistent_rules().is_empty());
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_diagnostic_routes_enforce_auth_and_report_status() {
+        use crate::gateway::agent::permission::ApprovalRegistry;
+        use crate::gateway::agent::run_registry::RunRegistry;
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = generate_gateway_token();
+        let mcp_manager = Arc::new(crate::mcp::McpManager::new(
+            Some(dir.path().join("mcp.json")),
+            reqwest::Client::new(),
+        ));
+        mcp_manager
+            .save_server(crate::mcp::McpServerConfig {
+                id: "demo_disabled".to_string(),
+                name: "Demo Disabled".to_string(),
+                description: None,
+                enabled: false,
+                transport: crate::mcp::McpTransportConfig::StreamableHttp {
+                    url: "http://127.0.0.1:1/mcp".to_string(),
+                    headers: std::collections::HashMap::new(),
+                },
+            })
+            .unwrap();
+
+        let state = AppState {
+            key_store: Arc::new(KeyStore::at_path(dir.path().join("keys.dat"))),
+            workspace_manager: Arc::new(WorkspaceManager::new(None)),
+            http_client: reqwest::Client::new(),
+            direct_client: reqwest::Client::new(),
+            port: 0,
+            token: token.clone(),
+            approvals: Arc::new(ApprovalRegistry::with_storage(dir.path().join("approvals.json"))),
+            mcp_manager,
+            runs: Arc::new(RunRegistry::default()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = create_router(state, dir.path().join("dist"));
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        let unauth = client.get(format!("{base}/api/mcp/statuses")).send().await.unwrap();
+        assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+        let statuses: serde_json::Value = client
+            .get(format!("{base}/api/mcp/statuses"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let arr = statuses["statuses"].as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["config"]["id"], "demo_disabled");
+        assert_eq!(arr[0]["state"], "disabled");
+
+        let single: serde_json::Value = client
+            .get(format!("{base}/api/mcp/servers/demo_disabled/status"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(single["status"]["state"], "disabled");
+
+        let rec: serde_json::Value = client
+            .post(format!("{base}/api/mcp/servers/demo_disabled/reconnect"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(rec["status"]["state"], "disabled");
+
+        let missing = client
+            .post(format!("{base}/api/mcp/servers/unknown_id/refresh-tools"))
+            .header(GATEWAY_TOKEN_HEADER, token.as_str())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
         server.abort();
     }

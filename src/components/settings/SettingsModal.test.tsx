@@ -4,7 +4,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { useChatController } from "../../app/use-chat-controller";
 import type { Conversation } from "../../domain/chat";
 import { copyFor } from "../../i18n/messages";
-import type { PersistedApprovalRule } from "../../services/desktop-bridge";
+import type {
+  McpActionResult,
+  McpServerConfig,
+  McpServerStatus,
+  PersistedApprovalRule,
+} from "../../services/desktop-bridge";
 import { defaultWebSearchSettings } from "../../services/web-search-settings";
 import type { SharedViewProps } from "../../views/layout-types";
 import { SettingsModal } from "./SettingsModal";
@@ -14,6 +19,10 @@ const desktopBridgeMock = vi.hoisted(() => ({
   listPersistedApprovals: vi.fn<() => Promise<PersistedApprovalRule[] | { error: string }>>(async () => []),
   revokePersistedApproval: vi.fn<(id: string) => Promise<boolean>>(async () => true),
   clearPersistedApprovals: vi.fn<() => Promise<boolean>>(async () => true),
+  listMcpServerStatuses: vi.fn<() => Promise<McpServerStatus[]>>(async () => []),
+  reconnectMcpServer: vi.fn<(id: string) => Promise<McpActionResult>>(async () => ({ success: false })),
+  refreshMcpServerTools: vi.fn<(id: string) => Promise<McpActionResult>>(async () => ({ success: false })),
+  saveMcpServer: vi.fn<(cfg: McpServerConfig) => Promise<boolean>>(async () => true),
 }));
 
 vi.mock("../../services/app-platform", async (importOriginal) => {
@@ -31,6 +40,10 @@ vi.mock("../../services/desktop-bridge", async (importOriginal) => {
     listPersistedApprovals: () => desktopBridgeMock.listPersistedApprovals(),
     revokePersistedApproval: (id: string) => desktopBridgeMock.revokePersistedApproval(id),
     clearPersistedApprovals: () => desktopBridgeMock.clearPersistedApprovals(),
+    listMcpServerStatuses: () => desktopBridgeMock.listMcpServerStatuses(),
+    reconnectMcpServer: (id: string) => desktopBridgeMock.reconnectMcpServer(id),
+    refreshMcpServerTools: (id: string) => desktopBridgeMock.refreshMcpServerTools(id),
+    saveMcpServer: (cfg: McpServerConfig) => desktopBridgeMock.saveMcpServer(cfg),
   };
 });
 
@@ -134,6 +147,10 @@ describe("SettingsModal", () => {
     desktopBridgeMock.listPersistedApprovals.mockReset().mockResolvedValue([]);
     desktopBridgeMock.revokePersistedApproval.mockReset().mockResolvedValue(true);
     desktopBridgeMock.clearPersistedApprovals.mockReset().mockResolvedValue(true);
+    desktopBridgeMock.listMcpServerStatuses.mockReset().mockResolvedValue([]);
+    desktopBridgeMock.reconnectMcpServer.mockReset().mockResolvedValue({ success: false });
+    desktopBridgeMock.refreshMcpServerTools.mockReset().mockResolvedValue({ success: false });
+    desktopBridgeMock.saveMcpServer.mockReset().mockResolvedValue(true);
   });
 
   afterEach(() => {
@@ -357,5 +374,137 @@ describe("SettingsModal", () => {
     await user.click(screen.getByRole("button", { name: "确认全部撤销" }));
     await waitFor(() => expect(desktopBridgeMock.clearPersistedApprovals).toHaveBeenCalledTimes(1));
     expect(await screen.findByText("暂无永久授权规则。")).toBeInTheDocument();
+  });
+
+  it("常规标签页在桌面端展示 MCP 扩展服务概览并可一键跳转 MCP 页", async () => {
+    desktopBridgeMock.desktop = true;
+    desktopBridgeMock.listMcpServerStatuses.mockResolvedValue([
+      {
+        config: {
+          id: "sqlite_db",
+          name: "SQLite 服务",
+          enabled: true,
+          transport: { type: "stdio", command: "uvx", args: ["mcp-server-sqlite"], env: {} },
+        },
+        state: "connected",
+        is_online: true,
+        tool_count: 1,
+        tools: [{ name: "query", inputSchema: {} }],
+        last_error: null,
+        stderr_logs: [],
+        reconnect_attempts: 0,
+        last_connected_at: 1700000000000,
+      },
+    ]);
+
+    const user = userEvent.setup();
+    render(<SettingsModal open={true} onClose={vi.fn()} shared={createMockSharedProps()} initialTab="general" />);
+
+    expect(await screen.findByText("已配置 1 个外部服务 · 已连接 1 个")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "管理 MCP 服务" }));
+    expect(await screen.findByText("SQLite 服务")).toBeInTheDocument();
+  });
+
+  it("MCP 标签页展示连接状态、stderr 诊断日志并支持手动重连与刷新工具", async () => {
+    desktopBridgeMock.desktop = true;
+    const stdioErrorStatus: McpServerStatus = {
+      config: {
+        id: "sqlite_db",
+        name: "SQLite 服务",
+        enabled: true,
+        transport: { type: "stdio", command: "uvx", args: ["mcp-server-sqlite"], env: {} },
+      },
+      state: "error",
+      is_online: false,
+      tool_count: 0,
+      tools: [],
+      last_error: "MCP 子进程意外退出 (code=1)",
+      stderr_logs: ["Error: database file missing", "traceback line 2"],
+      reconnect_attempts: 2,
+      last_connected_at: null,
+    };
+    const stdioConnectedStatus: McpServerStatus = {
+      ...stdioErrorStatus,
+      state: "connected",
+      is_online: true,
+      tool_count: 1,
+      tools: [{ name: "query", description: "执行 SQL 查询", inputSchema: { type: "object" } }],
+      last_error: null,
+      reconnect_attempts: 0,
+    };
+    const refreshedStatus: McpServerStatus = {
+      ...stdioConnectedStatus,
+      tool_count: 2,
+      tools: [
+        { name: "query", description: "执行 SQL 查询", inputSchema: { type: "object" } },
+        { name: "list_tables", description: "列出表", inputSchema: { type: "object" } },
+      ],
+    };
+
+    desktopBridgeMock.listMcpServerStatuses.mockResolvedValue([stdioErrorStatus]);
+    desktopBridgeMock.reconnectMcpServer.mockResolvedValue({
+      success: true,
+      status: stdioConnectedStatus,
+    });
+    desktopBridgeMock.refreshMcpServerTools.mockResolvedValue({
+      success: true,
+      status: refreshedStatus,
+    });
+
+    const user = userEvent.setup();
+    const shared = createMockSharedProps();
+    render(<SettingsModal open={true} onClose={vi.fn()} shared={shared} initialTab="mcp" />);
+
+    expect(await screen.findByText("SQLite 服务")).toBeInTheDocument();
+    expect(screen.getByText("异常")).toBeInTheDocument();
+    expect(screen.getByText("MCP 子进程意外退出 (code=1)")).toBeInTheDocument();
+
+    // 展开 stderr 诊断日志
+    await user.click(screen.getByRole("button", { name: "查看 SQLite 服务 stderr 诊断日志" }));
+    expect(await screen.findByText(/Error: database file missing/)).toBeInTheDocument();
+    expect(screen.getByText(/traceback line 2/)).toBeInTheDocument();
+
+    // 手动重连后更新为已连接状态与工具数量
+    await user.click(screen.getByRole("button", { name: "重连 SQLite 服务" }));
+    await waitFor(() => expect(desktopBridgeMock.reconnectMcpServer).toHaveBeenCalledWith("sqlite_db"));
+    expect(await screen.findByText("已连接")).toBeInTheDocument();
+    expect(screen.getByText("mcp__sqlite_db__query")).toBeInTheDocument();
+
+    // 手动刷新工具列表
+    await user.click(screen.getByRole("button", { name: "刷新 SQLite 服务 工具列表" }));
+    await waitFor(() => expect(desktopBridgeMock.refreshMcpServerTools).toHaveBeenCalledWith("sqlite_db"));
+    expect(await screen.findByText("mcp__sqlite_db__list_tables")).toBeInTheDocument();
+  });
+
+  it("MCP 标签页支持新增 Streamable HTTP 服务并解析自定义请求头", async () => {
+    desktopBridgeMock.desktop = true;
+    desktopBridgeMock.listMcpServerStatuses.mockResolvedValue([]);
+
+    const user = userEvent.setup();
+    render(<SettingsModal open={true} onClose={vi.fn()} shared={createMockSharedProps()} initialTab="mcp" />);
+
+    await user.click(await screen.findByRole("button", { name: "添加 MCP 服务" }));
+    await user.click(screen.getByRole("button", { name: "Streamable HTTP" }));
+    fireEvent.change(screen.getByLabelText(/服务 ID/), { target: { value: "cloud_tools" } });
+    fireEvent.change(screen.getByLabelText("显示名称"), { target: { value: "云端工具网关" } });
+    fireEvent.change(screen.getByLabelText(/服务 URL/), { target: { value: "https://mcp.example.com/mcp" } });
+    fireEvent.change(screen.getByLabelText(/自定义请求头/), {
+      target: { value: "Authorization: Bearer secret123" },
+    });
+    await user.click(screen.getByRole("button", { name: "保存服务" }));
+
+    await waitFor(() =>
+      expect(desktopBridgeMock.saveMcpServer).toHaveBeenCalledWith({
+        id: "cloud_tools",
+        name: "云端工具网关",
+        description: undefined,
+        enabled: true,
+        transport: {
+          type: "streamable_http",
+          url: "https://mcp.example.com/mcp",
+          headers: { Authorization: "Bearer secret123" },
+        },
+      }),
+    );
   });
 });

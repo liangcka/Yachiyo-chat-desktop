@@ -1,49 +1,30 @@
-import { isDesktopApp } from "./app-platform";
-import { apiFetch } from "./api-origins";
+import type { McpServerConfig } from "./desktop-bridge";
 
-export type McpTransportType = "stdio" | "sse";
-
-export interface McpTransportStdio {
-  type: "stdio";
-  command: string;
-  args: string[];
-  env?: Record<string, string>;
-}
-
-export interface McpTransportSse {
-  type: "sse";
-  url: string;
-  headers?: Record<string, string>;
-}
-
-export type McpTransportConfig = McpTransportStdio | McpTransportSse;
-
-export interface McpServerConfig {
-  id: string;
-  name: string;
-  description?: string;
-  enabled: boolean;
-  transport: McpTransportConfig;
-}
-
-export interface McpTool {
-  name: string;
-  description?: string;
-  inputSchema: {
-    type?: string;
-    properties?: Record<string, unknown>;
-    required?: string[];
-    [key: string]: unknown;
-  };
-}
-
-export interface McpServerStatus {
-  config: McpServerConfig;
-  is_online: boolean;
-  tool_count: number;
-  tools: McpTool[];
-  last_error?: string;
-}
+export {
+  BUILTIN_DESKTOP_CONTROL_ID,
+  deleteMcpServer,
+  exportClaudeMcpConfig,
+  getMcpServerStatus,
+  importClaudeMcpConfig,
+  listMcpServers,
+  listMcpServerStatuses,
+  mcpBridge,
+  reconnectMcpServer,
+  refreshMcpServerTools,
+  saveMcpServer,
+  testMcpServer,
+  toggleMcpServer,
+  type McpActionResult,
+  type McpConnectionState,
+  type McpServerConfig,
+  type McpServerStatus,
+  type McpTool,
+  type McpTransportConfig,
+  type McpTransportSse,
+  type McpTransportStdio,
+  type McpTransportStreamableHttp,
+  type McpTransportType,
+} from "./desktop-bridge";
 
 /** 常用内置 MCP 模版预设 */
 export interface McpPreset {
@@ -55,9 +36,6 @@ export interface McpPreset {
   category: "database" | "filesystem" | "developer" | "web" | "general";
   config: McpServerConfig;
 }
-
-/** 内置电脑控制的服务 ID：由桌面端进程内原生执行，启停在设置「插件」页，不在 MCP 面板中展示 */
-export const BUILTIN_DESKTOP_CONTROL_ID = "windows_mcp";
 
 export const MCP_PRESETS: McpPreset[] = [
   {
@@ -137,15 +115,33 @@ export const MCP_PRESETS: McpPreset[] = [
     },
   },
   {
+    id: "remote_http",
+    name: "远程 Streamable HTTP 服务",
+    description: "通过标准 MCP Streamable HTTP 协议连接远程工具网关",
+    ja: { name: "リモート Streamable HTTP サーバー", description: "標準の MCP Streamable HTTP プロトコルでリモートツールゲートウェイに接続します" },
+    category: "general",
+    config: {
+      id: "remote_http",
+      name: "远程 Streamable HTTP 服务",
+      description: "基于 Streamable HTTP (2025-03-26) 的远程 MCP 服务端",
+      enabled: true,
+      transport: {
+        type: "streamable_http",
+        url: "http://127.0.0.1:8000/mcp",
+        headers: {},
+      },
+    },
+  },
+  {
     id: "remote_sse",
-    name: "远程 SSE / HTTP 服务",
-    description: "连接局域网或云端提供的标准 MCP SSE 端点",
-    ja: { name: "リモート SSE / HTTP サーバー", description: "LAN やクラウドで提供される標準 MCP SSE エンドポイントに接続します" },
+    name: "远程长驻 SSE 服务",
+    description: "连接局域网或云端提供的长驻 MCP HTTP+SSE 端点",
+    ja: { name: "リモート常駐 SSE サーバー", description: "LAN やクラウドで提供される常駐 MCP HTTP+SSE エンドポイントに接続します" },
     category: "general",
     config: {
       id: "remote_sse",
-      name: "远程 MCP 服务",
-      description: "通过 HTTP/SSE 协议连接的独立 MCP 服务端",
+      name: "远程 MCP SSE 服务",
+      description: "通过长驻 HTTP/SSE 协议连接的独立 MCP 服务端",
       enabled: true,
       transport: {
         type: "sse",
@@ -155,185 +151,6 @@ export const MCP_PRESETS: McpPreset[] = [
     },
   },
 ];
-
-/** 获取所有配置的 MCP 服务列表 */
-export async function listMcpServers(): Promise<McpServerConfig[]> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return await invoke<McpServerConfig[]>("list_mcp_servers");
-    } catch (e) {
-      console.warn("Tauri list_mcp_servers 调用失败，回退到 HTTP API:", e);
-    }
-  }
-
-  try {
-    const res = await apiFetch("/api/mcp/servers", { method: "GET" });
-    if (!res.ok) return [];
-    const data = (await res.json()) as { servers?: McpServerConfig[] };
-    return data.servers ?? [];
-  } catch {
-    return [];
-  }
-}
-
-/** 保存或新增单个 MCP 服务 */
-export async function saveMcpServer(config: McpServerConfig): Promise<boolean> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("save_mcp_server", { config });
-      return true;
-    } catch (e) {
-      console.warn("Tauri save_mcp_server 失败，尝试 HTTP API:", e);
-    }
-  }
-
-  try {
-    const res = await apiFetch("/api/mcp/servers", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(config),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-/** 删除 MCP 服务 */
-export async function deleteMcpServer(id: string): Promise<boolean> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("delete_mcp_server", { id });
-      return true;
-    } catch (e) {
-      console.warn("Tauri delete_mcp_server 失败，尝试 HTTP API:", e);
-    }
-  }
-
-  try {
-    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}`, {
-      method: "DELETE",
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-/** 启用或禁用 MCP 服务 */
-export async function toggleMcpServer(id: string, enabled: boolean): Promise<boolean> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("toggle_mcp_server", { id, enabled });
-      return true;
-    } catch (e) {
-      console.warn("Tauri toggle_mcp_server 失败，尝试 HTTP API:", e);
-    }
-  }
-
-  try {
-    const res = await apiFetch(`/api/mcp/servers/${encodeURIComponent(id)}/toggle`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ enabled }),
-    });
-    return res.ok;
-  } catch {
-    return false;
-  }
-}
-
-/** 测试连接 MCP 服务并获取发现的工具列表 */
-export async function testMcpServer(
-  config: McpServerConfig,
-): Promise<{ success: boolean; tools?: McpTool[]; error?: string }> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const tools = await invoke<McpTool[]>("test_mcp_server", { config });
-      return { success: true, tools };
-    } catch (error) {
-      return { success: false, error: String(error) };
-    }
-  }
-
-  try {
-    const res = await apiFetch("/api/mcp/test", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(config),
-    });
-    const data = (await res.json()) as { success: boolean; tools?: McpTool[]; error?: string };
-    return data;
-  } catch (error) {
-    return { success: false, error: String(error) };
-  }
-}
-
-/** 获取特定服务的状态与已缓存工具 */
-export async function getMcpServerStatus(id: string): Promise<McpServerStatus | null> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return await invoke<McpServerStatus>("get_mcp_server_status", { id });
-    } catch {
-      return null;
-    }
-  }
-  return null;
-}
-
-/** 从 Claude Desktop 兼容 JSON 中导入配置 */
-export async function importClaudeMcpConfig(
-  jsonStr: string,
-): Promise<{ success: boolean; count?: number; error?: string }> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      const count = await invoke<number>("import_claude_mcp_config", { json: jsonStr });
-      return { success: true, count };
-    } catch (error) {
-      return { success: false, error: String(error) };
-    }
-  }
-
-  try {
-    const res = await apiFetch("/api/mcp/import", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ json: jsonStr }),
-    });
-    const data = (await res.json()) as { success: boolean; count?: number; error?: string };
-    return data;
-  } catch (error) {
-    return { success: false, error: String(error) };
-  }
-}
-
-/** 导出为 Claude Desktop 兼容 JSON 配置 */
-export async function exportClaudeMcpConfig(): Promise<string | null> {
-  if (isDesktopApp()) {
-    try {
-      const { invoke } = await import("@tauri-apps/api/core");
-      return await invoke<string>("export_claude_mcp_config");
-    } catch {
-      return null;
-    }
-  }
-
-  try {
-    const res = await apiFetch("/api/mcp/export", { method: "GET" });
-    if (!res.ok) return null;
-    const data = (await res.json()) as { success: boolean; config?: string };
-    return data.config ?? null;
-  } catch {
-    return null;
-  }
-}
 
 /** 解析形如 mcp__server_id__tool_name 的工具名 */
 export function parseMcpToolName(

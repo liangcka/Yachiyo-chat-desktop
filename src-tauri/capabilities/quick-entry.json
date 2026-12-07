@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-entry",
+  "description": "快速提问窗口接收原生聚焦事件",
+  "local": true,
+  "windows": ["quick_entry"],
+  "platforms": ["windows", "macOS", "linux"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

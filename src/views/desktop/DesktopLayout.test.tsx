@@ -648,4 +648,32 @@ describe("DesktopLayout", () => {
     render(<DesktopLayout {...props} />);
     expect(overlayBridge.show).not.toHaveBeenCalled();
   });
+
+  it("点击对话中的 Artifact 卡片打开右侧实时画布，报错一键修复可回填给聊天控制器", async () => {
+    const user = userEvent.setup();
+    const props = createMockProps();
+    props.controller.messages = [
+      {
+        id: "msg-art",
+        conversationId: "conv-1",
+        role: "assistant",
+        text: '请看结果：\n<antArtifact id="broken-ui" type="application/vnd.ant.react" title="坏掉组件">export default function X(){ return <div><span></div>; }</antArtifact>',
+        status: "complete",
+        createdAt: 100,
+      },
+    ];
+
+    render(<DesktopLayout {...props} />);
+    await user.click(screen.getByRole("button", { name: "在画布预览" }));
+
+    const pane = screen.getByRole("complementary", { name: "成果与多功能审阅面板" });
+    expect(within(pane).getByRole("tab", { name: /实时产物/ })).toHaveAttribute("aria-selected", "true");
+
+    const fixBtn = await within(pane).findByRole("button", { name: "一键修复" });
+    await user.click(fixBtn);
+    expect(props.controller.send).toHaveBeenCalledTimes(1);
+    const sentPrompt = (props.controller.send as ReturnType<typeof vi.fn>).mock.calls[0]![0] as string;
+    expect(sentPrompt).toContain('id="broken-ui"');
+    expect(sentPrompt).toContain("编译报错");
+  });
 });

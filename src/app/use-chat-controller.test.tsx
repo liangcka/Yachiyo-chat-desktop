@@ -806,6 +806,89 @@ describe("useChatController", () => {
     expect(chatRequest?.messages.at(-1)).toEqual({ role: "user", text: "继续聊" });
   });
 
+  it("preserves toolSteps execution records and engineering snapshot during compression", async () => {
+    const conversation: Conversation = {
+      id: "conv-tools-compress",
+      title: "工程排查",
+      locale: "zh-CN",
+      createdAt: 1,
+      updatedAt: 3,
+      workspace: "D:/repo",
+    };
+    const storedMessages: ChatMessage[] = [
+      {
+        id: "u1",
+        conversationId: conversation.id,
+        role: "user",
+        text: "请修复 router.ts 的类型报错并检查",
+        createdAt: 1,
+        status: "complete",
+      },
+      {
+        id: "a1",
+        conversationId: conversation.id,
+        role: "assistant",
+        text: "",
+        createdAt: 2,
+        status: "complete",
+        toolSteps: [
+          {
+            id: "t1",
+            name: "edit_file",
+            argumentsJson: JSON.stringify({ path: "src/router.ts", old_string: "a", new_string: "b" }),
+            result: { output: "updated", isError: false, durationMs: 10 },
+          },
+          {
+            id: "t2",
+            name: "run_command",
+            argumentsJson: JSON.stringify({ command: "npm run typecheck" }),
+            result: {
+              output: "error TS2322",
+              isError: true,
+              durationMs: 40,
+              command: {
+                executionId: "c1",
+                command: "npm run typecheck",
+                cwd: "D:/repo",
+                exitCode: 1,
+                durationMs: 40,
+                endReason: "exited",
+                exitConfirmed: true,
+                outputBytes: 12,
+                truncated: false,
+              },
+            },
+          },
+        ],
+      },
+    ];
+    const repository = repositoryWith({
+      listConversations: vi.fn(async () => [conversation]),
+      listMessages: vi.fn(async () => storedMessages),
+    });
+    const stream = vi.fn<StreamChatFunction>(async (_request, options) => {
+      options.onDelta("<conversation_memory>已修改 router.ts，typecheck 仍报错。</conversation_memory>");
+      return { truncated: false };
+    });
+
+    const { result } = renderHook(() => useChatController({ repository, streamChat: stream }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    let success = false;
+    await act(async () => {
+      success = await result.current.compressConversation();
+    });
+
+    expect(success).toBe(true);
+    const summaryRequest = stream.mock.calls[0]?.[0];
+    const serializedTexts = summaryRequest?.messages.map((m) => m.text).join("\n") ?? "";
+    expect(serializedTexts).toContain("edit_file (src/router.ts) [完成]");
+    expect(serializedTexts).toContain("run_command (npm run typecheck) [失败(exit=1)]");
+    expect(result.current.activeConversation?.summary).toContain("已修改 router.ts，typecheck 仍报错。");
+    expect(result.current.activeConversation?.summary).toContain("【工具与工程状态快照】");
+    expect(result.current.activeConversation?.summary).toContain("src/router.ts [完成]");
+  });
+
   it("loads persisted user memory and injects it into new conversations (cold start)", async () => {
     const repository = repositoryWith({
       getUserMemory: vi.fn(async () => "彩叶的名字是酒寄彩叶，喜欢草莓大福"),

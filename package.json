@@ -21,8 +21,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.app.json --pretty false && tsc --noEmit -p tsconfig.node.json --pretty false && tsc --noEmit -p functions/tsconfig.json --pretty false",
     "lint": "eslint .",
     "test": "npm run test:unit && npm run test:functions && npm run test:desktop",
-    "test:unit": "vitest run --configLoader runner --config vitest.config.ts",
-    "test:functions": "vitest run --configLoader runner --config vitest.functions.config.ts",
+    "test:unit": "node scripts/run-vitest.mjs run --config vitest.config.ts",
+    "test:functions": "node scripts/run-vitest.mjs run --configLoader runner --config vitest.functions.config.ts",
     "test:desktop": "cargo test --manifest-path src-tauri/Cargo.toml",
     "test:e2e": "playwright test",
     "test:perf": "npm run build && playwright test --config playwright.perf.config.ts",
@@ -46,9 +46,11 @@
     "dexie": "^4.4.4",
     "diff": "^9.0.0",
     "lucide-react": "^1.24.0",
+    "mermaid": "^12.4.1",
     "monaco-editor": "^0.56.0",
     "react": "^19.2.7",
-    "react-dom": "^19.2.7"
+    "react-dom": "^19.2.7",
+    "sucrase": "^3.35.1"
   },
   "devDependencies": {
     "@capacitor/cli": "^8.5.0",

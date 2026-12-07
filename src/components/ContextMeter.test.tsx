@@ -28,3 +28,36 @@ it("厂商上报缓存时显示最近一次请求的命中率，未上报时不�
   rerender(<ContextMeter messages={[message, reply({ promptTokens: 20_000 })]} />);
   expect(screen.getByRole("dialog")).not.toHaveTextContent("缓存命中");
 });
+
+it("桌面端根据真实系统、工具、技能与模型窗口计算占用百分比", () => {
+  const heavyToolRun: ChatMessage = {
+    id: "tool-heavy",
+    conversationId: "c",
+    role: "assistant",
+    text: "处理完",
+    createdAt: 3,
+    status: "complete",
+    toolSteps: [
+      {
+        id: "s1",
+        name: "read_file",
+        argumentsJson: '{"path":"a.ts"}',
+        result: { output: "a".repeat(140_000), isError: false, durationMs: 20 },
+      },
+    ],
+  };
+  render(
+    <ContextMeter
+      messages={[heavyToolRun]}
+      isDesktop
+      contextLimit={128_000}
+      hasWorkspace
+      activeSkills={[{ content: "s".repeat(2_200) }]}
+    />,
+  );
+  const button = screen.getByRole("button", { name: /上下文已用/ });
+  fireEvent.mouseEnter(button.parentElement!);
+  const dialog = screen.getByRole("dialog");
+  expect(dialog).toHaveTextContent("/ 128k");
+  expect(dialog).not.toHaveTextContent("~1k");
+});

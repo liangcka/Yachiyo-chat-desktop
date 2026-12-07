@@ -95,8 +95,9 @@ export function requestHistory(
     if (message === undefined) continue;
     const text = truncateUnicode(message.text + (supplementNotes.get(index) ?? ""), maximumRequestMessageCharacters);
     const isLastMessage = index === eligible.length - 1;
-    // 只发了图的消息正文为空，仍要留在上下文里，否则模型回看不到这张图
-    if (!isLastMessage && text.trim().length === 0 && message.imageId === undefined) continue;
+    // 只发了图或仅包含 Agent 工具步骤的助手消息正文可为空，仍须保留在历史切片中
+    const hasToolSteps = message.toolSteps !== undefined && message.toolSteps.length > 0;
+    if (!isLastMessage && text.trim().length === 0 && message.imageId === undefined && !hasToolSteps) continue;
     const characterLength = [...text].length;
     if (totalCharacters + characterLength > maximumRequestCharacters) break;
     if (oldestFirst) selected.push({ message, text });

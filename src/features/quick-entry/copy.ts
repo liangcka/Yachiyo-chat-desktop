@@ -1,0 +1,61 @@
+import type { Locale } from "../../domain/chat";
+
+const zh = {
+  title: "快速提问",
+  placeholder: "向八千代提问…",
+  send: "发送",
+  close: "隐藏窗口",
+  clipboard: "剪贴板",
+  windowTitle: "前台窗口标题",
+  clipboardToggle: "唤起时读取剪贴板文本",
+  windowTitleToggle: "唤起时读取前台窗口标题",
+  keys: "Enter 发送 · Shift + Enter 换行 · Esc 隐藏",
+  busy: "主窗口暂时无法接收。请在会话就绪或移除待发送图片后重试。",
+  submitError: "发送失败，请重试。",
+  enable: "启用全局快捷键",
+  shortcut: "全局快捷键",
+  hint: "例如 Alt+Space 或 Ctrl+Shift+K。",
+  active: (shortcut: string) => `已注册 ${shortcut}`,
+  disabled: "全局快捷键已关闭。",
+  conflict: "快捷键注册失败，可能已被系统或其他应用占用。请改键后保存。",
+  invalid: "请输入带 Alt、Ctrl 或系统键的组合快捷键。",
+  unavailable: "系统快捷键服务不可用。仍可在此打开浮窗。",
+  openError: "无法打开快速提问窗口。",
+  storage: "快捷键设置保存失败，请重试。",
+  loading: "正在读取快捷键设置…",
+  loadError: "无法读取快捷键设置。",
+  open: "打开浮窗",
+  save: "保存快捷键设置",
+};
+
+const ja: typeof zh = {
+  title: "クイック入力",
+  placeholder: "八千代に質問する…",
+  send: "送信",
+  close: "ウィンドウを隠す",
+  clipboard: "クリップボード",
+  windowTitle: "前面ウィンドウのタイトル",
+  clipboardToggle: "起動時にクリップボードのテキストを取得",
+  windowTitleToggle: "起動時に前面ウィンドウのタイトルを取得",
+  keys: "Enter で送信 · Shift + Enter で改行 · Esc で隠す",
+  busy: "メイン画面は現在受信できません。会話が利用可能になってから、または添付画像を外して再試行してください。",
+  submitError: "送信に失敗しました。再試行してください。",
+  enable: "グローバルショートカットを有効にする",
+  shortcut: "グローバルショートカット",
+  hint: "例：Alt+Space または Ctrl+Shift+K。",
+  active: (shortcut) => `${shortcut} を登録しました`,
+  disabled: "グローバルショートカットは無効です。",
+  conflict: "ショートカットを登録できませんでした。システムや他のアプリが使用している場合があります。別のキーを設定してください。",
+  invalid: "Alt、Ctrl、またはシステムキーを含むキーの組み合わせを入力してください。",
+  unavailable: "システムのショートカット機能を利用できません。ここからウィンドウを開けます。",
+  openError: "クイック入力ウィンドウを開けませんでした。",
+  storage: "ショートカット設定を保存できませんでした。再試行してください。",
+  loading: "ショートカット設定を読み込み中…",
+  loadError: "ショートカット設定を読み込めませんでした。",
+  open: "ウィンドウを開く",
+  save: "ショートカット設定を保存",
+};
+
+export function quickEntryCopy(locale: Locale): typeof zh {
+  return locale === "ja-JP" ? ja : zh;
+}

@@ -116,10 +116,30 @@ export const PROVIDER_METADATA: Readonly<Record<ProviderId, LlmProviderMeta>> = 
     id: "claude",
     group: "international",
     label: "Anthropic (Claude)",
-    models: ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"],
+    models: [
+      "claude-fable-5-2",
+      "claude-fable-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-fable-5",
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-haiku-4-5",
+    ],
     defaultModel: "claude-sonnet-5-5",
     supportsImage: true,
-    imageModels: ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"],
+    imageModels: [
+      "claude-fable-5-2",
+      "claude-fable-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-fable-5",
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-haiku-4-5",
+    ],
   },
   gemini: {
     id: "gemini",
@@ -127,6 +147,9 @@ export const PROVIDER_METADATA: Readonly<Record<ProviderId, LlmProviderMeta>> = 
     label: "Google (Gemini)",
     models: [
       "gemini-4-argon",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
       "gemini-3.8-flash",
       "gemini-3.6-flash",
       "gemini-3.5-flash-lite",
@@ -139,6 +162,9 @@ export const PROVIDER_METADATA: Readonly<Record<ProviderId, LlmProviderMeta>> = 
     supportsImage: true,
     imageModels: [
       "gemini-4-argon",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
       "gemini-3.8-flash",
       "gemini-3.6-flash",
       "gemini-3.5-flash-lite",
@@ -435,8 +461,14 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     id: "siliconflow",
     name: "硅基流动",
     mappedProvider: "openai",
-    defaultModel: "deepseek-ai/DeepSeek-V3",
-    models: ["deepseek-ai/DeepSeek-V3", "deepseek-ai/DeepSeek-R1", "Qwen/Qwen2.5-72B-Instruct"],
+    defaultModel: "deepseek-ai/DeepSeek-V4-Flash",
+    models: [
+      "deepseek-ai/DeepSeek-V4-Flash",
+      "deepseek-ai/DeepSeek-V4-Pro",
+      "deepseek-ai/DeepSeek-V3.2",
+      "Qwen/Qwen3.5-122B-A10B",
+      "Qwen/Qwen3-Coder-30B-A3B-Instruct",
+    ],
     defaultBaseUrl: "https://api.siliconflow.cn/v1",
     keySource: "cloud.siliconflow.cn",
     supportsImage: true,
@@ -455,8 +487,16 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     id: "openrouter",
     name: "OpenRouter",
     mappedProvider: "openai",
-    defaultModel: "anthropic/claude-3.7-sonnet",
-    models: ["anthropic/claude-3.7-sonnet", "openai/gpt-4o", "deepseek/deepseek-r1", "google/gemini-2.5-flash"],
+    defaultModel: "anthropic/claude-sonnet-5.5",
+    models: [
+      "anthropic/claude-sonnet-5.5",
+      "anthropic/claude-fable-5.2",
+      "openai/gpt-6-luna",
+      "openai/gpt-6-astra",
+      "google/gemini-4-argon",
+      "deepseek/deepseek-v4.1-flash",
+      "deepseek/deepseek-v4-pro",
+    ],
     defaultBaseUrl: "https://openrouter.ai/api/v1",
     keySource: "openrouter.ai/keys",
     supportsImage: true,
@@ -495,8 +535,8 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     id: "aws",
     name: "AWS",
     mappedProvider: "claude",
-    defaultModel: "claude-sonnet-5",
-    models: ["claude-sonnet-5", "claude-haiku-4-5"],
+    defaultModel: "claude-sonnet-5-5",
+    models: ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5", "claude-sonnet-5", "claude-haiku-4-5"],
     keySource: "aws.amazon.com/bedrock",
     supportsImage: true,
   },
@@ -521,21 +561,11 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     supportsImage: true,
   },
   {
-    id: "magic_ark",
-    name: "魔力方舟",
-    mappedProvider: "openai",
-    defaultModel: "magic-v1-chat",
-    models: ["magic-v1-chat", "magic-v1-fast"],
-    defaultBaseUrl: "https://api.magicark.cn/v1",
-    keySource: "magicark.cn",
-    supportsImage: false,
-  },
-  {
     id: "ppio",
     name: "PPIO",
     mappedProvider: "openai",
-    defaultModel: "deepseek/deepseek-v3",
-    models: ["deepseek/deepseek-v3", "deepseek/deepseek-r1"],
+    defaultModel: "deepseek/deepseek-v4.1-flash",
+    models: ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro"],
     defaultBaseUrl: "https://api.ppinfra.com/v3/openai",
     keySource: "ppinfra.com",
     supportsImage: true,
@@ -572,7 +602,17 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     name: "Anthropic (Claude)",
     mappedProvider: "claude",
     defaultModel: "claude-sonnet-5-5",
-    models: ["claude-fable-5-1", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5", "claude-opus-5", "claude-sonnet-5", "claude-haiku-4-5"],
+    models: [
+      "claude-fable-5-2",
+      "claude-fable-5-1",
+      "claude-opus-5-5",
+      "claude-sonnet-5-5",
+      "claude-haiku-5-5",
+      "claude-fable-5",
+      "claude-opus-5",
+      "claude-sonnet-5",
+      "claude-haiku-4-5",
+    ],
     keySource: "console.anthropic.com",
     supportsImage: true,
   },
@@ -581,7 +621,16 @@ export const MODEL_VENDORS: readonly ModelVendorItem[] = [
     name: "Google (Gemini)",
     mappedProvider: "gemini",
     defaultModel: "gemini-3.8-flash",
-    models: ["gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro"],
+    models: [
+      "gemini-4-argon",
+      "gemini-4-carbon",
+      "gemini-4-hydrogen",
+      "gemini-4-neon",
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-pro",
+    ],
     keySource: "aistudio.google.com",
     supportsImage: true,
   },
@@ -628,5 +677,80 @@ export function isValidBaseUrl(value: string): boolean {
   const trimmed = value.trim();
   if (trimmed.length === 0 || trimmed.length > 2048) return false;
   return /^https:\/\/\S+$/u.test(trimmed);
+}
+
+/** 未显式声明上下文窗口、且不在内置映射表中的自定义模型兜底预算 */
+export const DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS = 128_000;
+
+/** 与 Rust 网关 src-tauri/src/gateway/agent/context_budget.rs 保持一致的真实模型上下文窗口表 */
+const MODEL_CONTEXT_WINDOW_PREFIXES: ReadonlyArray<readonly [string, number]> = [
+  ["gpt-6", 1_050_000],
+  ["gpt-5.6", 1_000_000],
+  ["gpt-5.5", 1_000_000],
+  ["gpt-4.1", 1_047_576],
+  ["claude-fable-5", 1_000_000],
+  ["claude-opus-5", 1_000_000],
+  ["claude-sonnet-5", 1_000_000],
+  ["claude-haiku-5", 1_000_000],
+  ["claude-haiku-4-5", 200_000],
+  ["claude-haiku-4.5", 200_000],
+  ["gemini-4", 1_048_576],
+  ["gemini-3.", 1_048_576],
+  ["deepseek-flash", 1_000_000],
+  ["deepseek-v4", 1_000_000],
+  ["deepseek-v3", 128_000],
+  ["deepseek-r1", 128_000],
+  ["glm-5.3", 1_048_576],
+  ["glm-5.2", 1_000_000],
+  ["glm-4.7", 128_000],
+  ["glm-4.6", 128_000],
+  ["glm-4v", 128_000],
+  ["step-5", 1_024_000],
+  ["step-3.7", 256_000],
+  ["step-3.5", 256_000],
+  ["step-plan", 256_000],
+  ["step-2-16k", 16_000],
+  ["step-1-8k", 8_000],
+  ["step-1v-8k", 8_000],
+  ["kimi-k3", 1_048_576],
+  ["kimi-k2.", 262_144],
+  ["qwen3.8", 1_000_000],
+  ["qwen3.7", 1_000_000],
+  ["qwen3.5", 262_144],
+  ["qwen3-", 262_144],
+  ["doubao-seed-2-1", 1_024_000],
+  ["doubao-seed-evolving", 1_024_000],
+  ["dola-seed-2-1", 1_024_000],
+  ["doubao-seed-2-0", 256_000],
+  ["seed-2-0", 256_000],
+  ["minimax-m3", 1_000_000],
+  ["mimo-v2.6", 1_000_000],
+  ["hy4", 1_048_576],
+  ["hy3", 256_000],
+  ["ernie-5.1", 128_000],
+  ["ernie-5.0", 128_000],
+  ["ernie-4.5", 128_000],
+];
+
+function stripVendorNamespace(model: string): string {
+  const trimmed = model.trim().toLowerCase();
+  const slashIndex = trimmed.lastIndexOf("/");
+  return slashIndex >= 0 ? trimmed.slice(slashIndex + 1) : trimmed;
+}
+
+/** 按模型 ID 解析官方真实上下文窗口大小；未知模型返回 undefined */
+export function lookupModelContextWindow(model: string | undefined): number | undefined {
+  if (model === undefined || model.trim() === "") return undefined;
+  const normalized = stripVendorNamespace(model);
+  return MODEL_CONTEXT_WINDOW_PREFIXES.find(([prefix]) => normalized.startsWith(prefix))?.[1];
+}
+
+/** 优先读取自定义模型的显式 contextWindow，否则按内置映射或安全默认 128K 解析 */
+export function resolveModelContextWindow(
+  config: { model?: string; custom?: { contextWindow?: number } } | undefined,
+): number {
+  return config?.custom?.contextWindow
+    ?? lookupModelContextWindow(config?.model)
+    ?? DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS;
 }
 

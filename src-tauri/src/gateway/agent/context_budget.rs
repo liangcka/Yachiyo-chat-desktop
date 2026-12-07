@@ -8,8 +8,68 @@ use crate::gateway::agent::messages::AgentMessage;
 use crate::types::ToolInvocation;
 use std::collections::{BTreeSet, HashMap};
 
-/// 未知模型窗口时采用的保守值
-pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 64_000;
+/// 未知模型窗口时采用的默认上下文容量
+pub const DEFAULT_CONTEXT_WINDOW_TOKENS: usize = 128_000;
+
+/// 与前端 src/domain/llm.ts 保持一致的模型上下文窗口映射（去掉 vendor/ 前缀后按前缀匹配）
+const MODEL_CONTEXT_WINDOW_PREFIXES: &[(&str, u32)] = &[
+    ("gpt-6", 1_050_000),
+    ("gpt-5.6", 1_000_000),
+    ("gpt-5.5", 1_000_000),
+    ("gpt-4.1", 1_047_576),
+    ("claude-fable-5", 1_000_000),
+    ("claude-opus-5", 1_000_000),
+    ("claude-sonnet-5", 1_000_000),
+    ("claude-haiku-5", 1_000_000),
+    ("claude-haiku-4-5", 200_000),
+    ("claude-haiku-4.5", 200_000),
+    ("gemini-4", 1_048_576),
+    ("gemini-3.", 1_048_576),
+    ("deepseek-flash", 1_000_000),
+    ("deepseek-v4", 1_000_000),
+    ("deepseek-v3", 128_000),
+    ("deepseek-r1", 128_000),
+    ("glm-5.3", 1_048_576),
+    ("glm-5.2", 1_000_000),
+    ("glm-4.7", 128_000),
+    ("glm-4.6", 128_000),
+    ("glm-4v", 128_000),
+    ("step-5", 1_024_000),
+    ("step-3.7", 256_000),
+    ("step-3.5", 256_000),
+    ("step-plan", 256_000),
+    ("step-2-16k", 16_000),
+    ("step-1-8k", 8_000),
+    ("step-1v-8k", 8_000),
+    ("kimi-k3", 1_048_576),
+    ("kimi-k2.", 262_144),
+    ("qwen3.8", 1_000_000),
+    ("qwen3.7", 1_000_000),
+    ("qwen3.5", 262_144),
+    ("qwen3-", 262_144),
+    ("doubao-seed-2-1", 1_024_000),
+    ("doubao-seed-evolving", 1_024_000),
+    ("dola-seed-2-1", 1_024_000),
+    ("doubao-seed-2-0", 256_000),
+    ("seed-2-0", 256_000),
+    ("minimax-m3", 1_000_000),
+    ("mimo-v2.6", 1_000_000),
+    ("hy4", 1_048_576),
+    ("hy3", 256_000),
+    ("ernie-5.1", 128_000),
+    ("ernie-5.0", 128_000),
+    ("ernie-4.5", 128_000),
+];
+
+/// 按模型 ID 解析已知的真实上下文窗口大小
+pub fn model_context_window(model: &str) -> Option<u32> {
+    let trimmed = model.trim().to_ascii_lowercase();
+    let normalized = trimmed.rsplit_once('/').map_or(trimmed.as_str(), |(_, rest)| rest);
+    MODEL_CONTEXT_WINDOW_PREFIXES
+        .iter()
+        .find(|(prefix, _)| normalized.starts_with(prefix))
+        .map(|(_, window)| *window)
+}
 /// 最近原样保留的轮数
 const KEEP_RECENT_TURNS: usize = 2;
 /// 摘要中每类条目保留的上限，避免摘要本身无限增长
@@ -248,4 +308,21 @@ pub fn compact_to_budget(
         return Err(ContextOverflow { tokens: after, budget: budget.input_tokens });
     }
     Ok(Some(Compaction { folded_turns: progress.folded_turns - folded_before, before_tokens: before, after_tokens: after }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_real_model_context_windows_and_default() {
+        assert_eq!(DEFAULT_CONTEXT_WINDOW_TOKENS, 128_000);
+        assert_eq!(model_context_window("gpt-6-astra"), Some(1_050_000));
+        assert_eq!(model_context_window("claude-fable-5-2"), Some(1_000_000));
+        assert_eq!(model_context_window("gemini-4-carbon"), Some(1_048_576));
+        assert_eq!(model_context_window("openrouter/openai/gpt-6-luna"), Some(1_050_000));
+        assert_eq!(model_context_window("deepseek-ai/DeepSeek-V4-Flash"), Some(1_000_000));
+        assert_eq!(model_context_window("step-3.7-flash"), Some(256_000));
+        assert_eq!(model_context_window("unknown-custom"), None);
+    }
 }

@@ -80,6 +80,10 @@ impl KeyStore {
         self.load(&mut cache_guard).unwrap_or_default()
     }
 
+    pub(crate) fn diagnostics_secrets(&self) -> Vec<String> {
+        self.read_data().keys.into_values().collect()
+    }
+
     /// 在持有缓存锁的前提下取出当前数据。文件存在却读不出时返回错误而不是空数据，
     /// 否则随后的任何一次保存都会把空数据写回，其余厂商的 Key 随之永久丢失
     fn load(&self, cache: &mut Option<KeyStoreData>) -> Result<KeyStoreData, String> {

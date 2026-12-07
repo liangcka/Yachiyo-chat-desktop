@@ -96,6 +96,7 @@ pub const CLAUDE_CONFIG: ProviderConfig = ProviderConfig {
     endpoint: "https://api.anthropic.com/v1/messages",
     default_model: "claude-sonnet-5-5",
     allowed_models: &[
+        "claude-fable-5-2",
         "claude-fable-5-1",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -107,6 +108,7 @@ pub const CLAUDE_CONFIG: ProviderConfig = ProviderConfig {
     ],
     supports_image: true,
     image_models: &[
+        "claude-fable-5-2",
         "claude-fable-5-1",
         "claude-opus-5-5",
         "claude-sonnet-5-5",
@@ -124,6 +126,9 @@ pub const GEMINI_CONFIG: ProviderConfig = ProviderConfig {
     default_model: "gemini-3.8-flash",
     allowed_models: &[
         "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",
@@ -135,6 +140,9 @@ pub const GEMINI_CONFIG: ProviderConfig = ProviderConfig {
     supports_image: true,
     image_models: &[
         "gemini-4-argon",
+        "gemini-4-carbon",
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
         "gemini-3.8-flash",
         "gemini-3.6-flash",
         "gemini-3.5-flash-lite",

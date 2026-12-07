@@ -8,6 +8,16 @@ use serde_json::json;
 /// GPT-6 Sol/Luna 也只在 reasoning_effort 为 none 时支持，Responses 对全部模型与思考档位开放工具调用
 pub const OPENAI_RESPONSES_ENDPOINT: &str = "https://api.openai.com/v1/responses";
 
+fn is_responses_native_items(items: &[serde_json::Value]) -> bool {
+    !items.is_empty()
+        && items.iter().all(|item| {
+            matches!(
+                item.get("type").and_then(|v| v.as_str()),
+                Some("reasoning" | "message" | "function_call")
+            ) || item.get("role").and_then(|v| v.as_str()) == Some("assistant")
+        })
+}
+
 /// Agent 模式请求体：function_call / function_call_output 输入项；
 /// store 关闭时推理项以加密内容随输出返回，同一运行内原样回传以延续推理
 pub fn build_openai_responses_agent_body(
@@ -39,7 +49,7 @@ pub fn build_openai_responses_agent_body(
                 }
                 input.push(json!({ "role": "user", "content": content }));
             }
-            AgentMessage::Assistant { native, .. } if !native.is_empty() => {
+            AgentMessage::Assistant { native, .. } if is_responses_native_items(native) => {
                 input.extend(native.iter().cloned());
             }
             AgentMessage::Assistant { text, tool_calls, .. } => {

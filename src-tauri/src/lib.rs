@@ -2,14 +2,17 @@ pub mod asset_files;
 pub mod computer;
 pub mod control_overlay;
 pub mod crypto;
+mod diagnostics;
 pub mod gateway;
 pub mod mcp;
+#[cfg(desktop)]
+mod quick_entry;
 pub mod server;
 pub mod tools;
 pub mod types;
 
 use crypto::keys::KeyStore;
-use server::http::{generate_gateway_token, start_local_server};
+use server::http::{generate_gateway_token, start_local_server_with_frontend};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::Arc;
@@ -17,7 +20,6 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, State};
 use tools::WorkspaceManager;
-use tracing::info;
 
 pub struct DesktopState {
     pub key_store: Arc<KeyStore>,
@@ -518,25 +520,35 @@ fn get_mcp_server(state: State<DesktopState>, id: String) -> Option<mcp::McpServ
 }
 
 #[tauri::command]
-fn save_mcp_server(
-    state: State<DesktopState>,
+async fn save_mcp_server(
+    state: State<'_, DesktopState>,
     config: mcp::McpServerConfig,
 ) -> Result<(), String> {
-    state.mcp_manager.save_server(config)
+    let id = config.id.clone();
+    let enabled = config.enabled;
+    state.mcp_manager.save_server(config)?;
+    if enabled {
+        state.mcp_manager.warmup_server(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
-fn delete_mcp_server(state: State<DesktopState>, id: String) -> Result<(), String> {
+async fn delete_mcp_server(state: State<'_, DesktopState>, id: String) -> Result<(), String> {
     state.mcp_manager.delete_server(&id)
 }
 
 #[tauri::command]
-fn toggle_mcp_server(
-    state: State<DesktopState>,
+async fn toggle_mcp_server(
+    state: State<'_, DesktopState>,
     id: String,
     enabled: bool,
 ) -> Result<(), String> {
-    state.mcp_manager.toggle_server(&id, enabled)
+    state.mcp_manager.toggle_server(&id, enabled)?;
+    if enabled {
+        state.mcp_manager.warmup_server(&id);
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -556,8 +568,36 @@ async fn get_mcp_server_status(
 }
 
 #[tauri::command]
-fn import_claude_mcp_config(state: State<DesktopState>, json: String) -> Result<usize, String> {
-    state.mcp_manager.import_claude_config(&json)
+async fn list_mcp_server_statuses(
+    state: State<'_, DesktopState>,
+) -> Result<Vec<mcp::McpServerStatus>, String> {
+    Ok(state.mcp_manager.list_server_statuses())
+}
+
+#[tauri::command]
+async fn reconnect_mcp_server(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<mcp::McpServerStatus, String> {
+    state.mcp_manager.reconnect_server(&id).await
+}
+
+#[tauri::command]
+async fn refresh_mcp_server_tools(
+    state: State<'_, DesktopState>,
+    id: String,
+) -> Result<mcp::McpServerStatus, String> {
+    state.mcp_manager.refresh_server_tools(&id).await
+}
+
+#[tauri::command]
+async fn import_claude_mcp_config(
+    state: State<'_, DesktopState>,
+    json: String,
+) -> Result<usize, String> {
+    let count = state.mcp_manager.import_claude_config(&json)?;
+    state.mcp_manager.warmup_enabled_servers();
+    Ok(count)
 }
 
 #[tauri::command]
@@ -586,9 +626,28 @@ fn set_computer_control_enabled(state: State<DesktopState>, enabled: bool) -> Re
     state.mcp_manager.set_computer_control_enabled(enabled)
 }
 
+fn restrict_window_commands(
+    handler: impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
+    move |invoke| {
+        // 未声明应用 ACL 的现有命令默认对同源窗口可见，浮窗只需要三项专用命令。
+        #[cfg(desktop)]
+        if invoke.message.webview().label() == quick_entry::WINDOW
+            && !matches!(
+                invoke.message.command(),
+                "get_quick_entry_context" | "hide_quick_entry" | "submit_quick_entry"
+            )
+        {
+            invoke.resolver.reject("浮窗命令不可用。");
+            return true;
+        }
+        handler(invoke)
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    info!("Starting Yachiyo Desktop App...");
+    diagnostics::install();
 
     let key_store = Arc::new(KeyStore::new());
     let workspace_manager = Arc::new(WorkspaceManager::new(None));
@@ -614,16 +673,22 @@ pub fn run() {
     let ks_for_server = Arc::clone(&key_store);
     let wm_for_server = Arc::clone(&workspace_manager);
     let mcp_for_server = Arc::clone(&mcp_manager);
+    let mcp_for_warmup = Arc::clone(&mcp_manager);
 
-    tauri::Builder::default()
-        .plugin(tauri_plugin_log::Builder::new().build())
+    let builder = tauri::Builder::default();
+    #[cfg(desktop)]
+    let builder = builder
+        .manage(quick_entry::QuickEntry::default())
+        .on_window_event(quick_entry::window_event);
+    builder
+        .plugin(diagnostics::logger())
         // 应用内更新：安装包签名由发布流程生成，公钥写在 tauri.conf.json
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         // 记住主窗口位置与尺寸；全屏控制遮罩窗口每次按需显示，不参与记忆
         .plugin(
             tauri_plugin_window_state::Builder::default()
-                .with_denylist(&["control_overlay"])
+                .with_denylist(&["control_overlay", "quick_entry"])
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
@@ -635,30 +700,43 @@ pub fn run() {
         .manage(desktop_state)
         .manage(control_overlay::ControlOverlayState::default())
         .setup(move |app| {
+            log::info!(target: "yachiyo_diagnostics", "desktop.started");
             // 上次若在电脑控制中途被强制结束，系统光标会停留在空白状态，启动时先恢复
             computer::recover_system_cursor();
             // 同步完成端口绑定再进入事件循环：前端经 get_server_port 拼网关地址，
             // 若异步绑定尚未完成，端口漂移（28888 被占用）时首批请求会打到错误端口
-            match tauri::async_runtime::block_on(start_local_server(
+            match tauri::async_runtime::block_on(start_local_server_with_frontend(
                 ks_for_server,
                 wm_for_server,
                 mcp_for_server,
                 gateway_token,
                 28888,
+                app.asset_resolver(),
             )) {
                 Ok((port, _handle)) => {
                     let state = app.state::<DesktopState>();
                     state.server_port.store(port, Ordering::SeqCst);
-                    info!("Yachiyo local HTTP backend ready on port {}", port);
+                    log::info!(target: "yachiyo_diagnostics", "gateway.ready port={port}");
                 }
                 Err(e) => {
                     eprintln!("Failed to start local HTTP server: {}", e);
+                    log::error!(target: "yachiyo_diagnostics", "gateway.start_failed");
                 }
             }
+
+            // 非阻塞预热已启用的外部 MCP 服务连接池，避免首轮对话等待冷启动
+            tauri::async_runtime::spawn(async move {
+                mcp_for_warmup.warmup_enabled_servers();
+            });
 
             // 系统托盘菜单
             let quit_i = MenuItem::with_id(app, "quit", "退出 Yachiyo Chat", true, None::<&str>)?;
             let show_i = MenuItem::with_id(app, "show", "显示窗口", true, None::<&str>)?;
+            #[cfg(desktop)]
+            let quick_i = MenuItem::with_id(app, "quick_entry", "快速提问", true, None::<&str>)?;
+            #[cfg(desktop)]
+            let menu = Menu::with_items(app, &[&show_i, &quick_i, &quit_i])?;
+            #[cfg(not(desktop))]
             let menu = Menu::with_items(app, &[&show_i, &quit_i])?;
 
             let _tray = TrayIconBuilder::new()
@@ -674,6 +752,10 @@ pub fn run() {
                             let _ = window.show();
                             let _ = window.set_focus();
                         }
+                    }
+                    #[cfg(desktop)]
+                    "quick_entry" => {
+                        let _ = quick_entry::toggle(app);
                     }
                     _ => {}
                 })
@@ -693,9 +775,30 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            #[cfg(desktop)]
+            quick_entry::setup(app.handle());
             Ok(())
         })
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(restrict_window_commands(tauri::generate_handler![
+            #[cfg(desktop)]
+            quick_entry::get_quick_entry_status,
+            #[cfg(desktop)]
+            quick_entry::set_quick_entry_preferences,
+            #[cfg(desktop)]
+            quick_entry::open_quick_entry,
+            #[cfg(desktop)]
+            quick_entry::get_quick_entry_context,
+            #[cfg(desktop)]
+            quick_entry::hide_quick_entry,
+            #[cfg(desktop)]
+            quick_entry::submit_quick_entry,
+            #[cfg(desktop)]
+            quick_entry::take_quick_entry,
+            #[cfg(desktop)]
+            quick_entry::finish_quick_entry,
+            diagnostics::preview_desktop_diagnostics,
+            diagnostics::export_desktop_diagnostics,
+            diagnostics::record_desktop_render_failure,
             get_server_port,
             get_gateway_token,
             list_configured_keys,
@@ -734,6 +837,9 @@ pub fn run() {
             toggle_mcp_server,
             test_mcp_server,
             get_mcp_server_status,
+            list_mcp_server_statuses,
+            reconnect_mcp_server,
+            refresh_mcp_server_tools,
             import_claude_mcp_config,
             export_claude_mcp_config,
             get_computer_control_state,
@@ -741,13 +847,22 @@ pub fn run() {
             control_overlay::show_control_overlay,
             control_overlay::hide_control_overlay,
             control_overlay::get_control_overlay_state,
-        ])
+        ]))
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
-        .run(|_app, event| {
-            // 托盘退出等路径不会经过遮罩的隐藏流程，退出前确保系统光标已恢复
+        .run(|app, event| {
+            // 托盘退出等路径不会经过遮罩的隐藏流程，退出前确保系统光标已恢复并清理全部 MCP 子进程
             if let tauri::RunEvent::Exit = event {
                 computer::restore_system_cursor();
+                let mcp = Arc::clone(&app.state::<DesktopState>().mcp_manager);
+                let _ = tauri::async_runtime::block_on(async move {
+                    tokio::time::timeout(
+                        std::time::Duration::from_millis(1200),
+                        mcp.shutdown_all(),
+                    )
+                    .await
+                });
+                app.state::<DesktopState>().mcp_manager.shutdown_all_sync();
             }
         });
 }
