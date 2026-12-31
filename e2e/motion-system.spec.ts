@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { enterApp } from "./helpers";
+import { enterApp, openSidebar } from "./helpers";
 
 async function sendMockMessage(page: Page): Promise<void> {
   await page.getByRole("textbox", { name: "想问什么都可以，@ 引用文件，/ 执行动作" }).fill("今天有点累");
@@ -56,6 +56,7 @@ test.describe("动效系统", () => {
     await sendMockMessage(page);
     await expectEffectiveAnimation(page.locator(".desktop-conversation-region"));
 
+    await openSidebar(page);
     await page.getByRole("button", { name: /^(用户资料与菜单|用户账户与设置)$/ }).click();
     const menu = page.getByRole("dialog", { name: "用户账户与设置菜单" });
     await expect(menu).toBeVisible();
@@ -78,6 +79,7 @@ test.describe("动效系统", () => {
     expect(composerMotion.animationName).toBe("none");
     expect(maximumCssTimeInMilliseconds(composerMotion.transitionDuration)).toBe(0);
 
+    await openSidebar(page);
     await page.getByRole("button", { name: /^(打开设置|设置)$/ }).click();
     const settings = page.getByRole("dialog", { name: "设置中心" });
     await expect(settings).toBeVisible();

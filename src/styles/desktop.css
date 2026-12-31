@@ -8193,8 +8193,23 @@
     padding: 0 8px;
   }
 
+  /* 宽度不够并排：中栏占满，展开的侧栏与右侧面板都盖在上面，同时打开时侧栏在最上层 */
   .desktop-shell {
-    grid-template-columns: 64px minmax(0, 1fr) !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+
+  .desktop-shell__sidebar {
+    position: absolute;
+    z-index: 41;
+    inset: 0 auto 0 0;
+  }
+
+  .desktop-shell__sidebar > .desktop-sidebar {
+    width: min(260px, calc(100vw - 64px));
+  }
+
+  .desktop-shell__sidebar > .drag-handle {
+    display: none;
   }
 
   .desktop-shell__center {
@@ -8204,7 +8219,7 @@
   .desktop-shell__details {
     position: absolute;
     z-index: 40;
-    inset: 0 0 0 64px;
+    inset: 0;
     margin: 0;
   }
 

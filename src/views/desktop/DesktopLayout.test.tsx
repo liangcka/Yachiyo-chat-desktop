@@ -440,6 +440,25 @@ describe("DesktopLayout", () => {
     }
   });
 
+  it.each([
+    { name: "侧栏盖在对话上时，选择对话后自动收起", width: 700, sidebars: 0 },
+    { name: "侧栏与对话并排时，选择对话后仍然展开", width: 800, sidebars: 1 },
+  ])("$name", async ({ width, sidebars }) => {
+    const originalWidth = window.innerWidth;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: width });
+    try {
+      const user = userEvent.setup();
+      const props = createMockProps();
+      render(<DesktopLayout {...props} />);
+      await user.click(screen.getByTitle("展开侧边栏 (Ctrl+[)"));
+      await user.click(within(screen.getByRole("complementary", { name: "桌面导航与历史会话" })).getByText("第二次探索"));
+      expect(props.controller.selectConversation).toHaveBeenCalledWith("conv-2");
+      expect(screen.queryAllByRole("complementary", { name: "桌面导航与历史会话" })).toHaveLength(sidebars);
+    } finally {
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: originalWidth });
+    }
+  });
+
   it("空白对话只显示输入框与上方的项目选择", () => {
     platform.desktop = true;
     const props = createMockProps();

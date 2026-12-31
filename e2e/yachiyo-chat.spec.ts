@@ -1,5 +1,5 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import { enterApp } from "./helpers";
+import { closeSidebar, enterApp, hasNarrowViewport, openSidebar } from "./helpers";
 
 async function sendMockMessage(page: Page): Promise<void> {
   await page.getByRole("textbox", { name: "想问什么都可以，@ 引用文件，/ 执行动作" }).fill("今天有点累");
@@ -27,6 +27,7 @@ async function verticalGap(upper: Locator, lower: Locator): Promise<number> {
 
 test("侧栏账户菜单可打开并用 Escape 关闭", async ({ page }) => {
   await enterApp(page);
+  await openSidebar(page);
   const button = page.getByRole("button", { name: /^(用户资料与菜单|用户账户与设置)$/ });
   await button.click();
   await expect(button).toHaveAttribute("aria-expanded", "true");
@@ -35,6 +36,25 @@ test("侧栏账户菜单可打开并用 Escape 关闭", async ({ page }) => {
   await page.keyboard.press("Escape");
   await expect(menu).not.toBeVisible();
   await expect(button).toHaveAttribute("aria-expanded", "false");
+});
+
+test("窄屏的侧栏收起时不占位，展开时盖在对话上，打开别的内容后自动收起", async ({ page }) => {
+  test.skip(!hasNarrowViewport(page), "宽屏的侧栏与对话并排");
+  await enterApp(page);
+  const { width } = page.viewportSize()!;
+  const center = page.locator(".desktop-shell__center");
+  await expect.poll(() => center.boundingBox()).toMatchObject({ x: 0, width });
+
+  await openSidebar(page);
+  const sidebar = page.getByRole("complementary", { name: "桌面导航与历史会话" });
+  expect((await sidebar.boundingBox())!.width).toBeGreaterThanOrEqual(240);
+  await expect.poll(() => center.boundingBox()).toMatchObject({ x: 0, width });
+  const settings = (await page.getByRole("button", { name: "打开设置" }).boundingBox())!;
+  const account = (await page.getByRole("button", { name: "用户资料与菜单" }).boundingBox())!;
+  expect(settings.x + settings.width).toBeLessThanOrEqual(account.x);
+
+  await sidebar.getByRole("button", { name: "新建对话" }).click();
+  await expect(sidebar).toBeHidden();
 });
 
 test.describe("基础聊天布局", () => {
@@ -104,11 +124,13 @@ test("流式回复保持窗口内布局且无控制台错误", async ({ page }, 
 
 test("切换日文、提供附件入口，并在离线时禁止发送", async ({ context, page }) => {
   await enterApp(page);
+  await openSidebar(page);
   await page.getByRole("button", { name: /^(用户资料与菜单|用户账户与设置)$/ }).click();
   await page.getByRole("button", { name: "选择语言" }).click();
   const input = page.getByRole("textbox", { name: "何でも聞いてね。@ でファイル参照、/ でアクション" });
   await expect(input).toBeVisible();
   await page.keyboard.press("Escape");
+  await closeSidebar(page);
   const attachment = page.locator('input[type="file"]');
   await expect(attachment).toHaveAttribute("multiple", "");
   await expect(attachment).toBeHidden();

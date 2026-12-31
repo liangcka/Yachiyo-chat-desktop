@@ -51,6 +51,8 @@ const SIDEBAR_MAX = 400;
 const SIDEBAR_DEFAULT = 260;
 /** 视口窄于该宽度时侧栏在显示层默认折叠（不改写用户偏好与持久化宽度），可经标题栏按钮临时展开 */
 const NARROW_VIEWPORT = 900;
+/** 不超过该宽度时并排放不下，展开的侧栏盖在对话上。与 desktop.css 里 760px 的规则一致 */
+const OVERLAY_VIEWPORT = 760;
 
 const RIGHT_PANE_MIN = 320;
 const RIGHT_PANE_MAX = 760;
@@ -308,7 +310,7 @@ export function DesktopLayout(props: SharedViewProps) {
   const [dragging, setDragging] = useState(false);
   const layoutRef = useRef<HTMLDivElement>(null);
 
-  // 窄视口自适应：视口 < 900px 时强制 rail 折叠；恢复宽视口时还原用户折叠偏好
+  // 窄视口自适应：视口 < 900px 时强制收起侧栏；恢复宽视口时还原用户折叠偏好
   const [viewportWidth, setViewportWidth] = useState(() => window.innerWidth);
 
   useEffect(() => {
@@ -326,6 +328,11 @@ export function DesktopLayout(props: SharedViewProps) {
     if (narrowViewport) setNarrowSidebarOpen((open) => !open);
     else setUserSidebarCollapsed((current) => !current);
   }, [narrowViewport]);
+
+  /** 侧栏盖在对话上时，从里面打开别的内容后要收起，否则正好把它挡住 */
+  const leaveSidebar = () => {
+    if (viewportWidth <= OVERLAY_VIEWPORT) setNarrowSidebarOpen(false);
+  };
 
   const handleOpenSettings = useCallback((tab: SettingsTabKey = "general") => {
     setSettingsTab(tab);
@@ -599,11 +606,11 @@ export function DesktopLayout(props: SharedViewProps) {
                 onArchiveConversation={props.onArchive}
                 onDeleteConversation={props.onDelete}
                 onLocale={props.onLocale}
-                onNewChat={startNewChat}
-                onOpenSettings={handleOpenSettings}
+                onNewChat={() => { leaveSidebar(); return startNewChat(); }}
+                onOpenSettings={(tab) => { leaveSidebar(); handleOpenSettings(tab); }}
                 onRenameConversation={props.onRename}
-                onSelectConversation={showConversation}
-                onSelectRightTab={(tab) => { handleSelectRightTab(tab); setRightPaneOpen(tab !== "none"); }}
+                onSelectConversation={(id) => { leaveSidebar(); return showConversation(id); }}
+                onSelectRightTab={(tab) => { leaveSidebar(); handleSelectRightTab(tab); setRightPaneOpen(tab !== "none"); }}
                 onSignOut={props.onSignOut}
                 onToggleTheme={handleToggleTheme}
                 resolvedTheme={resolved}
