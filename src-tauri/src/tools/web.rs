@@ -1,10 +1,12 @@
 use crate::tools::floor_char_boundary;
 use regex::Regex;
 use std::sync::OnceLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const BROWSER_USER_AGENT: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+/// 抓取一个网页的总时限，跳转与读取正文都算在内
+const PAGE_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_SEARCH_RESULTS: usize = 8;
 const MAX_TITLE_CHARS: usize = 120;
 const MAX_SNIPPET_CHARS: usize = 300;
@@ -191,6 +193,34 @@ fn extract_title(html: &str) -> Option<String> {
     (!title.is_empty()).then_some(title)
 }
 
+/// 与模型请求共用的客户端不跟随从 https 到 http 的重定向，因为模型请求带着密钥。网页没有这个顾虑，在这里接着走
+async fn open_page(url: &str, client: &reqwest::Client, limit: Duration) -> Result<reqwest::Response, reqwest::Error> {
+    const MAX_DOWNGRADES: usize = 3;
+    let deadline = Instant::now() + limit;
+    let mut target = url.to_string();
+    for _ in 0..MAX_DOWNGRADES {
+        let res = get_page(&target, client, deadline).await?;
+        let moved = matches!(res.status().as_u16(), 301 | 302 | 303 | 307 | 308);
+        let location = res.headers().get(reqwest::header::LOCATION).and_then(|value| value.to_str().ok());
+        match location.filter(|_| moved).and_then(|location| res.url().join(location).ok()) {
+            Some(next) if next.scheme() == "http" => target = next.to_string(),
+            _ => return Ok(res),
+        }
+    }
+    get_page(&target, client, deadline).await
+}
+
+async fn get_page(url: &str, client: &reqwest::Client, deadline: Instant) -> Result<reqwest::Response, reqwest::Error> {
+    client
+        .get(url)
+        .header("accept", "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8")
+        .header("accept-language", "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7")
+        .header("user-agent", BROWSER_USER_AGENT)
+        .timeout(deadline.saturating_duration_since(Instant::now()))
+        .send()
+        .await
+}
+
 /// 网页抓取：带浏览器请求头（不少资料站会拒绝无 UA 的请求），HTML 只回传标题与正文，
 /// 原始标记里大半是脚本与样式，直接截断会让模型拿不到正文
 pub async fn web_fetch(url: &str, client: &reqwest::Client) -> Result<String, String> {
@@ -198,15 +228,7 @@ pub async fn web_fetch(url: &str, client: &reqwest::Client) -> Result<String, St
         return Err("Invalid URL: must start with http:// or https://".to_string());
     }
 
-    let res = client
-        .get(url)
-        .header("accept", "text/html,application/xhtml+xml,application/json,text/plain;q=0.9,*/*;q=0.8")
-        .header("accept-language", "zh-CN,zh;q=0.9,ja;q=0.8,en;q=0.7")
-        .header("user-agent", BROWSER_USER_AGENT)
-        .timeout(Duration::from_secs(15))
-        .send()
-        .await
-        .map_err(|e| format!("Failed to fetch URL '{}': {}", url, e))?;
+    let res = open_page(url, client, PAGE_TIMEOUT).await.map_err(|e| format!("Failed to fetch URL '{}': {}", url, e))?;
 
     if !res.status().is_success() {
         return Err(format!("HTTP error {}: {}", res.status(), url));
@@ -246,6 +268,32 @@ pub async fn web_fetch(url: &str, client: &reqwest::Client) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 共用的客户端不跟随降级到 http 的重定向，网页抓取要自己走完
+    #[tokio::test]
+    async fn pages_that_redirect_to_plain_http_can_still_be_read() {
+        use axum::{response::Redirect, routing::get, Router};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let page = format!("http://pages.example:{}/page", addr.port());
+        let slow = Duration::from_millis(300);
+        let slow_page = page.clone();
+        let app = Router::new()
+            .route("/moved", get(move || async move { Redirect::to(&page) }))
+            .route("/slow", get(move || async move { tokio::time::sleep(slow).await; Redirect::to(&format!("{slow_page}?slow")) }))
+            .route("/page", get(move |uri: axum::http::Uri| async move {
+                if uri.query().is_some() { tokio::time::sleep(slow).await; }
+                "正文"
+            }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = crate::server::http::gateway_client_builder().no_proxy().resolve("pages.example", addr).build().unwrap();
+        let moved = format!("http://{addr}/moved");
+        assert_eq!(client.get(&moved).send().await.unwrap().status(), 303, "客户端自己不跟随");
+        assert_eq!(web_fetch(&moved, &client).await.unwrap(), "正文");
+        let error = open_page(&format!("http://{addr}/slow"), &client, slow * 3 / 2).await.unwrap_err();
+        assert!(error.is_timeout(), "每一跳各自没有超时，合起来超过总时限：{error}");
+        server.abort();
+    }
 
     #[test]
     fn parse_bing_rss_extracts_valid_items() {

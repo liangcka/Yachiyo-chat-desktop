@@ -415,7 +415,9 @@ pub async fn submit_quick_entry(window: WebviewWindow, prompt: String) -> Result
         return Err("invalid".into());
     }
     let app = window.app_handle();
-    let main = app.get_webview_window("main").ok_or("unavailable")?;
+    if app.get_webview_window("main").is_none() {
+        return Err("unavailable".into());
+    }
     let state = app.state::<QuickEntry>();
     let (result, receiver) = tokio::sync::oneshot::channel();
     let id = {
@@ -455,9 +457,7 @@ pub async fn submit_quick_entry(window: WebviewWindow, prompt: String) -> Result
     if !accepted {
         return Err("busy".into());
     }
-    let _ = main.show();
-    let _ = main.unminimize();
-    let _ = main.set_focus();
+    crate::main_window::show(app);
     hide(app);
     Ok(())
 }

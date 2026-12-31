@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
-import { useChatController, type ChatRepository, type StreamChatFunction } from "./app/use-chat-controller";
+import { generateConversationTitle, isDefaultTitle } from "./app/conversation-title";
+import { useChatController, type ChatRepository, type RunEvent, type StreamChatFunction } from "./app/use-chat-controller";
 import { ToastRegion } from "./components/ToastRegion";
 import { DesktopUpdateNotice } from "./components/desktop/DesktopUpdateNotice";
 import { ConversationRepository } from "./data/conversation-repository";
@@ -29,6 +30,7 @@ import { ChatClientError, streamChat } from "./services/chat-client";
 import { quickEntryBridge } from "./services/desktop-bridge";
 import { LlmSettingsService } from "./services/llm-settings";
 import { projectManager } from "./services/project-manager";
+import { notifyRun } from "./services/run-notices";
 import { SessionClient } from "./services/session-client";
 import { checkForUpdate, type AvailableUpdate } from "./services/update-check";
 import { SkillSettingsService } from "./services/skill-settings";
@@ -149,9 +151,7 @@ export function App({ services, autoAiTitle }: AppProps) {
 
   const refreshHistoryRef = useRef<() => Promise<void>>(() => Promise.resolve());
   const conversationsRef = useRef<Conversation[]>([]);
-  const backgroundRunToastRef = useRef<(conversationId: string, status: "complete" | "failed" | "stopped") => void>(
-    () => undefined,
-  );
+  const runEventRef = useRef<(event: RunEvent) => unknown>(() => undefined);
   const noticeToastRef = useRef<(code: string) => void>(() => undefined);
 
   const controller = useChatController({
@@ -165,7 +165,7 @@ export function App({ services, autoAiTitle }: AppProps) {
     onConversationUpdated: () => {
       void refreshHistoryRef.current();
     },
-    onBackgroundRunFinished: (conversationId, status) => backgroundRunToastRef.current(conversationId, status),
+    onRunEvent: (event) => void runEventRef.current(event),
     onNotice: (code) => noticeToastRef.current(code),
   });
   const setControllerOnline = controller.setOnline;
@@ -305,20 +305,29 @@ export function App({ services, autoAiTitle }: AppProps) {
     conversationsRef.current = conversations;
   }, [conversations]);
 
-  // 后台会话跑完时提醒一次；用户主动停止的不打扰
+  // 任务跑完或等待审批时提醒一次：窗口不在前台时发系统通知，正在看别的会话时在应用内提示。用户主动停止的不打扰
   useEffect(() => {
-    backgroundRunToastRef.current = (conversationId, status) => {
-      if (status === "stopped") return;
+    const { repository } = activeServices;
+    // 自动标题在第一次任务结束后才生成，在那之前用提问内容称呼这个对话
+    const nameConversation = async (id: string): Promise<string> => {
+      const title = conversationsRef.current.find((conversation) => conversation.id === id)?.title ?? copy.newChat;
+      return isDefaultTitle(title) ? generateConversationTitle(await repository.listMessages(id, { limit: 2 }), controller.locale) : title;
+    };
+    runEventRef.current = async ({ conversationId, kind, foreground }) => {
+      if (kind === "stopped") return;
       const ja = controller.locale === "ja-JP";
-      const title =
-        conversationsRef.current.find((conversation) => conversation.id === conversationId)?.title ?? copy.newChat;
-      if (status === "complete") {
+      const title = await nameConversation(conversationId).catch(() => copy.newChat);
+      void notifyRun({ conversationId, title, kind, locale: controller.locale });
+      if (foreground) return;
+      if (kind === "complete") {
         showToast(ja ? `「${title}」の処理が完了しました` : `「${title}」已在后台完成`, "info");
+      } else if (kind === "approval") {
+        showToast(ja ? `「${title}」が承認を待っています` : `「${title}」正在等待你的审批`, "info");
       } else {
         showToast(ja ? `「${title}」の処理が失敗しました` : `「${title}」在后台运行失败`, "error");
       }
     };
-  }, [controller.locale, copy.newChat, showToast]);
+  }, [activeServices, controller.locale, copy.newChat, showToast]);
 
   useEffect(() => {
     noticeToastRef.current = (code) => {
@@ -548,7 +557,12 @@ export function App({ services, autoAiTitle }: AppProps) {
   );
 
   const handleSend = (value: string) => {
-    void controller.send(value);
+    void controller.send(value).then((sent) => {
+      if (sent) return;
+      // 没有发出去（例如新对话没能建成）时放回输入框，排在之后又输入的内容前面
+      setComposerValue((current) => [value, current].filter(Boolean).join("\n"));
+      setPendingImageDataUrl((current) => current ?? pendingImageDataUrl);
+    });
     setComposerValue("");
     setPendingImageDataUrl(undefined);
   };
@@ -628,10 +642,10 @@ export function App({ services, autoAiTitle }: AppProps) {
   const handleNewChat = async () => {
     if (creatingChatRef.current) return;
     creatingChatRef.current = true;
+    // 先清空再创建：创建期间输入的内容属于新对话，不能等创建完成后才清掉
+    setComposerValue("");
     try {
       await controller.newConversation();
-      setComposerValue("");
-      setPendingImageDataUrl(undefined);
       await refreshHistory();
     } finally {
       creatingChatRef.current = false;
@@ -790,7 +804,8 @@ export function App({ services, autoAiTitle }: AppProps) {
     onSignOut: handleSignOut,
     onSkillToggle: handleSkillToggle,
     onWebSearchSettingsChange: handleWebSearchSettingsChange,
-    pendingImageDataUrl,
+    // 切换对话时待发送的图片已经撤下，预览要一起收起，否则看起来还会随下一条消息发出
+    pendingImageDataUrl: controller.pendingImage === undefined ? undefined : pendingImageDataUrl,
     processImage: activeServices.processImage,
     pwa,
     refreshHistory,

@@ -4,6 +4,28 @@ import { FollowUpContext } from "./review-context";
 import { RunNotes } from "./RunNotes";
 
 describe("运行提示", () => {
+  it("多次自动续连按发生次数合并，保留其余说明", () => {
+    render(<RunNotes locale="zh-CN" latest notes={[
+      { kind: "upstream_resumed", attempt: 1 },
+      { kind: "context_compacted", foldedTurns: 1, beforeTokens: 2000, afterTokens: 500 },
+      { kind: "upstream_resumed", attempt: 1 },
+    ]} />);
+    expect(screen.getAllByRole("listitem")).toHaveLength(2);
+    expect(screen.getByText(/自动恢复.*2 次/)).toBeVisible();
+  });
+
+  it("模型空答后的追问不说成断线恢复", () => {
+    render(<RunNotes locale="zh-CN" latest notes={[{ kind: "answer_requested" }]} />);
+    expect(screen.getByRole("listitem")).toHaveTextContent("补上最终答复");
+    expect(screen.queryByText(/中断/)).toBeNull();
+  });
+
+  it("重复收到同一条续连提示也只显示一行", () => {
+    const note = { kind: "upstream_resumed", attempt: 1 } as const;
+    render(<RunNotes locale="ja-JP" latest notes={[note, note]} />);
+    expect(screen.getByRole("listitem")).toHaveTextContent("2 回");
+  });
+
   it("说明上下文压缩与交付前的执行反馈", () => {
     render(<RunNotes locale="zh-CN" latest notes={[
       { kind: "context_compacted", foldedTurns: 3, beforeTokens: 92_000, afterTokens: 41_000 },

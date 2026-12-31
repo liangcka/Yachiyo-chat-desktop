@@ -87,7 +87,7 @@ describe("运行中的补充要求", () => {
     const { result } = renderHook(() => useChatController({ repository: repo, streamChat: stream, autoAiTitle: false, runId: () => "run-1" }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
 
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("修复测试"); });
     await waitFor(() => expect(result.current.messages.at(-1)?.run?.id).toBe("run-1"));
     await waitFor(() => expect(result.current.phase).toBe("streaming"));
@@ -118,7 +118,7 @@ describe("运行中的补充要求", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repository(), streamChat: stream, autoAiTitle: false, runId: () => "run-2" }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("跑测试"); });
     await waitFor(() => expect(result.current.phase).toBe("streaming"));
     await waitFor(() => expect(result.current.messages.at(-1)?.run?.id).toBe("run-2"));

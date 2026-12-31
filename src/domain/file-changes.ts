@@ -19,6 +19,7 @@ export interface ReviewableRun {
   readonly startedAt: number;
   /** 触发该运行的用户请求摘要，供选择时辨认 */
   readonly request: string;
+  readonly running: boolean;
 }
 
 /** 按时间倒序列出会话中绑定了项目的运行；同一运行（重试复用同一身份时）只保留一次 */
@@ -34,7 +35,7 @@ export function reviewableRuns(messages: readonly ChatMessage[]): ReviewableRun[
     const run = message.run;
     if (run === undefined || run.workspace === null || seen.has(run.id)) continue;
     seen.add(run.id);
-    runs.push({ runId: run.id, workspace: run.workspace, startedAt: run.startedAt, request });
+    runs.push({ runId: run.id, workspace: run.workspace, startedAt: run.startedAt, request, running: message.status === "streaming" });
   }
   return runs.reverse();
 }

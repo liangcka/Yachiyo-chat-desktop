@@ -1,0 +1,406 @@
+/* 工作区 Git：外框、差异区与提示沿用任务审阅（task-review.css），这里只放提交相关的部分 */
+.git-head__branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.git-head__branch > svg {
+  flex: none;
+}
+
+.git-head__branch > b {
+  overflow: hidden;
+  color: var(--dsw-alias-label-primary);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-head__branch > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 1px;
+}
+
+.git-head__files {
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.git-strip {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.git-strip > svg {
+  flex: none;
+  margin-top: 2.5px;
+}
+
+.git-strip[data-tone="warning"] > svg {
+  color: var(--warning);
+}
+
+/* 文件列表 */
+.git-list {
+  padding: 0 6px 6px;
+}
+
+.git-group__head {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 32px;
+  padding: 0 6px;
+  background: var(--dsw-specific-sidebar-fill);
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.git-group__count {
+  font-variant-numeric: tabular-nums;
+}
+
+.git-group[data-group="conflict"] .git-group__head {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.git-panel input[type="checkbox"] {
+  flex: none;
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--dsw-alias-button-primary-fill);
+}
+
+.git-file {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-left: 6px;
+  border-radius: var(--yx-radius-sm);
+  /* 文件很多时跳过屏幕外的行 */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 28px;
+}
+
+.git-file:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.git-file[data-current] {
+  background: var(--yx-alias-interactive-bg-hover-accent);
+}
+
+.git-file > button {
+  flex: 1;
+  display: grid;
+  grid-template-columns: 17px minmax(0, auto) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 2px 8px;
+  min-width: 0;
+  padding: 5px 6px 5px 0;
+  border: 0;
+  border-radius: var(--yx-radius-sm);
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.git-file > button:focus-visible,
+.git-panel input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.git-panel input[type="checkbox"]:focus-visible {
+  outline-offset: 1px;
+}
+
+.git-file__name,
+.git-file__directory {
+  overflow: hidden;
+  font-family: var(--ds-font-family-code);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-file__name {
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+
+.git-file[data-change="deleted"] .git-file__name {
+  color: var(--dsw-alias-label-tertiary);
+  text-decoration: line-through;
+}
+
+.git-file[data-change="conflict"] .review-file__badge {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.git-diff__tools {
+  margin-left: auto;
+}
+
+@container task-review (width >= 640px) {
+  .git-panel .task-review__files {
+    width: 270px;
+  }
+
+  .git-file {
+    contain-intrinsic-size: auto 46px;
+  }
+
+  .git-file > button {
+    grid-template-columns: 17px minmax(0, 1fr) auto;
+    padding-block: 6px;
+  }
+
+  .git-file__count {
+    grid-area: 1 / 3;
+  }
+
+  .git-file__directory {
+    grid-area: 2 / 2 / 2 / 4;
+  }
+
+  /* 根目录下的文件没有第二行 */
+  .git-file__directory:empty {
+    display: none;
+  }
+}
+
+/* 没有改动 */
+.git-clean {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 28px;
+  padding: 32px 24px;
+  overflow-y: auto;
+}
+
+.git-clean .moon-phase {
+  margin-bottom: 6px;
+}
+
+.git-log {
+  width: 100%;
+  max-width: 460px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12px;
+}
+
+.git-log > li {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+  padding: 7px 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.git-log > li + li {
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
+.git-log span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.git-log code,
+.git-log time {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.git-log code {
+  font-family: var(--ds-font-family-code);
+}
+
+.git-panel .review-empty-desc code {
+  font-family: var(--ds-font-family-code);
+}
+
+.git-panel .review-empty-desc pre,
+.commit-notice pre {
+  max-height: 180px;
+  margin: 0;
+  overflow: auto;
+  font-family: var(--ds-font-family-code);
+  font-size: 11.5px;
+  line-height: 1.6;
+  text-align: left;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* 提交区 */
+.commit-form {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+}
+
+.commit-form > textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--yx-radius-sm);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1.55;
+  resize: none;
+}
+
+.commit-form > textarea::placeholder {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.commit-form > textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.commit-form__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.commit-form__bar button {
+  flex: none;
+}
+
+/* 面板很窄时提交按钮换到下一行，仍靠右 */
+.commit-form__bar .review-primary-btn {
+  margin-left: auto;
+}
+
+.commit-form__hint {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11.5px;
+  text-align: right;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.commit-form .review-primary-btn[aria-disabled="true"] {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.commit-notice {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.commit-notice > svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+.commit-notice > div {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.commit-notice p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.commit-notice code {
+  font-family: var(--ds-font-family-code);
+}
+
+.commit-notice--done > svg {
+  color: var(--diff-add-text);
+}
+
+.commit-notice--error > svg {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.commit-notice pre {
+  align-self: stretch;
+  padding: 8px 10px;
+  border-radius: var(--yx-radius-sm);
+  background: var(--yx-alias-markdown-code-block);
+}
+
+.commit-notice div > button {
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  cursor: pointer;
+}
+
+.commit-notice__close {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--yx-radius-sm);
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  cursor: pointer;
+}
+
+.commit-notice__close:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}

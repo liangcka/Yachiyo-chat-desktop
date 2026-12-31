@@ -539,7 +539,7 @@ describe("App flows", () => {
     await user.type(composer, "请记住这句话");
     await user.click(screen.getByRole("button", { name: "发送" }));
 
-    expect((await screen.findAllByText("本地空间不足，请先清理历史记录。")).length).toBeGreaterThan(0);
+    expect(await screen.findByText("本地空间不足，请先清理历史记录。")).toBeVisible();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
   });
 
@@ -564,7 +564,8 @@ describe("App flows", () => {
     await user.type(composer, "无法处理的请求");
     await user.click(screen.getByRole("button", { name: "发送" }));
 
-    expect((await screen.findAllByText("暂时连接不上，再试一次吧。")).length).toBeGreaterThan(0);
+    expect(await screen.findByText("请求无效，请检查输入内容。")).toBeVisible();
+    expect(screen.queryByText("暂时连接不上，再试一次吧。")).toBeNull();
     expect(screen.queryByRole("button", { name: "重试" })).not.toBeInTheDocument();
   });
 

@@ -31,12 +31,32 @@ export interface VerificationSummary {
 
 /** 构建、测试、类型检查与静态检查类命令；只读查询（git status、ls 等）不算验证 */
 const VERIFICATION_PATTERN =
-  /(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun|npx)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify|e2e)\b|(?:^|[\s;&|(])(?:vitest|jest|mocha|pytest|tox|tsc|eslint|ruff|mypy|flake8|playwright)\b|(?:^|[\s;&|(])cargo\s+(?:test|check|clippy|build|nextest)\b|(?:^|[\s;&|(])go\s+(?:test|vet|build)\b|(?:^|[\s;&|(])(?:mvn|gradle|gradlew|\.\/gradlew)\b.*\b(?:test|check|build|verify)\b|(?:^|[\s;&|(])(?:dotnet)\s+(?:test|build)\b|(?:^|[\s;&|(])make\s+(?:test|check|lint|build)\b|(?:^|[\s;&|(])python3?\s+-m\s+(?:pytest|unittest|mypy)\b|(?:^|[;&|(]\s*)(?:(?:sh|bash|zsh|pwsh|powershell(?:\.exe)?)\s+(?:-\S+\s+)*)?(?:\.{0,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]*(?:test|tests|check|lint|verify)[\w.-]*\.(?:sh|bash|ps1|bat|cmd)\b/iu;
+  /(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun|npx)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify|e2e)\b|(?:^|[\s;&|(])(?:vitest|jest|mocha|pytest|tox|tsc|eslint|ruff|mypy|flake8|playwright)\b|(?:^|[\s;&|(])cargo\s+(?:test|check|clippy|build|nextest)\b|(?:^|[\s;&|(])node\s+(?:-\S+\s+)*--test(?:\s|$)|(?:^|[\s;&|(])go\s+(?:test|vet|build)\b|(?:^|[\s;&|(])(?:mvn|gradle|gradlew|\.\/gradlew)\b.*\b(?:test|check|build|verify)\b|(?:^|[\s;&|(])(?:dotnet)\s+(?:test|build)\b|(?:^|[\s;&|(])make\s+(?:test|check|lint|build)\b|(?:^|[\s;&|(])python3?\s+-m\s+(?:pytest|unittest|mypy)\b|(?:^|[;&|(]\s*)(?:(?:sh|bash|zsh|pwsh|powershell(?:\.exe)?)\s+(?:-(?:ExecutionPolicy|ep|ex)\s+\w+\s+|-\S+\s+)*)?(?:\.{0,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]*(?:test|tests|check|lint|verify)[\w.-]*\.(?:sh|bash|ps1|bat|cmd)\b/iu;
 
 export function isVerificationCommand(command: string): boolean {
   return VERIFICATION_PATTERN.test(command);
 }
 
+/** 与验证命令连在一起时没有影响的部分：切换目录、设置环境变量、打印，或者只筛选前一段的输出 */
+const HARMLESS_SEGMENT = /^(?:(?:cd|chdir|pushd|popd|set-location|echo|write-host|head|tail|grep|findstr|select-object|select-string|out-string)\b|\$env:\w+\s*=|\w+=\S*$)/iu;
+/** 合并或丢弃输出，不写进文件 */
+const DISCARDED_OUTPUT = /[\d&*]?>{1,2}\s*(?:&\d|\$null\b|\/dev\/null\b|nul\b)/giu;
+
+/** 检查工具顺手改文件的写法：eslint --fix、npm run lint:fix、ruff format、vitest -u */
+const REWRITES_FILES = /(?:\s-{1,2}|[\s:])(?:fix|write|format|update)|\s-u\b/iu;
+
+/** 整条命令只做检查，再执行一遍没有影响。会改文件、夹着别的操作、或把输出写进文件时都不算 */
+export function onlyVerifies(command: string): boolean {
+  const text = command.replace(DISCARDED_OUTPUT, " ");
+  if (/[<>`]|\$\(/u.test(text) || REWRITES_FILES.test(text)) return false;
+  const segments = text.split(/&&?|\|\|?|[;\n]/u).map((segment) => segment.trim()).filter(Boolean);
+  // 验证命令必须在一段的开头，前面只允许环境变量和 npx 这类启动器：提交说明里提到 npm test 不算
+  const verifies = (segment: string): boolean => {
+    const own = segment.replace(/^(?:\w+=\S*\s+)+/u, "");
+    return [own, own.replace(/^(?:npx|bunx|(?:npm|pnpm|yarn)\s+exec|(?:uv|poetry)\s+run)\s+/u, "")].some((command) => VERIFICATION_PATTERN.exec(command)?.index === 0);
+  };
+  return segments.some(verifies) && segments.every((segment) => verifies(segment) || HARMLESS_SEGMENT.test(segment));
+}
 
 /** 按执行顺序汇总验证命令：同一命令以最后一次为准，验证后又改了文件则标记需要重新验证 */
 export function summarizeVerification(steps: ReadonlyArray<ToolStep>): VerificationSummary {
@@ -51,7 +71,7 @@ export function summarizeVerification(steps: ReadonlyArray<ToolStep>): Verificat
       continue;
     }
     const command = projection.command;
-    if (command === undefined || !isVerificationCommand(command)) continue;
+    if (command === undefined || projection.status === "declined" || !isVerificationCommand(command)) continue;
     const record = step.result?.command;
     // 新的验证结论覆盖同一命令之前的结论，也清空它之前的修改记录
     latest.delete(command);

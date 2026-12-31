@@ -23,6 +23,13 @@ fn test_build_system_prompt() {
 
     let title_ja = build_system_prompt(ChatLocale::JaJp, Some(RequestMode::Title), false, None);
     assert!(title_ja.contains("会話タイトル"));
+
+    // 提交说明写进仓库，不能带上角色语气
+    for (locale, expected) in [(ChatLocale::ZhCn, "提交说明"), (ChatLocale::JaJp, "コミットメッセージ")] {
+        let commit = build_system_prompt(locale, Some(RequestMode::Commit), true, Some("2026-08-30"));
+        assert!(commit.contains(expected));
+        assert!(!commit.contains("八千代"));
+    }
 }
 
 #[test]
@@ -142,12 +149,13 @@ fn test_agent_event_encoding() {
         is_error: false,
         duration_ms: 42,
         command: None,
+        declined: false,
     };
     let encoded = encode_client_event(&tool_result);
     assert!(encoded.starts_with("event: tool_result\ndata: "));
     assert!(encoded.contains("\"isError\":false"));
     assert!(encoded.contains("\"durationMs\":42"));
-    assert!(!encoded.contains("command"));
+    assert!(!encoded.contains("command") && !encoded.contains("declined"));
 
     let output = ClientStreamEvent::ToolOutput {
         id: "call-2".to_string(),
@@ -221,10 +229,11 @@ fn test_deepseek_auxiliary_requests_disable_thinking() {
         serde_json::from_str(&format!(r#"{{"locale":"zh-CN","messages":[{{"role":"user","text":"你好"}}]{}}}"#, mode)).unwrap()
     };
     let deepseek = get_provider_config(ProviderId::Deepseek);
-    for mode in ["title", "summary"] {
+    for mode in ["title", "summary", "commit"] {
         let body = build_openai_compat_body(&request(mode), "deepseek-v4-flash", deepseek);
         assert_eq!(body["thinking"]["type"], "disabled", "mode {mode}");
     }
+    assert_eq!(build_openai_compat_body(&request("commit"), "deepseek-v4-flash", deepseek)["max_tokens"], 4096);
     assert!(build_openai_compat_body(&request(""), "deepseek-v4-flash", deepseek).get("thinking").is_none());
     let stepfun = get_provider_config(ProviderId::Stepfun);
     assert!(build_openai_compat_body(&request("title"), "step-3.7-flash", stepfun).get("thinking").is_none());
@@ -1034,4 +1043,111 @@ fn test_custom_model_options_require_base_url_and_valid_ranges() {
         r#"{"locale":"zh-CN","messages":[],"customModel":{"apiFormat":"responses","extra":1}}"#,
     );
     assert!(unknown_field.is_err());
+}
+
+#[test]
+fn test_plain_http_is_only_accepted_for_services_on_this_machine() {
+    use yachiyo_desktop_lib::gateway::providers::openai_compat::is_valid_base_url;
+
+    for url in ["https://api.example.com/v1", "http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8080/v1"] {
+        assert!(is_valid_base_url(url), "{url}");
+    }
+    for url in [
+        "", "http://192.168.1.5:11434/v1", "http://localhost.example.com/v1", "http://localhost@example.com/v1",
+        "http://127.0.0.1.example.com/v1", "ftp://localhost/v1", "localhost:11434/v1", "http://localhost /v1",
+    ] {
+        assert!(!is_valid_base_url(url), "{url}");
+    }
+}
+
+/// Ollama、LM Studio 等本机服务只提供 http，列出模型与对话都要能用
+#[tokio::test]
+async fn test_a_service_on_this_machine_lists_models_and_answers() {
+    use axum::{extract::State, http::HeaderMap, routing, Json, Router};
+    use std::sync::{Arc, Mutex};
+    use yachiyo_desktop_lib::mcp::McpManager;
+    use yachiyo_desktop_lib::server::http::{generate_gateway_token, start_local_server, GATEWAY_TOKEN_HEADER};
+    use yachiyo_desktop_lib::tools::WorkspaceManager;
+
+    type Seen = Arc<Mutex<Vec<String>>>;
+    let seen: Seen = Arc::default();
+    let key = |headers: &HeaderMap| headers["authorization"].to_str().unwrap().to_string();
+    let service = Router::new()
+        .route("/v1/models", routing::get(move |State(seen): State<Seen>, headers: HeaderMap| async move {
+            seen.lock().unwrap().push(format!("models {}", key(&headers)));
+            Json(serde_json::json!({ "data": [{ "id": "qwen-local" }] }))
+        }))
+        .route("/v1/chat/completions", routing::post(move |State(seen): State<Seen>, Json(body): Json<serde_json::Value>| async move {
+            seen.lock().unwrap().push(format!("chat {}", body["model"].as_str().unwrap()));
+            ([("content-type", "text/event-stream")], "data: {\"choices\":[{\"delta\":{\"content\":\"你好呀\"}}]}\n\ndata: [DONE]\n\n")
+        }))
+        .with_state(seen.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, service).await.unwrap() });
+
+    let storage = tempfile::tempdir().unwrap();
+    let token = generate_gateway_token();
+    let (port, _server) = start_local_server(
+        Arc::new(KeyStore::at_path(storage.path().join("keys.dat"))),
+        Arc::new(WorkspaceManager::new(None)),
+        Arc::new(McpManager::new(Some(storage.path().join("mcp_servers.json")), reqwest::Client::new())),
+        token.clone(),
+        39538,
+    )
+    .await
+    .expect("local gateway should start");
+    let post = |path: &str, body: serde_json::Value| {
+        reqwest::Client::new().post(format!("http://127.0.0.1:{port}{path}")).header(GATEWAY_TOKEN_HEADER, token.as_str()).json(&body).send()
+    };
+
+    let models: serde_json::Value = post("/api/models", serde_json::json!({ "baseUrl": base, "key": "local" })).await.unwrap().json().await.unwrap();
+    assert_eq!(models, serde_json::json!({ "models": ["qwen-local"] }));
+    let events = post("/api/chat", serde_json::json!({
+        "locale": "zh-CN", "messages": [{ "role": "user", "text": "你好" }],
+        "provider": "openai", "apiKey": "local", "model": "qwen-local", "baseUrl": base,
+    })).await.unwrap().text().await.unwrap();
+    assert!(events.contains("你好呀"), "{events}");
+    assert_eq!(*seen.lock().unwrap(), ["models Bearer local", "chat qwen-local"]);
+}
+
+/// 普通对话也要带上失败原因，界面才能区分密钥、余额与网络问题
+#[tokio::test]
+async fn test_plain_chat_failure_carries_the_reason() {
+    use std::sync::Arc;
+    use yachiyo_desktop_lib::mcp::McpManager;
+    use yachiyo_desktop_lib::server::http::{generate_gateway_token, start_local_server, GATEWAY_TOKEN_HEADER};
+    use yachiyo_desktop_lib::tools::WorkspaceManager;
+
+    let storage = tempfile::tempdir().unwrap();
+    let token = generate_gateway_token();
+    let (port, _server) = start_local_server(
+        Arc::new(KeyStore::at_path(storage.path().join("keys.dat"))),
+        Arc::new(WorkspaceManager::new(None)),
+        Arc::new(McpManager::new(Some(storage.path().join("mcp_servers.json")), reqwest::Client::new())),
+        token.clone(),
+        39438,
+    )
+    .await
+    .expect("local gateway should start");
+
+    let events = reqwest::Client::new()
+        .post(format!("http://127.0.0.1:{port}/api/chat"))
+        .header(GATEWAY_TOKEN_HEADER, token.as_str())
+        .json(&serde_json::json!({
+            "locale": "zh-CN",
+            "messages": [{ "role": "user", "text": "你好" }],
+            "provider": "openai",
+            "apiKey": "sk-test",
+            "model": "test-model",
+            "baseUrl": "https://127.0.0.1:9/v1",
+        }))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(events.contains(r#""code":"PROVIDER_STREAM_ERROR""#), "{events}");
+    assert!(events.contains("上游网络错误"), "{events}");
 }

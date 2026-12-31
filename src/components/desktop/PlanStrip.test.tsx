@@ -4,6 +4,23 @@ import { extractLatestTodos, type ChatMessage, type TodoItem } from "../../domai
 import { PlanStrip } from "./PlanStrip";
 
 describe("PlanStrip", () => {
+  it("月相进度随清单更新，停止后保留进度，完成时仍有文字说明", () => {
+    const first: TodoItem = { content: "构建", status: "completed" };
+    const second: TodoItem = { content: "验证", status: "in_progress" };
+    const { rerender } = render(<PlanStrip todos={[{ ...first, status: "pending" }]} />);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "0");
+    expect(screen.getByText("待继续推进")).toBeVisible();
+    rerender(<PlanStrip todos={[first, second]} />);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuemax", "2");
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
+    rerender(<PlanStrip todos={[first, second]} running={false} />);
+    expect(screen.getByText("停在：验证")).toBeVisible();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "1");
+    rerender(<PlanStrip todos={[first, { ...second, status: "completed" }]} running={false} />);
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "2");
+    expect(screen.getByText("计划步骤均已标记完成")).toBeVisible();
+  });
+
   it("renders nothing when todos is empty", () => {
     const { container } = render(<PlanStrip todos={[]} />);
     expect(container.firstChild).toBeNull();

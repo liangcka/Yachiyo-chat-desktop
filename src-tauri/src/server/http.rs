@@ -62,12 +62,16 @@ impl AppState {
     /// 依据服务商选择主用和备用客户端：
     /// - 国内模型优先使用强制直连（no_proxy）客户端，以代理客户端作为备选重试；
     /// - 海外模型（OpenAI/Claude/Gemini）优先使用代理客户端，以直连客户端作为备选重试；
-    /// - 自定义端点按主机归属判断，火山、百炼等国内厂商卡片虽映射到 OpenAI 也走直连优先。
+    /// - 自定义端点按主机归属判断，火山、百炼等国内厂商卡片虽映射到 OpenAI 也走直连优先；
+    /// - 本机服务只用直连：代理返回的错误会掩盖“服务没有启动”。
     pub fn select_clients(
         &self,
         provider: Option<crate::types::ProviderId>,
         base_url: Option<&str>,
     ) -> (reqwest::Client, Option<reqwest::Client>) {
+        if base_url.is_some_and(crate::gateway::providers::compat_vendor::is_loopback_endpoint) {
+            return (self.direct_client.clone(), None);
+        }
         let provider = provider.unwrap_or(crate::types::ProviderId::Stepfun);
         let domestic = match base_url {
             Some(base_url) => crate::gateway::providers::compat_vendor::is_domestic_endpoint(base_url),
@@ -108,6 +112,21 @@ pub fn gateway_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(20))
         .read_timeout(UPSTREAM_READ_IDLE_TIMEOUT)
+        .redirect(redirect_policy())
+}
+
+/// 对话内容与密钥只能发往 https 或本机，不能因为一次重定向变成明文发往别处：307 与 308 会带上请求正文，
+/// 其他重定向也会带上 x-api-key 这类自定义头（reqwest 换主机时只去掉 Authorization）。停下后按原响应的状态码报错。
+/// 网页抓取共用这些客户端，本来就是 http 的网页不受影响，从 https 跳到 http 的由 web_fetch 自己接着走
+fn redirect_policy() -> reqwest::redirect::Policy {
+    let private = |url: &reqwest::Url| url.scheme() == "https" || crate::gateway::providers::compat_vendor::is_loopback_endpoint(url.as_str());
+    reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().last().is_some_and(private) && !private(attempt.url()) {
+            attempt.stop()
+        } else {
+            reqwest::redirect::Policy::default().redirect(attempt)
+        }
+    })
 }
 
 /// 区分「本应用发起的请求」与「同机其他来源发起的请求」。
@@ -1398,6 +1417,30 @@ mod tests {
             .unwrap();
         assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
 
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn redirects_never_forward_a_conversation_or_a_key_in_plain_text() {
+        use axum::response::Redirect;
+        // 保留给文档的地址，不会有服务应答
+        const REMOTE: &str = "http://192.0.2.1:9/chat";
+        let app = Router::new()
+            .route("/remote", post(|| async { Redirect::temporary(REMOTE) }))
+            .route("/remote-permanent", post(|| async { Redirect::permanent(REMOTE) }))
+            .route("/remote-other", post(|| async { Redirect::to(REMOTE) }))
+            .route("/local", post(|| async { Redirect::temporary("/chat") }))
+            .route("/chat", post(|body: String| async move { body }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = gateway_client_builder().no_proxy().connect_timeout(std::time::Duration::from_secs(2)).build().unwrap();
+        let send = |path: &str| client.post(format!("{base}{path}")).body("对话内容").send();
+
+        assert_eq!(send("/remote").await.expect("不应当连接新地址").status(), 307);
+        assert_eq!(send("/remote-permanent").await.expect("不应当连接新地址").status(), 308);
+        assert_eq!(send("/remote-other").await.expect("不带正文的重定向也会带上密钥").status(), 303);
+        assert_eq!(send("/local").await.unwrap().text().await.unwrap(), "对话内容", "同样私密的地址照常跟随");
         server.abort();
     }
 }

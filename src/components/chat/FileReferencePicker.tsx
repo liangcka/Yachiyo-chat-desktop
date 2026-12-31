@@ -1,8 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { AtSign, File, FileCode, FileJson, FileText, FolderOpen, Image as ImageIcon, X } from "lucide-react";
+import { AtSign, FolderOpen, X } from "lucide-react";
 import { useLocale } from "../../i18n/locale-context";
 import { searchWorkspaceFiles } from "../../services/desktop-bridge";
 import { projectManager } from "../../services/project-manager";
+import { FileTypeIcon } from "../FileTypeIcon";
 
 export interface FileReferencePickerProps {
   /** 当前 @ 之后的检索关键词（空字符串表示已输入 @ 但未输入后续字符） */
@@ -21,24 +22,6 @@ export interface FileReferencePickerProps {
   workspace: string | null;
   /** 未绑定时“选择项目”的处理；缺省只切换界面当前项目 */
   onSelectProject?: () => void;
-}
-
-/** 依据文件扩展名匹配适宜的 Lucide 图标 */
-function getFileIcon(path: string) {
-  const ext = path.split(".").pop()?.toLowerCase() ?? "";
-  if (["ts", "tsx", "js", "jsx", "rs", "go", "py", "c", "cpp", "java"].includes(ext)) {
-    return <FileCode size={14} className="file-ref-picker__icon file-ref-picker__icon--code" />;
-  }
-  if (["json", "yaml", "yml", "toml"].includes(ext)) {
-    return <FileJson size={14} className="file-ref-picker__icon file-ref-picker__icon--data" />;
-  }
-  if (["md", "txt", "doc", "rst"].includes(ext)) {
-    return <FileText size={14} className="file-ref-picker__icon file-ref-picker__icon--text" />;
-  }
-  if (["png", "jpg", "jpeg", "svg", "webp", "gif", "ico"].includes(ext)) {
-    return <ImageIcon size={14} className="file-ref-picker__icon file-ref-picker__icon--img" />;
-  }
-  return <File size={14} className="file-ref-picker__icon" />;
 }
 
 /** 分割文件路径为文件名与所在目录 */
@@ -231,7 +214,7 @@ export function FileReferencePicker({
                   }
                 }}
               >
-                {getFileIcon(path)}
+                <FileTypeIcon path={path} className="file-ref-picker__icon" />
                 <div className="file-ref-picker__item-text">
                   <span className="file-ref-picker__item-name">
                     <HighlightMatchedText text={fileName} query={query} />

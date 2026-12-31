@@ -262,57 +262,6 @@ fn test_list_workspace_entries_structured() {
     fs::remove_dir_all(&temp_dir).ok();
 }
 
-#[tokio::test]
-async fn test_read_head_file_lifecycle() {
-    use yachiyo_desktop_lib::tools::git::read_head_file;
-
-    let temp_dir = std::env::temp_dir().join("yachiyo_head_test");
-    fs::remove_dir_all(&temp_dir).ok();
-    fs::create_dir_all(&temp_dir).unwrap();
-
-    // 无 git 仓库：git show 失败 → absent（而非 Err）
-    let outside = read_head_file("a.txt", &temp_dir).await.expect("no repo degrades");
-    assert!(!outside.present);
-
-    // 空仓库（有 .git 无 HEAD）→ absent
-    let git_init = std::process::Command::new("git")
-        .args(["init"])
-        .current_dir(&temp_dir)
-        .output()
-        .expect("git init");
-    assert!(git_init.status.success());
-    let empty = read_head_file("a.txt", &temp_dir).await.expect("empty repo degrades");
-    assert!(!empty.present);
-
-    // 提交文件后 → present 且内容一致；未提交路径 → absent
-    fs::write(temp_dir.join("a.txt"), "head content").unwrap();
-    let add = std::process::Command::new("git")
-        .args(["-c", "user.email=t@t", "-c", "user.name=t", "add", "."])
-        .current_dir(&temp_dir)
-        .output()
-        .expect("git add");
-    assert!(add.status.success());
-    let commit = std::process::Command::new("git")
-        .args(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-m", "init"])
-        .current_dir(&temp_dir)
-        .output()
-        .expect("git commit");
-    assert!(commit.status.success());
-
-    let present = read_head_file("a.txt", &temp_dir).await.expect("head read");
-    assert!(present.present);
-    assert_eq!(present.content, "head content");
-
-    let missing = read_head_file("not_in_head.txt", &temp_dir).await.expect("missing degrades");
-    assert!(!missing.present);
-
-    // Windows 反斜杠路径归一化为 git 的 `/`
-    let nested = read_head_file("sub\\a.txt", &temp_dir).await.expect("nested degrades");
-    assert!(!nested.present);
-
-    fs::remove_dir_all(&temp_dir).ok();
-}
-
 #[test]
 fn test_fs_observation_policy() {
     use yachiyo_desktop_lib::tools::fs::{read_file_guarded, write_file_guarded, FsObservationTracker};

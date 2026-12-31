@@ -22,7 +22,8 @@ export interface StreamChatMessage {
 export interface StreamChatRequest {
   locale: Locale;
   messages: StreamChatMessage[];
-  mode?: "chat" | "summary" | "title";
+  /** commit 只由桌面网关支持 */
+  mode?: "chat" | "summary" | "title" | "commit";
   /** 发送消息时的客户端本地格式化时间戳 */
   currentTime?: string;
   /** 用户自带 Key 路径：三者必须同时存在，否则走服务端 fallback */
@@ -81,6 +82,7 @@ export type ChatClientErrorCode =
   | "API_KEY_MISSING"
   | "DAILY_QUOTA_EXCEEDED"
   | "INVALID_REQUEST"
+  | "WORKSPACE_BUSY"
   | "WORKSPACE_REQUIRED"
   | "WORKSPACE_UNAVAILABLE"
   | "RUN_ALREADY_ACTIVE"
@@ -108,6 +110,7 @@ export class ChatClientError extends Error {
 /** 重发同一请求即可能成功的瞬时故障码；UI 层据此决定是否展示"重试"入口 */
 const retryableChatErrorCodes: ReadonlySet<string> = new Set([
   "NETWORK_ERROR",
+  "WORKSPACE_BUSY",
   "PROVIDER_ERROR",
   "SERVICE_UNAVAILABLE",
   "STREAM_ERROR",
@@ -117,14 +120,26 @@ export function isRetryableChatErrorCode(code: string | undefined): boolean {
   return code !== undefined && retryableChatErrorCodes.has(code);
 }
 
+/** 网关已明确结束运行，即使上游断网也不再重连这个运行。 */
+class GatewayStreamError extends ChatClientError {}
+
 /** 流内 error 事件的 code → 客户端错误码；未知码一律视为上游故障，原始值进 detail */
 function streamErrorEvent(code: string, detail?: string): ChatClientError {
-  if (code === "WORKSPACE_REQUIRED") return new ChatClientError("WORKSPACE_REQUIRED", undefined, detail);
-  if (code === "WORKSPACE_UNAVAILABLE") return new ChatClientError("WORKSPACE_UNAVAILABLE", undefined, detail);
-  if (code === "RUN_ALREADY_ACTIVE") return new ChatClientError("RUN_ALREADY_ACTIVE", undefined, detail);
-  if (code === "API_KEY_MISSING") return new ChatClientError("API_KEY_MISSING", undefined, detail);
-  if (code === "PROVIDER_STREAM_ERROR") return new ChatClientError("PROVIDER_ERROR", undefined, detail);
-  return new ChatClientError("PROVIDER_ERROR", undefined, `${code}${detail === undefined ? "" : ` ${detail}`}`);
+  switch (code) {
+    case "WORKSPACE_REQUIRED":
+    case "WORKSPACE_UNAVAILABLE":
+    case "WORKSPACE_BUSY":
+    case "RUN_ALREADY_ACTIVE":
+    case "API_KEY_MISSING":
+    case "INVALID_REQUEST":
+    case "NETWORK_ERROR":
+    case "SERVICE_UNAVAILABLE":
+    case "STREAM_ERROR":
+    case "PROVIDER_ERROR":
+      return new GatewayStreamError(code, undefined, detail);
+  }
+  if (code === "PROVIDER_STREAM_ERROR") return new GatewayStreamError("PROVIDER_ERROR", undefined, detail);
+  return new GatewayStreamError("PROVIDER_ERROR", undefined, `${code}${detail === undefined ? "" : ` ${detail}`}`);
 }
 
 export const DEFAULT_STREAM_INACTIVITY_TIMEOUT_MS = 45_000;
@@ -142,7 +157,7 @@ export interface StreamChatOptions {
   /** 运行中命令的增量输出（网关已节流） */
   onToolOutput?: (output: { id: string; stream: "stdout" | "stderr"; text: string }) => void;
   /** Agent 工具执行结果回传；命令附带结构化执行记录 */
-  onToolResult?: (result: { id: string; name: string; output: string; isError: boolean; durationMs: number; command?: CommandRecord }) => void;
+  onToolResult?: (result: { id: string; name: string; output: string; isError: boolean; durationMs: number; command?: CommandRecord; declined?: boolean }) => void;
   /** Agent 工具权限审批请求（等待 UI 通过 submitAgentApproval 回传决定） */
   onPermissionRequest?: (request: { requestId: string; toolName: string; arguments: unknown; callId?: string; meta?: unknown }) => void;
   /** 权限审批决议下发（批准、拒绝或超时） */
@@ -225,6 +240,11 @@ function eventFields(record: string): { event?: string; data?: string; id?: numb
 function runNotePayload(payload: Record<string, unknown>): RunNoteRecord | undefined {
   const detail = payload.detail !== null && typeof payload.detail === "object" ? (payload.detail as Record<string, unknown>) : {};
   const number = (value: unknown): number => (typeof value === "number" && Number.isFinite(value) ? value : 0);
+  if (payload.kind === "upstream_resumed") {
+    const attempt = number(detail.attempt);
+    return Number.isSafeInteger(attempt) && attempt > 0 ? { kind: "upstream_resumed", attempt } : undefined;
+  }
+  if (payload.kind === "answer_requested") return { kind: "answer_requested" };
   if (payload.kind === "context_compacted") {
     return { kind: "context_compacted", foldedTurns: number(detail.foldedTurns), beforeTokens: number(detail.beforeTokens), afterTokens: number(detail.afterTokens) };
   }
@@ -247,7 +267,7 @@ function runNotePayload(payload: Record<string, unknown>): RunNoteRecord | undef
 export const STREAM_DISCONNECTED = "STREAM_DISCONNECTED";
 
 export function isStreamDisconnect(error: unknown): boolean {
-  return error instanceof ChatClientError
+  return error instanceof ChatClientError && !(error instanceof GatewayStreamError)
     && (error.code === "NETWORK_ERROR" || error.detail === STREAM_DISCONNECTED || error.detail === "STREAM_INACTIVITY_TIMEOUT");
 }
 
@@ -451,6 +471,7 @@ async function readEventStream(response: Response, options: StreamChatOptions): 
           isError: payload.isError,
           durationMs: payload.durationMs,
           ...(command !== undefined ? { command } : {}),
+          ...(payload.declined === true ? { declined: true } : {}),
         });
       } else if (fields.event === "tool_output") {
         if (typeof payload.id !== "string" || typeof payload.text !== "string" || (payload.stream !== "stdout" && payload.stream !== "stderr")) {

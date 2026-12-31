@@ -1,3 +1,4 @@
+import type { Dispatch, SetStateAction } from "react";
 import type { useChatController } from "../app/use-chat-controller";
 import type { LlmEntryDraft, LlmProviderEntry } from "../components/LlmSettingsPanel";
 import type { Conversation, Locale } from "../domain/chat";
@@ -14,7 +15,7 @@ export interface SharedViewProps {
   imageUrls: ReadonlyMap<string, string>;
   pendingImageDataUrl?: string;
   composerValue: string;
-  setComposerValue: (value: string) => void;
+  setComposerValue: Dispatch<SetStateAction<string>>;
   activeProviderSupportsImage: boolean;
   activeSkillIds: string[];
   /** 当前使用的模型配置 id */

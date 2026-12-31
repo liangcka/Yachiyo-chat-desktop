@@ -1,14 +1,14 @@
 import { branchVersions } from "../domain/message-branches";
 import type { Conversation } from "../domain/chat";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Sparkles } from "lucide-react";
+import { ArrowDown, Sparkles } from "lucide-react";
 import { useCallback, useEffect, useRef } from "react";
 import type { ChatMessage, Locale } from "../domain/chat";
 import { copyFor } from "../i18n/messages";
 import type { SkillDefinition } from "../skills";
 import { MessageBubble } from "./MessageBubble";
+import { useStickToBottom } from "./use-stick-to-bottom";
 
-const FOLLOW_THRESHOLD_PX = 80;
 /** 消息数超过该阈值才启用虚拟滚动；小会话走原生渲染路径（行为与旧版完全一致） */
 const VIRTUALIZATION_THRESHOLD = 40;
 /** 虚拟模式下的过扫描行数，保证快速滚动时上下边缘不露白 */
@@ -20,12 +20,6 @@ const ESTIMATED_MESSAGE_HEIGHT = 96;
 function switchableVersions(conversation: Conversation | undefined, message: ChatMessage): number[] | undefined {
   const versions = conversation === undefined ? undefined : branchVersions(conversation, message);
   return versions !== undefined && versions.length > 1 ? versions : undefined;
-}
-
-function isNearBottom(
-  element: Pick<HTMLElement, "clientHeight" | "scrollHeight" | "scrollTop">,
-) {
-  return element.scrollHeight - element.scrollTop - element.clientHeight <= FOLLOW_THRESHOLD_PX;
 }
 
 let lastProgressStr = "";
@@ -96,8 +90,8 @@ export function ConversationView({
   pendingToolName,
 }: ConversationViewProps) {
   const containerRef = useRef<HTMLElement>(null);
-  const endRef = useRef<HTMLLIElement>(null);
-  const followingRef = useRef(true);
+  const listRef = useRef<HTMLOListElement>(null);
+  const { away, scrollToBottom } = useStickToBottom(containerRef, listRef);
   const previousMessagesRef = useRef<ChatMessage[]>([]);
   const virtualizationEnabled = messages.length > VIRTUALIZATION_THRESHOLD;
 
@@ -110,45 +104,16 @@ export function ConversationView({
     overscan: OVERSCAN,
   });
 
-  const scrollToBottom = useCallback(
-    (smooth = true) => {
-      // 虚拟模式下占位层提供真实总高度，底部始终可达，两个分支共用同一逻辑
-      if (smooth && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        endRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-      } else if (containerRef.current) {
-        // 流式增量每帧都会触发：直接定位滚动容器，避免每帧重启平滑滚动动画与 scrollIntoView 的祖先链布局
-        containerRef.current.scrollTop = containerRef.current.scrollHeight;
-      }
-      followingRef.current = true;
-      if (containerRef.current) {
-        syncTopScrimOpacity(containerRef.current, onScrolledFromTopChange);
-      }
-    },
-    [onScrolledFromTopChange],
-  );
-
   useEffect(() => {
     const previousMessages = previousMessagesRef.current;
-    const previousLastMessage = previousMessages.at(-1);
     const currentLastMessage = messages.at(-1);
-    const isInitialMessage = previousMessages.length === 0 && currentLastMessage !== undefined;
-    const isNewMessage =
-      currentLastMessage !== undefined &&
-      (messages.length > previousMessages.length || currentLastMessage.id !== previousLastMessage?.id);
-    const isStreamingDelta =
-      currentLastMessage !== undefined &&
-      previousLastMessage !== undefined &&
-      currentLastMessage.id === previousLastMessage.id &&
-      currentLastMessage.text !== previousLastMessage.text;
-
-    if (isInitialMessage || isNewMessage) {
-      scrollToBottom();
-    } else if (isStreamingDelta && followingRef.current) {
-      scrollToBottom(false);
-    } else if (containerRef.current) {
+    if (currentLastMessage !== undefined && (messages.length > previousMessages.length || currentLastMessage.id !== previousMessages.at(-1)?.id)) {
+      // 打开会话时直接停在最新处，之后的新消息才平滑滚动
+      scrollToBottom(previousMessages.length > 0);
+    }
+    if (containerRef.current) {
       syncTopScrimOpacity(containerRef.current, onScrolledFromTopChange);
     }
-
     previousMessagesRef.current = messages;
   }, [messages, onScrolledFromTopChange, scrollToBottom]);
 
@@ -168,12 +133,6 @@ export function ConversationView({
 
   const isGenerating = messages.some((m) => m.status === "streaming");
 
-  const handleImageLoad = useCallback(() => {
-    if (followingRef.current) {
-      scrollToBottom();
-    }
-  }, [scrollToBottom]);
-
   const renderMessage = useCallback(
     (message: ChatMessage, index: number) => (
       <li className={`message-list__item message-list__item--${message.role}`} key={message.id}>
@@ -181,7 +140,6 @@ export function ConversationView({
           imageUrl={message.imageId === undefined ? undefined : imageUrls?.get(message.imageId)}
           locale={locale}
           message={message}
-          onImageLoad={handleImageLoad}
           showSources={showSources}
           onRecall={message.role === "user" && index === lastUserMessageIndex ? onRecall : undefined}
           onRegenerate={message.role === "assistant" ? onRegenerate : undefined}
@@ -197,7 +155,7 @@ export function ConversationView({
         />
       </li>
     ),
-    [handleImageLoad, imageUrls, lastUserMessageIndex, lastAssistantMessageIndex, isGenerating, locale, messages.length, onContinue, onRecall, onRegenerate, onToast, showSources, onEdit, onVersionChange, conversation, pendingPermission, pendingToolName],
+    [imageUrls, lastUserMessageIndex, lastAssistantMessageIndex, isGenerating, locale, messages.length, onContinue, onRecall, onRegenerate, onToast, showSources, onEdit, onVersionChange, conversation, pendingPermission, pendingToolName],
   );
 
   const skillsCard =
@@ -266,12 +224,10 @@ export function ConversationView({
       ref={containerRef}
       className="conversation-view"
       onScroll={(event) => {
-        const target = event.currentTarget;
-        followingRef.current = isNearBottom(target);
-        syncTopScrimOpacity(target, onScrolledFromTopChange);
+        syncTopScrimOpacity(event.currentTarget, onScrolledFromTopChange);
       }}
     >
-      <ol aria-live="polite" aria-relevant="additions text" className="message-list" role="log">
+      <ol ref={listRef} aria-live="polite" aria-relevant="additions text" className="message-list" role="log">
         {skillsCard}
         {memoryCard}
         {loadEarlierEntry}
@@ -305,8 +261,15 @@ export function ConversationView({
         ) : (
           messages.map(renderMessage)
         )}
-        <li ref={endRef} aria-hidden="true" className="message-list__end" />
+        <li aria-hidden="true" className="message-list__end" />
       </ol>
+      {away ? (
+        <div className="conversation-view__latest">
+          <button aria-label={copyFor(locale).scrollToLatest} onClick={() => scrollToBottom(true)} title={copyFor(locale).scrollToLatest} type="button">
+            <ArrowDown aria-hidden="true" size={16} />
+          </button>
+        </div>
+      ) : null}
     </section>
   );
 }

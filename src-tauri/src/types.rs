@@ -109,6 +109,15 @@ pub enum RequestMode {
     Chat,
     Summary,
     Title,
+    /// 撰写 Git 提交说明，只由桌面端界面发起
+    Commit,
+}
+
+impl RequestMode {
+    /// 对话之外的一次性请求：不联网、不展示思考，输出预算较小
+    pub fn is_auxiliary(self) -> bool {
+        self != Self::Chat
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -297,6 +306,9 @@ pub enum ClientStreamEvent {
         /// run_command 的结构化执行记录（退出码、结束原因、是否确认退出等）
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command: Option<serde_json::Value>,
+        /// 用户拒绝了这次操作，没有执行。对模型是错误，对用户不是失败
+        #[serde(default)]
+        declined: bool,
     },
     #[serde(rename = "permission_request")]
     PermissionRequest {

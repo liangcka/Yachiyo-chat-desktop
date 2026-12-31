@@ -11,19 +11,25 @@ import {
   Save,
   X,
 } from "lucide-react";
-import type { EditorWorkspaceController } from "../../app/use-editor-workspace";
+import type { EditorFileTab, EditorWorkspaceController } from "../../app/use-editor-workspace";
+import { fencedCode } from "../../domain/markdown-code";
+import { formatFileReference } from "../../features/file-reference/expand-file-references";
 import { useLocale } from "../../i18n/locale-context";
 import type { UiCopy } from "../../i18n/messages";
 import { languageForPath } from "./editor-language";
 import { editorThemeFor, loadMonaco } from "./monaco-loader";
+import { ConfirmDialog } from "../ConfirmDialog";
 import { FileTree } from "../desktop/FileTree";
 import { projectManager, useProjectState } from "../../services/project-manager";
 
 type CodeEditor = import("monaco-editor").editor.IStandaloneCodeEditor;
 type TextModel = import("monaco-editor").editor.ITextModel;
+type CodeEditorViewState = import("monaco-editor").editor.ICodeEditorViewState;
 type MonacoNamespace = typeof import("monaco-editor");
 
 const STORAGE_EDITOR_SIDEBAR_COLLAPSED = "yachiyo-editor-sidebar-collapsed";
+/** 编辑器至少这么宽才显示缩略图，否则它会挤掉代码 */
+const MINIMAP_MIN_WIDTH = 640;
 
 function readStoredSidebarCollapsed(): boolean {
   try {
@@ -56,6 +62,8 @@ export interface EditorViewProps {
   hidden?: boolean;
   /** 点击顶部变更审阅标签：直接打开右侧面板的代码审阅标签 */
   onOpenReview?: () => void;
+  /** 把文件或选中的代码引用到对话；不提供时隐藏相关入口 */
+  onReference?: (text: string) => void;
 }
 
 /** 文件名 basename 显示 */
@@ -70,11 +78,16 @@ export function EditorView({
   resolvedTheme,
   hidden = false,
   onOpenReview,
+  onReference,
 }: EditorViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const editorRef = useRef<CodeEditor | null>(null);
   const monacoRef = useRef<MonacoNamespace | null>(null);
   const modelsRef = useRef(new Map<string, TextModel>());
+  /** 各标签离开时的光标与滚动位置，切回或从磁盘重新加载后恢复 */
+  const viewStatesRef = useRef(new Map<string, CodeEditorViewState>());
+  const shownTabRef = useRef<{ tabKey: string; modelKey: string } | null>(null);
+  const revealedRef = useRef(0);
 
   // 保存/激活的最新引用：Monaco addCommand 闭包经 ref 取最新值，避免闭包过期（同步收敛在 effect，渲染期不触碰 ref）
   const workspaceRef = useRef(workspace);
@@ -90,6 +103,9 @@ export function EditorView({
 
   const [ready, setReady] = useState(false);
   const [cursor, setCursor] = useState({ line: 1, column: 1 });
+  /** 有未保存的修改、等待确认的关闭请求 */
+  const [closing, setClosing] = useState<EditorFileTab | null>(null);
+  const tabStripRef = useRef<HTMLDivElement>(null);
 
   const [sidebarCollapsed, setSidebarCollapsed] = useState(readStoredSidebarCollapsed);
   const { activeProject } = useProjectState();
@@ -126,7 +142,7 @@ export function EditorView({
         fontSize: 13,
         lineHeight: 22,
         scrollBeyondLastLine: false,
-        minimap: { enabled: true },
+        minimap: { enabled: containerRef.current.clientWidth >= MINIMAP_MIN_WIDTH },
         smoothScrolling: true,
         cursorBlinking: "smooth",
         padding: { top: 10, bottom: 12 },
@@ -139,6 +155,10 @@ export function EditorView({
         if (key !== null) void workspaceRef.current.saveTab(key);
       });
 
+      editor.onDidLayoutChange(({ width }) => {
+        editor.updateOptions({ minimap: { enabled: width >= MINIMAP_MIN_WIDTH } });
+      });
+
       editor.onDidChangeCursorPosition((e) => {
         setCursor({ line: e.position.lineNumber, column: e.position.column });
       });
@@ -148,6 +168,7 @@ export function EditorView({
 
     return () => {
       disposed = true;
+      shownTabRef.current = null;
       for (const model of models.values()) model.dispose();
       models.clear();
       editorRef.current?.dispose();
@@ -163,6 +184,42 @@ export function EditorView({
       monaco.editor.setTheme(editorThemeFor(resolvedTheme));
     });
   }, [resolvedTheme]);
+
+  /* ── 引用到对话：快捷键与右键菜单；没有选区时引用整个文件 ── */
+  const canReference = onReference !== undefined;
+  const onReferenceRef = useRef(onReference);
+  useEffect(() => {
+    onReferenceRef.current = onReference;
+  }, [onReference]);
+  useEffect(() => {
+    const monaco = monacoRef.current;
+    if (!monaco || !ready || !canReference) return;
+    const action = editorRef.current?.addAction({
+      id: "yachiyo.reference",
+      label: isJa ? "会話に引用" : "引用到对话",
+      keybindings: [monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyL],
+      contextMenuGroupId: "navigation",
+      run: (editor) => {
+        const tab = workspaceRef.current.activeTab;
+        if (tab === null) return;
+        const selection = editor.getSelection();
+        const range = selection === null || selection.isEmpty() ? undefined : {
+          start: selection.startLineNumber,
+          // 选区停在下一行行首时，那一行并没有被选中
+          end: selection.endColumn === 1 && selection.endLineNumber > selection.startLineNumber ? selection.endLineNumber - 1 : selection.endLineNumber,
+        };
+        if (selection === null || range === undefined || tab.content === tab.savedContent) {
+          onReferenceRef.current?.(`${formatFileReference(tab.path, range)} `);
+          return;
+        }
+        // 引用在发送时按磁盘内容展开；还没保存的修改只能把文字直接带过去
+        const lines = range.start === range.end ? `${range.start}` : `${range.start}-${range.end}`;
+        const code = fencedCode(editor.getModel()?.getValueInRange(selection) ?? "", languageForPath(tab.path));
+        onReferenceRef.current?.(`${tab.path} ${isJa ? `${lines} 行目（未保存）` : `第 ${lines} 行（未保存）`}\n${code}\n`);
+      },
+    });
+    return () => action?.dispose();
+  }, [canReference, isJa, ready]);
 
   /* ── model 同步：为新增 tab 建 model、为已关 tab 释放 model ── */
   useEffect(() => {
@@ -183,6 +240,16 @@ export function EditorView({
     }
 
     const liveKeys = new Set(workspace.tabs.map((t) => `${t.key}#${t.revision}`));
+    // model 释放后编辑器会清空，视图状态要在释放之前取出
+    const shown = shownTabRef.current;
+    if (shown !== null && !liveKeys.has(shown.modelKey)) {
+      const viewState = editorRef.current?.saveViewState();
+      if (viewState) viewStatesRef.current.set(shown.tabKey, viewState);
+      shownTabRef.current = null;
+    }
+    for (const tabKey of [...viewStatesRef.current.keys()]) {
+      if (!workspace.tabs.some((tab) => tab.key === tabKey)) viewStatesRef.current.delete(tabKey);
+    }
     for (const [key, model] of modelsRef.current) {
       if (!liveKeys.has(key)) {
         model.dispose();
@@ -196,12 +263,69 @@ export function EditorView({
     const editor = editorRef.current;
     if (!editor || !ready) return;
     const active = workspace.activeTab;
-    const model = active !== null ? modelsRef.current.get(`${active.key}#${active.revision}`) : undefined;
-    editor.setModel(model ?? null);
+    const modelKey = active !== null ? `${active.key}#${active.revision}` : null;
+    const model = modelKey !== null ? modelsRef.current.get(modelKey) : undefined;
+    const shown = shownTabRef.current;
+    if (shown?.modelKey !== modelKey) {
+      const leaving = shown !== null ? editor.saveViewState() : null;
+      if (shown !== null && leaving !== null) viewStatesRef.current.set(shown.tabKey, leaving);
+      editor.setModel(model ?? null);
+      const restored = active !== null ? viewStatesRef.current.get(active.key) : undefined;
+      if (model !== undefined && restored !== undefined) editor.restoreViewState(restored);
+      shownTabRef.current = active !== null && modelKey !== null && model !== undefined ? { tabKey: active.key, modelKey } : null;
+    }
     editor.updateOptions({ readOnly: active?.readOnly ?? false });
   }, [workspace.activeTab, workspace.tabs, ready]);
 
+  /* ── 定位：标签显示后跳到要求的位置；编辑器隐藏时没有尺寸，等它显示出来再跳 ── */
+  useEffect(() => {
+    const editor = editorRef.current;
+    const reveal = workspace.reveal;
+    if (!editor || !ready || hidden || reveal === null || reveal.sequence === revealedRef.current) return;
+    if (shownTabRef.current?.tabKey !== reveal.key) return;
+    revealedRef.current = reveal.sequence;
+    if (reveal.location !== undefined) {
+      const { line, column = 1, endLine = line, endColumn = column } = reveal.location;
+      const range = { startLineNumber: line, startColumn: column, endLineNumber: endLine, endColumn };
+      editor.layout();
+      editor.setSelection(range);
+      editor.revealRangeInCenter(range);
+    }
+    editor.focus();
+  }, [workspace.reveal, workspace.activeTab, workspace.tabs, ready, hidden]);
+
   const activeTab = workspace.activeTab;
+
+  // 标签栏没有滚动条，切换文件后要让当前标签自己露出来
+  useEffect(() => {
+    if (hidden) return;
+    tabStripRef.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [activeTab?.key, hidden]);
+
+  const { closeTab } = workspace;
+  const requestClose = useCallback((tab: EditorFileTab) => {
+    if (tab.content === tab.savedContent) closeTab(tab.key);
+    else setClosing(tab);
+  }, [closeTab]);
+
+  useEffect(() => {
+    if (hidden || activeTab === null) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.shiftKey || event.altKey || event.key.toLowerCase() !== "w") return;
+      // 终端里是删除前一个词；弹窗打开时不动后面的标签
+      if (event.target instanceof Element && event.target.closest('[data-terminal], [aria-modal="true"]')) return;
+      event.preventDefault();
+      requestClose(activeTab);
+    };
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [activeTab, hidden, requestClose]);
+
+  const saveAndClose = async (tab: EditorFileTab) => {
+    setClosing(null);
+    // 保存失败时标签保留，原因显示在编辑区上方；磁盘较慢时用户可能又继续输入，同意关闭的只是确认时的内容
+    if (await workspace.saveTab(tab.key) && workspace.isSaved(tab.key, tab.content)) closeTab(tab.key);
+  };
 
   return (
     <section className={`editor-view ${hidden ? "editor-view--hidden" : ""}`} aria-label={isJa ? "コードエディター" : "代码编辑器"}>
@@ -253,6 +377,7 @@ export function EditorView({
                   onOpenFile={(path) => {
                     void workspace.openFile(path);
                   }}
+                  {...(onReference !== undefined ? { onReferenceFile: (path: string) => onReference(`${formatFileReference(path)} `) } : {})}
                 />
               ) : (
                 <div className="editor-sidebar__empty">
@@ -273,7 +398,12 @@ export function EditorView({
 
         {/* 右侧主编辑区 */}
         <div className="editor-view__main">
-          <div className="editor-view__tabs" role="tablist">
+          <div
+            ref={tabStripRef}
+            className="editor-view__tabs"
+            role="tablist"
+            onWheel={(event) => { if (event.deltaX === 0) event.currentTarget.scrollLeft += event.deltaY; }}
+          >
             {sidebarCollapsed ? (
               <button
                 type="button"
@@ -298,6 +428,9 @@ export function EditorView({
                   onClick={() => {
                     workspace.setActive(tab.key);
                   }}
+                  // 中键在可滚动区域按下会进入自动滚动，要在按下时拦住
+                  onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
+                  onAuxClick={(event) => { if (event.button === 1) requestClose(tab); }}
                   title={tab.path}
                 >
                   {dirty ? <span className="editor-tab__dirty-dot" aria-label={copy?.editorModified ?? "未保存"} /> : null}
@@ -310,13 +443,13 @@ export function EditorView({
                     aria-label={copy?.editorCloseTab ?? "关闭标签页"}
                     onClick={(e) => {
                       e.stopPropagation();
-                      workspace.closeTab(tab.key);
+                      requestClose(tab);
                     }}
                     onKeyDown={(e) => {
                       if (e.key === "Enter" || e.key === " ") {
                         e.preventDefault();
                         e.stopPropagation();
-                        workspace.closeTab(tab.key);
+                        requestClose(tab);
                       }
                     }}
                   >
@@ -347,6 +480,13 @@ export function EditorView({
                   {isJa ? "再読み込み（ローカルの変更を破棄）" : "重新加载（放弃本地修改）"}
                 </button>
               </div>
+            ) : activeTab?.saveError !== undefined ? (
+              <div className="editor-view__conflict" role="alert">
+                <span>{isJa ? "保存できませんでした。変更はこのタブに残っています。" : "没有保存成功，修改仍保留在这个标签里。"}{activeTab.saveError}</span>
+                <button type="button" onClick={() => void workspace.saveTab(activeTab.key)}>
+                  {isJa ? "再試行" : "重试"}
+                </button>
+              </div>
             ) : null}
             <div
               ref={containerRef}
@@ -373,11 +513,11 @@ export function EditorView({
                   </button>
                 ) : null}
                 <div className="editor-view__empty-hints">
-                  <span>Ctrl+S 保存</span>
+                  <span>{isJa ? "Ctrl+P ファイルを開く" : "Ctrl+P 打开文件"}</span>
+                  <span>•</span>
+                  <span>{isJa ? "Ctrl+Shift+F 内容を検索" : "Ctrl+Shift+F 搜索内容"}</span>
                   <span>•</span>
                   <span>{isJa ? "Ctrl+1 会話" : "Ctrl+1 对话"}</span>
-                  <span>•</span>
-                  <span>{isJa ? "Ctrl+2 エディター" : "Ctrl+2 编辑器"}</span>
                 </div>
               </div>
             ) : null}
@@ -415,6 +555,22 @@ export function EditorView({
           </footer>
         </div>
       </div>
+      <ConfirmDialog
+        open={closing !== null}
+        title={closing === null ? "" : isJa ? `${baseName(closing.path)} の変更を保存しますか？` : `保存对 ${baseName(closing.path)} 的修改？`}
+        message={isJa ? "保存しないと、変更は失われます。" : "不保存的话，这些修改会丢失。"}
+        cancelLabel={isJa ? "キャンセル" : "取消"}
+        confirmLabel={isJa ? "保存して閉じる" : "保存并关闭"}
+        alternative={{
+          label: isJa ? "保存しない" : "不保存",
+          onSelect: () => {
+            if (closing !== null) closeTab(closing.key);
+            setClosing(null);
+          },
+        }}
+        onConfirm={() => { if (closing !== null) void saveAndClose(closing); }}
+        onCancel={() => setClosing(null)}
+      />
     </section>
   );
 }

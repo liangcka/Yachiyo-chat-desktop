@@ -1,51 +1,9 @@
 import { describe, expect, it } from "vitest";
 import {
-  parseGitStatusShort,
+  countChangedLines,
   revertSelectedHunks,
   toReviewHunks,
 } from "./diff-merge";
-
-describe("parseGitStatusShort", () => {
-  it("解析常规 M/??/D 状态", () => {
-    const output = [
-      " M src/app/a.ts",
-      "?? src/new-file.tsx",
-      "D  src/old.ts",
-      "MM src/both.ts",
-    ].join("\n");
-    expect(parseGitStatusShort(output)).toEqual([
-      { path: "src/app/a.ts", status: "modified" },
-      { path: "src/new-file.tsx", status: "added" },
-      { path: "src/old.ts", status: "deleted" },
-      { path: "src/both.ts", status: "modified" },
-    ]);
-  });
-
-  it("跳过 ignored 与空行", () => {
-    const output = ["!! node_modules/", "", " M a.ts"].join("\n");
-    expect(parseGitStatusShort(output)).toEqual([{ path: "a.ts", status: "modified" }]);
-  });
-
-  it("rename 记录取新路径", () => {
-    expect(parseGitStatusShort("R  old-name.ts -> new-name.ts")).toEqual([
-      { path: "new-name.ts", status: "modified" },
-    ]);
-  });
-
-  it("反斜杠与引号包裹的路径归一化", () => {
-    expect(parseGitStatusShort(" M src\\app\\a.ts")).toEqual([
-      { path: "src/app/a.ts", status: "modified" },
-    ]);
-    expect(parseGitStatusShort(' M "weird name.ts"')).toEqual([
-      { path: "weird name.ts", status: "modified" },
-    ]);
-  });
-
-  it("英文提示语（无 HEAD 仓库的占位输出）不产生条目", () => {
-    expect(parseGitStatusShort("Working tree clean (no changes)")).toEqual([]);
-    expect(parseGitStatusShort("fatal: not a git repository")).toEqual([]);
-  });
-});
 
 describe("toReviewHunks 与按块撤销的编号一致", () => {
   // 两处相距足够远（> 2*context+1）的修改，确保产出 2 个独立 hunk
@@ -59,7 +17,7 @@ describe("toReviewHunks 与按块撤销的编号一致", () => {
   ].join("\n");
 
   it("toReviewHunks 产出带类型的行", () => {
-    const hunks = toReviewHunks(original, modified);
+    const hunks = toReviewHunks(original, modified)!;
     expect(hunks.length).toBe(2);
     const allLines = hunks.flatMap((h) => h.lines);
     expect(allLines.some((l) => l.type === "del" && l.text === "b")).toBe(true);
@@ -69,13 +27,13 @@ describe("toReviewHunks 与按块撤销的编号一致", () => {
   });
 
   it("不撤销 = 当前内容，全部撤销 = 基线", () => {
-    const hunks = toReviewHunks(original, modified);
+    const hunks = toReviewHunks(original, modified)!;
     expect(revertSelectedHunks(original, modified, hunks.map(() => false))).toBe(modified);
     expect(revertSelectedHunks(original, modified, hunks.map(() => true))).toBe(original);
   });
 
   it("按 toReviewHunks 的编号只撤销所选块", () => {
-    const hunks = toReviewHunks(original, modified);
+    const hunks = toReviewHunks(original, modified)!;
     expect(hunks.length).toBe(2);
     // 撤销第一个块（B→b），第二个块（X）保持现状
     expect(revertSelectedHunks(original, modified, [true, false])).toBe(modified.replace("B", "b"));
@@ -86,13 +44,13 @@ describe("toReviewHunks 与按块撤销的编号一致", () => {
   it("相邻多行增删混合场景保持行号正确", () => {
     const o = ["1", "2", "3", "4", "5"].join("\n");
     const m = ["1", "2", "x", "y", "z", "4", "5"].join("\n");
-    const hunks = toReviewHunks(o, m);
+    const hunks = toReviewHunks(o, m)!;
     expect(revertSelectedHunks(o, m, hunks.map(() => true))).toBe(o);
     expect(revertSelectedHunks(o, m, hunks.map(() => false))).toBe(m);
   });
 
   it("空 diff 产生空 hunk 集合，撤销恒等", () => {
-    const hunks = toReviewHunks("same\ncontent\n", "same\ncontent\n");
+    const hunks = toReviewHunks("same\ncontent\n", "same\ncontent\n")!;
     expect(hunks).toEqual([]);
     expect(revertSelectedHunks("same\ncontent\n", "same\ncontent\n", [])).toBe("same\ncontent\n");
   });
@@ -103,7 +61,7 @@ describe("revertSelectedHunks", () => {
   const current = baseline.replace("line 2\n", "line 2 Agent 一\n").replace("line 38\n", "line 38 Agent 二\n");
 
   it("只撤销所选块，基线中的用户修改与未选块保持现状", () => {
-    const hunks = toReviewHunks(baseline, current);
+    const hunks = toReviewHunks(baseline, current)!;
     expect(hunks).toHaveLength(2);
     const result = revertSelectedHunks(baseline, current, [true, false]);
     expect(result).toBe(baseline.replace("line 38\n", "line 38 Agent 二\n"));
@@ -120,3 +78,18 @@ describe("revertSelectedHunks", () => {
   });
 });
 
+
+describe("countChangedLines", () => {
+  it("与差异视图的增删行一致，末尾有没有换行都不多算", () => {
+    expect(countChangedLines("a\nb\nc", "a\nd\ne\nc")).toEqual({ added: 2, removed: 1 });
+    expect(countChangedLines("a\nb\n", "a\nb\n")).toEqual({ added: 0, removed: 0 });
+    expect(countChangedLines("", "一\n二\n")).toEqual({ added: 2, removed: 0 });
+    expect(countChangedLines("一\n二", "")).toEqual({ added: 0, removed: 2 });
+  });
+
+  it("整份新增的大文件直接计数；改动过大时放弃，不给出错误的数字", () => {
+    const lines = (tag: string, count: number): string => Array.from({ length: count }, (_, index) => `${tag}${index}`).join("\n");
+    expect(countChangedLines("", lines("a", 20000))).toEqual({ added: 20000, removed: 0 });
+    expect(countChangedLines(lines("a", 4000), lines("b", 4000))).toBeUndefined();
+  });
+});

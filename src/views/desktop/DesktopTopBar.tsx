@@ -9,11 +9,14 @@ import {
   PanelRightOpen,
   Search,
   Square,
+  SquareTerminal,
   X,
 } from "lucide-react";
 import type { FormEvent, MouseEvent } from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { BrandMark } from "../../components/brand/BrandMark";
+import { BranchBadge } from "../../components/git/BranchBadge";
+import type { GitSnapshot } from "../../components/git/use-git-state";
 import { useLocale } from "../../i18n/locale-context";
 import type { UiCopy } from "../../i18n/messages";
 import { isDesktopApp } from "../../services/app-platform";
@@ -33,11 +36,15 @@ export interface DesktopTopBarProps {
   activeView: "chat" | "editor";
   conversationTitle?: string;
   copy: UiCopy;
+  gitSnapshot?: GitSnapshot;
+  onOpenGit?: () => void;
   onNewChat: () => Promise<void>;
   onOpenSearch?: () => void;
   onRenameConversation?: (id: string, title: string) => Promise<void>;
   onSwitchView: (view: "chat" | "editor") => void;
   onToggleSidebar?: () => void;
+  onToggleTerminal?: () => void;
+  terminalOpen?: boolean;
   onToggleRightPane?: () => void;
   rightPaneOpen?: boolean;
   sidebarCollapsed?: boolean;
@@ -48,11 +55,15 @@ export function DesktopTopBar({
   activeView,
   conversationTitle,
   copy,
+  gitSnapshot,
+  onOpenGit,
   onNewChat,
   onOpenSearch,
   onRenameConversation,
   onSwitchView,
   onToggleSidebar,
+  onToggleTerminal,
+  terminalOpen,
   onToggleRightPane,
   rightPaneOpen = false,
   sidebarCollapsed = false,
@@ -280,6 +291,7 @@ export function DesktopTopBar({
             >
               {projectDisplayName}
             </span>
+            {onOpenGit ? <BranchBadge snapshot={gitSnapshot} onOpen={onOpenGit} /> : null}
           </div>
         )}
       </div>
@@ -301,6 +313,20 @@ export function DesktopTopBar({
       >
         {activeView === "chat" ? <CodeXml size={15} /> : <MessageSquare size={15} />}
       </button>
+
+      {isDesktop && onToggleTerminal ? (
+        <button
+          type="button"
+          className="desktop-topbar__collapse-btn"
+          aria-pressed={terminalOpen}
+          aria-label={ja ? "ターミナルの切り替え" : "切换终端"}
+          title={ja ? "ターミナルの切り替え (Ctrl+`)" : "切换终端 (Ctrl+`)"}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onToggleTerminal}
+        >
+          <SquareTerminal size={16} />
+        </button>
+      ) : null}
 
       {/* 右侧面板展开/收起按钮 */}
       {onToggleRightPane ? (

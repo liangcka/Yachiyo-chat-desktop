@@ -7,6 +7,7 @@ import type {
   Locale,
   MessageContentSegment,
   PendingOperationRecord,
+  RunFailure,
   RunNoteRecord,
   RunRecoveryRecord,
   StoredImage,
@@ -24,7 +25,8 @@ export interface ChatState {
   locale: Locale;
   pendingImage?: StoredImage;
   errorCode?: string;
-  /** 失败时上游给出的原因（如模型接口返回的错误信息），横幅据此说明失败原因而不是笼统地提示连不上 */
+  /** 区分消息上的错误与独立的加载、存储错误，即使错误码相同。 */
+  errorMessageId?: string;
   errorDetail?: string;
   /** 跨会话共享的用户长期记忆（压缩时从对话中提炼，新对话也可见） */
   userMemory?: string;
@@ -64,7 +66,7 @@ export type ChatAction =
   | { type: "sources-received"; messageId: string; sources: ReadonlyArray<ChatSource> }
   | { type: "completed"; messageId: string; usage?: TokenUsage; latencyMs?: number; contentSegments?: ReadonlyArray<MessageContentSegment>; contentStartedAtMs?: number; loopStopped?: boolean }
   | { type: "stopped"; messageId: string; latencyMs?: number; contentSegments?: ReadonlyArray<MessageContentSegment>; cancellation?: CancellationRecord }
-  | { type: "failed"; messageId: string; errorCode: string; errorDetail?: string; latencyMs?: number; contentSegments?: ReadonlyArray<MessageContentSegment> }
+  | { type: "failed"; messageId: string; failure: RunFailure; latencyMs?: number; contentSegments?: ReadonlyArray<MessageContentSegment> }
   | { type: "connectivity-changed"; online: boolean }
   | {
       type: "conversation-selected";
@@ -73,6 +75,8 @@ export type ChatAction =
       hasMoreHistory?: boolean;
       /** 切回一个仍在后台运行的会话 */
       running?: boolean;
+      /** 保留待发送的图片：它是在新建这个会话期间添加的 */
+      keepImage?: boolean;
       pendingPermission?: ChatState["pendingPermission"];
     }
   | { type: "locale-changed"; locale: Locale }
@@ -217,14 +221,16 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         hasMoreHistory: action.hasMoreHistory,
       };
     case "load-failed":
-      return { ...state, errorCode: action.errorCode, errorDetail: undefined, phase: "error" };
+      return { ...state, errorCode: action.errorCode, errorDetail: undefined, errorMessageId: undefined, phase: "error" };
     case "send-started":
       return {
         ...state,
         errorCode: undefined,
         errorDetail: undefined,
+        errorMessageId: undefined,
         messages: [...state.messages, ...(action.user === undefined ? [] : [action.user]), action.assistant],
-        pendingImage: undefined,
+        // 只撤下随这条消息发出的图片；重新生成时、或提交之后才添加的图片仍在输入框里
+        pendingImage: state.pendingImage?.id === action.user?.imageId ? undefined : state.pendingImage,
         pendingPermission: undefined,
         phase: "streaming",
         streaming: undefined,
@@ -288,8 +294,9 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
       const folded = foldStreamedContent(state, action.messageId);
       return {
         ...state,
-        errorCode: action.errorCode,
-        errorDetail: action.errorDetail,
+        errorCode: action.failure.code,
+        errorDetail: action.failure.detail,
+        errorMessageId: action.messageId,
         // 运行失败即终态，权限审批不可能再有回填，卡片随之失效须清除
         pendingPermission: undefined,
         messages: updateMessage(state.messages, action.messageId, (message) => ({
@@ -297,6 +304,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
           ...streamedFields(folded),
           ...(action.contentSegments !== undefined ? { contentSegments: action.contentSegments } : {}),
           status: "failed" as const,
+          failure: action.failure,
           ...(action.latencyMs !== undefined ? { latencyMs: action.latencyMs } : {}),
         })),
         streaming: folded.streaming,
@@ -314,9 +322,10 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         activeConversation: action.conversation,
         errorCode: undefined,
         errorDetail: undefined,
+        errorMessageId: undefined,
         locale: action.conversation.locale,
         messages: action.messages,
-        pendingImage: undefined,
+        pendingImage: action.keepImage === true ? state.pendingImage : undefined,
         pendingPermission: action.pendingPermission,
         phase: action.running === true ? "streaming" : "idle",
         streaming: undefined,
@@ -354,10 +363,11 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         errorCode: undefined,
         errorDetail: undefined,
+        errorMessageId: undefined,
         phase: state.phase === "error" || state.phase === "compressing" ? "idle" : state.phase,
       };
     case "compress-started":
-      return { ...state, phase: "compressing", errorCode: undefined, errorDetail: undefined };
+      return { ...state, phase: "compressing", errorCode: undefined, errorDetail: undefined, errorMessageId: undefined };
     case "context-compressed":
       return {
         ...state,
@@ -384,6 +394,7 @@ export function chatReducer(state: ChatState, action: ChatAction): ChatState {
         ...state,
         errorCode: undefined,
         errorDetail: undefined,
+        errorMessageId: undefined,
         messages: action.messages,
         phase: state.phase === "offline" ? "offline" : "idle",
         streaming: undefined,

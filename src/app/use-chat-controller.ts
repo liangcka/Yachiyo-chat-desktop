@@ -16,11 +16,13 @@ import {
   type TokenUsage,
   type ToolStep,
 } from "../domain/chat";
+import { runFailure } from "../domain/run-failure";
+import { touchedFiles } from "../domain/tool-projection";
 import { archiveBranch, restoreBranch } from "../domain/message-branches";
 import { appendContentSegment, finishThoughtSegment } from "../domain/message-content";
 import {
   DEFAULT_MAX_TOOL_ROUNDS,
-  customModelRequestOptions,
+  modelRequestFields,
   resolveModelContextWindow,
   supportsImageInput,
   type ActiveLlmConfig,
@@ -30,6 +32,7 @@ import { createDesktopFileReader, expandFileReferences, hasFileReferences } from
 
 import { isDesktopApp } from "../services/app-platform";
 import { projectManager, sameWorkspace } from "../services/project-manager";
+import { queueWorkspaceFilesChanged } from "../services/workspace-events";
 import { readReasoningEffort } from "../services/reasoning-effort";
 import {
   cancelAgentRun,
@@ -135,8 +138,8 @@ export interface ChatControllerOptions {
   autoAiTitle?: boolean;
   /** 会话元数据（标题/时间/自愈）变更外部通知，便于顶层同步刷新列表 */
   onConversationUpdated?: () => void;
-  /** 非当前会话的运行结束时通知（后台任务完成提醒） */
-  onBackgroundRunFinished?: (conversationId: string, status: "complete" | "failed" | "stopped") => void;
+  /** 任务结束或等待审批时通知，由界面决定怎样提醒 */
+  onRunEvent?: (event: RunEvent) => void;
   /** 运行中网关下发的提示码（如 REASONING_EFFORT_REJECTED），由界面本地化后提示 */
   onNotice?: (code: string) => void;
   now?: () => number;
@@ -156,13 +159,22 @@ export interface ChatControllerOptions {
 /** 侧栏显示的实时运行状态：运行中、等待确认、正在取消、等待同一项目中的其他任务完成写入 */
 export type RunActivity = "streaming" | "approval" | "cancelling" | "waiting";
 
+/** 会话的任务结束，或停下来等待审批 */
+export interface RunEvent {
+  readonly conversationId: string;
+  readonly kind: "complete" | "failed" | "stopped" | "approval";
+  /** 用户正打开着这个会话 */
+  readonly foreground: boolean;
+}
+
 export interface RecalledMessageData {
   text: string;
   imageId?: string;
 }
 
 export interface ChatController extends ChatState {
-  send(text: string, quickEntryAccepted?: () => void): Promise<void>;
+  /** 返回这条消息是否发出去了；没有发出去时由调用方把内容交还给用户 */
+  send(text: string, quickEntryAccepted?: () => void): Promise<boolean>;
   retry(): Promise<void>;
   stop(): Promise<void>;
   recall(): Promise<RecalledMessageData | undefined>;
@@ -203,6 +215,11 @@ export interface ChatController extends ChatState {
   stopToolCall(callId: string): Promise<boolean>;
   /** 当前会话的 Agent 运行中追加补充要求（不中断任务） */
   supplement(text: string): Promise<SupplementResult>;
+  /**
+   * 对话之外的一次性请求（撰写提交说明），不写入任何会话。调用时定下当前模型，返回发送函数：
+   * 准备内容需要时间，其间切换模型不会把内容发给另一家
+   */
+  askOnce(mode: "commit"): (text: string, options: Pick<StreamChatOptions, "onDelta" | "signal">) => Promise<void>;
 }
 
 interface ControllerServices {
@@ -302,6 +319,15 @@ const cancelSettleTimeoutMs = 20_000;
 
 function keepTail(text: string, limit: number): string {
   return text.length <= limit ? text : text.slice(text.length - limit);
+}
+
+/** 让文件树、编辑器与审阅跟上 Agent 刚做的改动 */
+function announceTouchedFiles(run: ActiveRun, step: ToolStep): void {
+  const workspace = run.assistant.run?.workspace;
+  if (typeof workspace !== "string") return;
+  const touched = touchedFiles(step);
+  if (touched === "any") queueWorkspaceFilesChanged({ workspace });
+  else if (touched.length > 0) queueWorkspaceFilesChanged({ workspace, paths: [...touched] });
 }
 
 async function settlesWithin(promise: Promise<void>, ms: number): Promise<boolean> {
@@ -421,7 +447,8 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   /** 正在准备或执行发送的会话 id → 发送令牌；各会话互不阻塞 */
   const sendingRef = useRef(new Map<string, number>());
   const sendTokenRef = useRef(0);
-  const newConversationLockRef = useRef(false);
+  /** 正在进行的新建对话，结果是有没有建成。这期间提交的内容要等它，否则会落到正要离开的会话里 */
+  const creatingRef = useRef<Promise<boolean> | undefined>(undefined);
   const lastTimestampRef = useRef(0);
   const onConversationUpdatedRef = useRef(options.onConversationUpdated);
   useEffect(() => {
@@ -431,10 +458,10 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   useEffect(() => {
     onNoticeRef.current = options.onNotice;
   }, [options.onNotice]);
-  const onBackgroundRunFinishedRef = useRef(options.onBackgroundRunFinished);
+  const onRunEventRef = useRef(options.onRunEvent);
   useEffect(() => {
-    onBackgroundRunFinishedRef.current = options.onBackgroundRunFinished;
-  }, [options.onBackgroundRunFinished]);
+    onRunEventRef.current = options.onRunEvent;
+  }, [options.onRunEvent]);
 
   const nextTimestamp = useCallback(() => {
     const timestamp = Math.max(servicesRef.current.now(), lastTimestampRef.current + 1);
@@ -853,20 +880,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             locale: targetConv.locale,
             messages: requestMessages,
             mode: "title",
-            ...(activeConfig !== undefined
-              ? {
-                  provider: activeConfig.provider,
-                  apiKey: activeConfig.apiKey,
-                  model: activeConfig.model,
-                  ...(activeConfig.baseUrl !== undefined
-                    ? { baseUrl: activeConfig.baseUrl }
-                    : {}),
-                  ...(activeConfig.keySlot !== undefined ? { keySlot: activeConfig.keySlot } : {}),
-                  ...(activeConfig.custom !== undefined && activeConfig.baseUrl !== undefined
-                    ? { customModel: customModelRequestOptions(activeConfig.custom) }
-                    : {}),
-                }
-              : {}),
+            ...modelRequestFields(activeConfig),
           },
           {
             onDelta: (text) => {
@@ -885,6 +899,13 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
     },
     [],
   );
+
+  const askOnce = useCallback((mode: "commit") => {
+    const model = modelRequestFields(activeLlmConfigRef.current);
+    return async (text: string, options: Pick<StreamChatOptions, "onDelta" | "signal">): Promise<void> => {
+      await servicesRef.current.streamChat({ locale: stateRef.current.locale, messages: [{ role: "user", text }], mode, ...model }, options);
+    };
+  }, []);
 
   const finishRun = useCallback(
     async (
@@ -905,12 +926,17 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
         }
         const conversationId = run.assistant.conversationId;
         runsRef.current.delete(conversationId);
+        // 之后只剩保存结果和命名会话，不妨碍接着发下一条
+        sendingRef.current.delete(conversationId);
         syncRunActivity();
         if (run.timer !== undefined) clearTimeout(run.timer);
         if (run.liveOutputTimer !== undefined) clearTimeout(run.liveOutputTimer);
+        // 中断的运行不再回报结果，但工具可能已经改动了文件
+        for (const step of run.toolSteps) if (step.result === undefined) announceTouchedFiles(run, step);
         // 终态（completed/stopped/failed）必须晚于所有已缓冲的流式增量落地
         streamBatcherRef.current?.flush();
-        const latencyMs = Math.max(0, servicesRef.current.now() - run.startTime);
+        const endedAt = servicesRef.current.now();
+        const latencyMs = Math.max(0, endedAt - run.startTime);
         run.contentSegments = finishThoughtSegment(run.contentSegments, latencyMs);
         // 运行结束时仍在排队的补充没有送达模型，如实标记，由用户决定是否作为新消息发送
         if (run.assistant.supplements?.some((item) => item.state === "queued")) {
@@ -919,9 +945,11 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           if (isForeground(conversationId)) emit({ type: "supplements-changed", messageId: run.assistant.id, supplements: settled });
         }
         const finalUsage = usage ?? run.usage;
+        const failure = status === "failed" ? runFailure(errorCode ?? "SERVICE_UNAVAILABLE", errorDetail, endedAt) : undefined;
         const message: ChatMessage = {
           ...run.assistant,
           status,
+          ...(failure !== undefined ? { failure } : {}),
           text: run.text,
           ...(run.thought !== undefined && run.thought.length > 0 ? { thought: run.thought } : {}),
           ...(run.provider !== undefined ? { provider: run.provider } : {}),
@@ -960,10 +988,9 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
               contentSegments: run.contentSegments,
               ...(cancellation !== undefined ? { cancellation } : {}),
             });
-          } else {
+          } else if (failure !== undefined) {
             emit({
-              errorCode: errorCode ?? "SERVICE_UNAVAILABLE",
-              ...(errorDetail !== undefined ? { errorDetail } : {}),
+              failure,
               messageId: run.assistant.id,
               type: "failed",
               latencyMs,
@@ -973,9 +1000,12 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
         }
         run.resolveEnded();
         await queueMessage(message).catch(() => {
-          if (isForeground(conversationId)) emit({ errorCode: "STORAGE_ERROR", type: "load-failed" });
+          // 初次落库失败已在这条回复上说明，避免保存终态时再次覆盖它的错误归属。
+          if (failure?.code !== "STORAGE_ERROR" && isForeground(conversationId)) {
+            emit({ errorCode: "STORAGE_ERROR", type: "load-failed" });
+          }
         });
-        if (!foreground && mountedRef.current) onBackgroundRunFinishedRef.current?.(conversationId, status);
+        if (mountedRef.current) onRunEventRef.current?.({ conversationId, kind: status, foreground });
 
         const activeConv = stateRef.current.activeConversation;
         if (
@@ -1229,11 +1259,13 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           const step = run.toolSteps.find((s) => s.id === result.id);
           const timedResult = { output: result.output, isError: result.isError, durationMs: result.durationMs,
             endedAtMs: servicesRef.current.now() - run.startTime,
-            ...(result.command !== undefined ? { command: result.command } : {}) };
+            ...(result.command !== undefined ? { command: result.command } : {}),
+            ...(result.declined === true ? { declined: true } : {}) };
           if (step !== undefined) {
             step.result = timedResult;
             delete step.liveOutput;
             run.liveOutputDirty.delete(step.id);
+            announceTouchedFiles(run, step);
           }
           if (isForeground(conversationId)) {
             emit({
@@ -1257,7 +1289,9 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             ...(request.meta !== undefined ? { meta: request.meta } : {}),
           };
           syncRunActivity();
-          if (isForeground(conversationId)) emit({ ...run.pendingPermission, type: "permission-requested" });
+          const foreground = isForeground(conversationId);
+          if (foreground) emit({ ...run.pendingPermission, type: "permission-requested" });
+          if (mountedRef.current) onRunEventRef.current?.({ conversationId, kind: "approval", foreground });
         },
         onPermissionResolved(resolved) {
           if (run.pendingPermission?.requestId === resolved.requestId) {
@@ -1388,8 +1422,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             : error instanceof ChatClientError
               ? error.code
               : "SERVICE_UNAVAILABLE";
-        // 网关透传的上游错误原因只随 PROVIDER_ERROR 展示，其余错误码已有专门文案
-        const detail = error instanceof ChatClientError && error.code === "PROVIDER_ERROR" ? error.detail : undefined;
+        const detail = error instanceof ChatClientError ? error.detail : undefined;
         if (code === "ABORTED") await finishRun(run, "stopped", undefined, undefined, undefined, undefined, undefined, cancellationForAbort(run));
         else await finishRun(run, "failed", code, undefined, undefined, undefined, detail);
       }
@@ -1456,7 +1489,11 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
 
       const recovery = recoveryFor(state, false);
       const status = recovery.status === "completed" ? "complete" : recovery.status === "failed" ? "failed" : "stopped";
-      const settled: ChatMessage = { ...message, status, recovery, ...(status === "stopped" ? { interrupted: true } : {}) };
+      const settled: ChatMessage = {
+        ...message, status, recovery,
+        ...(status === "stopped" ? { interrupted: true } : {}),
+        ...(status === "failed" ? { failure: runFailure("PROVIDER_STREAM_ERROR", undefined, servicesRef.current.now()) } : {}),
+      };
       await queueMessage(settled).catch(() => undefined);
       if (isForeground(conversationId)) emit({ type: "run-recovered", message: settled });
       onConversationUpdatedRef.current?.();
@@ -1574,20 +1611,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             locale,
             messages: requestMessages,
             currentTime,
-            ...(activeConfig !== undefined
-              ? {
-                  provider: activeConfig.provider,
-                  apiKey: activeConfig.apiKey,
-                  model: activeConfig.model,
-                  ...(activeConfig.baseUrl !== undefined
-                    ? { baseUrl: activeConfig.baseUrl }
-                    : {}),
-                  ...(activeConfig.keySlot !== undefined ? { keySlot: activeConfig.keySlot } : {}),
-                  ...(activeConfig.custom !== undefined && activeConfig.baseUrl !== undefined
-                    ? { customModel: customModelRequestOptions(activeConfig.custom) }
-                    : {}),
-                }
-              : {}),
+            ...modelRequestFields(activeConfig),
             ...(webSearchEnabledRef.current === true ? { webSearch: true } : {}),
             ...(webSearchEnabledRef.current === true && webSearchSmartRef.current === true
               ? { smartSearch: true }
@@ -1740,20 +1764,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             locale: snapshot.locale,
             messages: requestMessages,
             mode: "summary",
-            ...(activeConfig !== undefined
-              ? {
-                  provider: activeConfig.provider,
-                  apiKey: activeConfig.apiKey,
-                  model: activeConfig.model,
-                  ...(activeConfig.baseUrl !== undefined
-                    ? { baseUrl: activeConfig.baseUrl }
-                    : {}),
-                  ...(activeConfig.keySlot !== undefined ? { keySlot: activeConfig.keySlot } : {}),
-                  ...(activeConfig.custom !== undefined && activeConfig.baseUrl !== undefined
-                    ? { customModel: customModelRequestOptions(activeConfig.custom) }
-                    : {}),
-                }
-              : {}),
+            ...modelRequestFields(activeConfig),
           },
           {
             onDelta(text) {
@@ -1871,6 +1882,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   const supplement = useCallback(
     async (text: string): Promise<SupplementResult> => {
       const normalized = text.trim();
+      if (creatingRef.current !== undefined && !(await creatingRef.current)) return "unavailable";
       const conversationId = stateRef.current.activeConversation?.id;
       const run = conversationId === undefined ? undefined : runsRef.current.get(conversationId);
       const runId = run?.assistant.run?.id;
@@ -1916,41 +1928,41 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   }, []);
 
   const send = useCallback(
-    async (text: string, quickEntryAccepted?: () => void): Promise<void> => {
-      if (!text.trim() && !stateRef.current.pendingImage) return;
+    async (text: string, quickEntryAccepted?: () => void): Promise<boolean> => {
+      if (!text.trim() && !stateRef.current.pendingImage) return false;
       // 空白会话绑定到用户按下发送时选中的项目，之后的异步准备期间切换项目不影响本次任务
       const activeProjectAtSubmit = projectManager.getState().activeProject;
       const executionModeAtSubmit = agentModeRef.current;
-      if (stateRef.current.phase === "streaming") {
-        if (quickEntryAccepted) return;
-        const streamingId = stateRef.current.activeConversation?.id;
+      if (creatingRef.current !== undefined && !(await creatingRef.current)) return false;
+      // 消息属于按下发送时所在的会话。停下上一轮可能要等一会，其间切到别的会话也不改变去向
+      const submitted = stateRef.current;
+      const target = submitted.activeConversation;
+      if (submitted.phase === "streaming") {
+        if (quickEntryAccepted) return false;
         await stop();
-        if (streamingId !== undefined) sendingRef.current.delete(streamingId);
       }
-      const snapshot = stateRef.current;
+      const { phase } = stateRef.current;
       if (
-        isSending(snapshot.activeConversation?.id) ||
-        snapshot.activeConversation === undefined ||
-        snapshot.phase === "loading" ||
-        snapshot.phase === "streaming" ||
-        snapshot.phase === "compressing" ||
-        snapshot.phase === "offline" ||
-        (quickEntryAccepted !== undefined && snapshot.pendingImage !== undefined)
+        target === undefined ||
+        isSending(target.id) ||
+        phase === "offline" ||
+        (isForeground(target.id)
+          ? phase === "loading" || phase === "streaming" || phase === "compressing"
+          : runsRef.current.has(target.id)) ||
+        (quickEntryAccepted !== undefined && submitted.pendingImage !== undefined)
       ) {
-        return;
+        return false;
       }
 
       const normalized = text.trim();
-      const pendingImage = snapshot.pendingImage;
-      if (normalized.length === 0 && pendingImage === undefined) return;
+      const pendingImage = submitted.pendingImage;
+      if (normalized.length === 0 && pendingImage === undefined) return false;
 
-      const targetConversationId = snapshot.activeConversation.id;
-      const binding = workspaceBinding(
-        snapshot.activeConversation,
-        snapshot.messages.length > 0 || Boolean(snapshot.activeConversation.summary),
-      );
+      const targetConversationId = target.id;
+      const binding = workspaceBinding(target, submitted.messages.length > 0 || Boolean(target.summary));
       const bindWorkspace = isDesktopApp() && binding.kind === "pending";
       const runWorkspace = runWorkspaceFor(binding, activeProjectAtSubmit);
+      let sent = false;
       await withSendingLock(targetConversationId, async () => {
         try {
           quickEntryAccepted?.();
@@ -1976,8 +1988,10 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           }
           if (!mountedRef.current || stateRef.current.phase === "offline") return;
 
-          // 压缩期间用户切到了别的会话：消息照常发出，运行直接转入后台
+          // 等待期间用户切到了别的会话：消息照常发出，运行直接转入后台
           const foreground = isForeground(targetConversationId);
+          // 刚停下的那条回复可能还在写入，历史要包含它
+          if (!foreground) await persistQueueRef.current;
           const loadedConversation = foreground
             ? stateRef.current.activeConversation
             : await servicesRef.current.repository.getConversation(targetConversationId);
@@ -1998,11 +2012,13 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
             status: "complete",
             text: normalized,
           };
+          sent = true;
           await startAssistant([...history, user], user, image, undefined, undefined, conversation, executionModeAtSubmit);
         } catch {
           if (isForeground(targetConversationId)) emit({ errorCode: "STORAGE_ERROR", type: "load-failed" });
         }
       });
+      return sent;
     },
     [compressConversation, emit, isForeground, isSending, nextTimestamp, startAssistant, stop, withSendingLock],
   );
@@ -2158,7 +2174,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
   }, [emit, isSending, withSendingLock]);
 
   const selectConversation = useCallback(
-    async (id: string): Promise<void> => {
+    async (id: string, keepImage = false): Promise<void> => {
       // 切换会话不停止任何运行：离开的会话转入后台继续，切回运行中的会话时接上实时进度
       try {
         const conversation = await servicesRef.current.repository.getConversation(id);
@@ -2194,6 +2210,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
           messages: run === undefined ? visible : withLiveRun(visible, run),
           type: "conversation-selected",
           ...(hasMoreHistory ? { hasMoreHistory: true } : {}),
+          ...(keepImage ? { keepImage } : {}),
           ...(run !== undefined ? { running: true } : {}),
           ...(run?.pendingPermission !== undefined ? { pendingPermission: run.pendingPermission } : {}),
         });
@@ -2221,71 +2238,74 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
     [emit],
   );
 
-  const newConversation = useCallback(async (): Promise<void> => {
-    if (newConversationLockRef.current) return;
-    newConversationLockRef.current = true;
-    try {
-      const currentActive = stateRef.current.activeConversation;
-      // 1. 防御：如果当前活跃会话无消息且未在发送中，复用当前会话，避免在空会话中无限繁殖新记录
-      if (currentActive !== undefined && stateRef.current.messages.length === 0 && !isSending(currentActive.id)) {
-        const currentStored = await servicesRef.current.repository.getConversation(currentActive.id);
-        if (currentStored !== undefined) {
-          const storedMsgs = await servicesRef.current.repository.listMessages(currentActive.id, { limit: 1 });
-          if (storedMsgs.length === 0) {
-            return;
-          }
-        }
+  /** 切到一个空白会话，没有可用的就新建；返回是否已经切过去 */
+  const openBlankConversation = useCallback(async (): Promise<boolean> => {
+    // 为原会话准备的图片不带过去，新建期间添加的则属于新会话
+    emit({ type: "pending-image-changed" });
+    const currentActive = stateRef.current.activeConversation;
+    // 1. 防御：如果当前活跃会话无消息且未在发送中，复用当前会话，避免在空会话中无限繁殖新记录
+    if (currentActive !== undefined && stateRef.current.messages.length === 0 && !isSending(currentActive.id)) {
+      const currentStored = await servicesRef.current.repository.getConversation(currentActive.id);
+      if (currentStored !== undefined) {
+        const storedMsgs = await servicesRef.current.repository.listMessages(currentActive.id, { limit: 1 });
+        if (storedMsgs.length === 0) return true;
       }
-
-      // 2. 检查会话列表中是否已有未使用的空白会话（无消息且为默认标题），若有则直接复用
-      const existingList = await servicesRef.current.repository.listConversations();
-      const blankConversations: Conversation[] = [];
-      for (const conv of existingList) {
-        // 刚开始运行的会话可能还没把首条消息写进存储，不能当作空白会话复用或清理
-        if (
-          conv.id === currentActive?.id ||
-          conv.archivedAt !== undefined ||
-          runsRef.current.has(conv.id) ||
-          isSending(conv.id)
-        ) {
-          continue;
-        }
-        if (isDefaultTitle(conv.title)) {
-          const msgs = await servicesRef.current.repository.listMessages(conv.id, { limit: 1 });
-          if (msgs.length === 0) {
-            blankConversations.push(conv);
-          }
-        }
-      }
-
-      if (blankConversations.length > 0) {
-        const [target, ...redundant] = blankConversations;
-        if (servicesRef.current.repository.deleteConversation) {
-          for (const extra of redundant) {
-            void servicesRef.current.repository.deleteConversation(extra.id).catch(() => undefined);
-          }
-        }
-        await selectConversation(target!.id);
-        return;
-      }
-
-      // 3. 所有已有会话均有消息（或无已有空会话），创建新的空白会话
-      try {
-        const loaded = await createConversation(stateRef.current.locale);
-        streamBatcherRef.current?.flush();
-        emit({
-          conversation: loaded.conversation,
-          messages: loaded.messages,
-          type: "conversation-selected",
-          ...(loaded.hasMoreHistory ? { hasMoreHistory: true } : {}),
-        });
-      } catch {
-        emit({ errorCode: "STORAGE_ERROR", type: "load-failed" });
-      }
-    } finally {
-      newConversationLockRef.current = false;
     }
+
+    // 2. 检查会话列表中是否已有未使用的空白会话（无消息且为默认标题），若有则直接复用
+    const existingList = await servicesRef.current.repository.listConversations();
+    const blankConversations: Conversation[] = [];
+    for (const conv of existingList) {
+      // 刚开始运行的会话可能还没把首条消息写进存储，不能当作空白会话复用或清理
+      if (
+        conv.id === currentActive?.id ||
+        conv.archivedAt !== undefined ||
+        runsRef.current.has(conv.id) ||
+        isSending(conv.id)
+      ) {
+        continue;
+      }
+      if (isDefaultTitle(conv.title)) {
+        const msgs = await servicesRef.current.repository.listMessages(conv.id, { limit: 1 });
+        if (msgs.length === 0) {
+          blankConversations.push(conv);
+        }
+      }
+    }
+
+    const [target, ...redundant] = blankConversations;
+    if (target !== undefined) {
+      for (const extra of redundant) {
+        void servicesRef.current.repository.deleteConversation?.(extra.id).catch(() => undefined);
+      }
+      await selectConversation(target.id, true);
+      return stateRef.current.activeConversation?.id === target.id;
+    }
+
+    // 3. 所有已有会话均有消息（或无已有空会话），创建新的空白会话
+    const loaded = await createConversation(stateRef.current.locale);
+    streamBatcherRef.current?.flush();
+    emit({
+      conversation: loaded.conversation,
+      messages: loaded.messages,
+      type: "conversation-selected",
+      keepImage: true,
+      ...(loaded.hasMoreHistory ? { hasMoreHistory: true } : {}),
+    });
+    return true;
   }, [createConversation, emit, isSending, selectConversation]);
+
+  const newConversation = useCallback(async (): Promise<void> => {
+    creatingRef.current ??= openBlankConversation()
+      .catch(() => {
+        emit({ errorCode: "STORAGE_ERROR", type: "load-failed" });
+        return false;
+      })
+      .finally(() => {
+        creatingRef.current = undefined;
+      });
+    await creatingRef.current;
+  }, [emit, openBlankConversation]);
 
   const loadEarlier = useCallback(async (): Promise<void> => {
     const snapshot = stateRef.current;
@@ -2442,6 +2462,7 @@ export function useChatController(options: ChatControllerOptions): ChatControlle
     bindConversationWorkspace,
     stopToolCall,
     supplement,
+    askOnce,
   };
 }
 

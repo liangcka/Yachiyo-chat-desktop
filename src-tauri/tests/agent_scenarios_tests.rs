@@ -2,7 +2,8 @@
 //! 1/2. 读取项目指令 → 定位代码 → 修改 → 测试失败 → 读取失败输出 → 修复 → 重新测试通过，变更与验证证据可追溯；
 //! 7.   同一文件被两个运行先后修改：先写入的运行审阅为冲突、不能直接撤销，后写入的运行可撤销回前者的版本；
 //! 9.   超过 2000 行的文件进入审阅与按块撤销，写回内容完整、没有行号。
-#![cfg(unix)]
+
+mod support;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -17,6 +18,7 @@ use yachiyo_desktop_lib::gateway::prompt::build_agent_system_prompt;
 use yachiyo_desktop_lib::tools::get_agent_tools_schema;
 use yachiyo_desktop_lib::tools::versioned;
 use yachiyo_desktop_lib::types::{AgentExecutionMode, ChatLocale, ClientStreamEvent, ToolInvocation};
+use support::shell;
 
 struct Script {
     turns: Mutex<Vec<TurnOutcome>>,
@@ -106,7 +108,8 @@ fn command_results(events: &[ClientStreamEvent]) -> Vec<(bool, serde_json::Value
 #[tokio::test]
 async fn task_reads_instructions_fixes_code_handles_a_failing_test_and_delivers_with_evidence() {
     let ws = workspace();
-    std::fs::write(ws.root.join("AGENTS.md"), "测试命令：sh test.sh\n修改前先阅读 src/math.ts。\n").unwrap();
+    let test_command = shell("sh test.sh", "powershell -NoProfile -ExecutionPolicy Bypass -File test.ps1");
+    std::fs::write(ws.root.join("AGENTS.md"), format!("测试命令：{test_command}\n修改前先阅读 src/math.ts。\n")).unwrap();
     std::fs::create_dir(ws.root.join("src")).unwrap();
     std::fs::write(ws.root.join("src/math.ts"), "export function add(a: number, b: number) {\n  return a - b;\n}\n").unwrap();
     std::fs::write(
@@ -114,21 +117,27 @@ async fn task_reads_instructions_fixes_code_handles_a_failing_test_and_delivers_
         "if grep -q 'return a + b' src/math.ts; then echo PASS; else echo 'FAIL: add(1, 2) 期望 3' >&2; exit 1; fi\n",
     )
     .unwrap();
+    // PowerShell 5.1 把没有 BOM 的脚本按系统代码页读取，中文会乱码
+    std::fs::write(
+        ws.root.join("test.ps1"),
+        "\u{feff}if ((Get-Content -Raw src/math.ts).Contains('return a + b')) { 'PASS' } else { [Console]::Error.WriteLine('FAIL: add(1, 2) 期望 3'); exit 1 }\r\n",
+    )
+    .unwrap();
 
     // 项目指令取自运行所属的工作区
     let prompt = build_agent_system_prompt(ChatLocale::ZhCn, Some(&ws.root), false, false);
-    assert!(prompt.contains("测试命令：sh test.sh"));
+    assert!(prompt.contains(&format!("测试命令：{test_command}")));
 
     let script = Script {
         turns: Mutex::new(vec![
             step("g1", "grep", serde_json::json!({ "pattern": "function add", "path": "src" })),
             step("r1", "read_file", serde_json::json!({ "path": "src/math.ts" })),
             step("e1", "edit_file", serde_json::json!({ "path": "src/math.ts", "old_string": "a - b", "new_string": "a * b" })),
-            step("t1", "run_command", serde_json::json!({ "command": "sh test.sh" })),
+            step("t1", "run_command", serde_json::json!({ "command": test_command })),
             step("r2", "read_file", serde_json::json!({ "path": "src/math.ts" })),
             step("e2", "edit_file", serde_json::json!({ "path": "src/math.ts", "old_string": "a * b", "new_string": "a + b" })),
-            step("t2", "run_command", serde_json::json!({ "command": "sh test.sh" })),
-            finish("已修复 add，sh test.sh 通过。"),
+            step("t2", "run_command", serde_json::json!({ "command": test_command })),
+            finish("已修复 add，测试通过。"),
         ]),
         seen: Mutex::new(Vec::new()),
     };

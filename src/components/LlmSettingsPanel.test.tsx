@@ -1,12 +1,18 @@
 import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { describe, expect, it, vi } from "vitest";
-import { KEYSTORE_MANAGED_API_KEY } from "../domain/llm";
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { KEYSTORE_MANAGED_API_KEY, LOCAL_SERVICE_API_KEY } from "../domain/llm";
 import { copyFor } from "../i18n/messages";
 import { LlmSettingsPanel } from "./LlmSettingsPanel";
 
 const fetchModelList = vi.hoisted(() => vi.fn<(request: unknown) => Promise<string[]>>());
 vi.mock("../services/model-list", () => ({ fetchModelList }));
+
+const platform = vi.hoisted(() => ({ desktop: false }));
+vi.mock("../services/app-platform", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../services/app-platform")>()),
+  isDesktopApp: () => platform.desktop,
+}));
 
 const copy = copyFor("zh-CN");
 const VALID_KEY = "sk-test-abcdefghijklmnopqrstuvwxyz0123";
@@ -35,6 +41,10 @@ const KIMI_ENTRY = {
 };
 
 describe("LlmSettingsPanel", () => {
+  beforeEach(() => {
+    platform.desktop = false;
+  });
+
   it("renders nothing when closed", () => {
     const { container } = mount({ open: false });
     expect(container).toBeEmptyDOMElement();
@@ -386,6 +396,46 @@ describe("LlmSettingsPanel", () => {
     expect(screen.getByText("端点提供 2 个模型:")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "qwen-turbo" }));
     expect(screen.getByLabelText("模型 ID")).toHaveValue("qwen-turbo");
+  });
+
+  it("桌面版一键填入本机服务，不需要 API 密钥", async () => {
+    platform.desktop = true;
+    const user = userEvent.setup();
+    const onSave = vi.fn(async () => "openai~local01");
+    fetchModelList.mockResolvedValueOnce(["qwen3.6-coder:30b"]);
+    mount({ onSave });
+
+    await openCustomForm(user);
+    await user.click(screen.getByRole("button", { name: "填入 Ollama" }));
+    expect(screen.getByLabelText("自定义请求地址")).toHaveValue("http://localhost:11434/v1");
+    expect(screen.getByLabelText("API 密钥")).toHaveAttribute("placeholder", "本机服务通常不需要，可以留空");
+    await user.click(screen.getByRole("button", { name: "获取模型列表" }));
+    expect(fetchModelList).toHaveBeenLastCalledWith({ baseUrl: "http://localhost:11434/v1", apiKey: LOCAL_SERVICE_API_KEY });
+    await user.click(await screen.findByRole("button", { name: "qwen3.6-coder:30b" }));
+    await user.click(submitButton());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ apiKey: LOCAL_SERVICE_API_KEY, baseUrl: "http://localhost:11434/v1", model: "qwen3.6-coder:30b" }));
+  });
+
+  it("http 只能用于本机服务，换成远程地址后重新要求 API 密钥", async () => {
+    platform.desktop = true;
+    const user = userEvent.setup();
+    const onSave = vi.fn(async () => "openai~local01");
+    mount({ onSave });
+
+    await openCustomForm(user);
+    await fill(user, "自定义请求地址", "http://192.168.1.5:11434/v1");
+    expect(screen.getByRole("alert")).toHaveTextContent("http:// 只能用于本机服务");
+    // 本机服务可以设置较短的 Key
+    await user.click(screen.getByRole("button", { name: "填入 LM Studio" }));
+    await fill(user, "模型 ID", "local-model");
+    await fill(user, "API 密钥", "secret");
+    expect(screen.queryByRole("alert")).toBeNull();
+    await user.clear(screen.getByLabelText("API 密钥"));
+    await user.clear(screen.getByLabelText("自定义请求地址"));
+    await fill(user, "自定义请求地址", "https://relay.example.com/v1");
+    await user.click(submitButton());
+    expect(screen.getByRole("alert")).toHaveTextContent("此项为必填项");
+    expect(onSave).not.toHaveBeenCalled();
   });
 
   it("shows a hint when the model list cannot be fetched", async () => {

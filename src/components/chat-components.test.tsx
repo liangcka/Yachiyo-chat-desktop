@@ -246,67 +246,6 @@ describe("reference chat components", () => {
     expect(screen.getAllByText("精准事实")[0]).toBeInTheDocument();
   });
 
-  it("follows streaming updates only while the reader stays near the bottom", () => {
-    const scrollIntoView = vi.mocked(Element.prototype.scrollIntoView);
-    scrollIntoView.mockClear();
-    const firstMessage: ChatMessage = {
-      conversationId: "one",
-      createdAt: 1,
-      id: "assistant-one",
-      role: "assistant",
-      status: "streaming",
-      text: "",
-    };
-    const view = render(<ConversationView locale="zh-CN" messages={[firstMessage]} />);
-    const conversation = view.container.querySelector<HTMLElement>(".conversation-view");
-    expect(conversation).not.toBeNull();
-    Object.defineProperties(conversation, {
-      clientHeight: { configurable: true, value: 400 },
-      scrollHeight: { configurable: true, value: 1_000 },
-      scrollTop: { configurable: true, value: 0, writable: true },
-    });
-
-    expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "smooth", block: "end" });
-
-    fireEvent.scroll(conversation!);
-    scrollIntoView.mockClear();
-    view.rerender(
-      <ConversationView
-        locale="zh-CN"
-        messages={[{ ...firstMessage, text: "用户正在向上阅读" }]}
-      />,
-    );
-    expect(scrollIntoView).not.toHaveBeenCalled();
-
-    conversation!.scrollTop = 540;
-    fireEvent.scroll(conversation!);
-    view.rerender(
-      <ConversationView
-        locale="zh-CN"
-        messages={[{ ...firstMessage, text: "回到底部后继续跟随" }]}
-      />,
-    );
-    // 流式增量每帧都会触发，直接定位到底部，不重启平滑滚动
-    expect(scrollIntoView).not.toHaveBeenCalled();
-    expect(conversation!.scrollTop).toBe(1_000);
-
-    const nextMessage: ChatMessage = {
-      conversationId: "one",
-      createdAt: 2,
-      id: "assistant-two",
-      role: "assistant",
-      status: "streaming",
-      text: "",
-    };
-    conversation!.scrollTop = 0;
-    fireEvent.scroll(conversation!);
-    scrollIntoView.mockClear();
-    view.rerender(
-      <ConversationView locale="zh-CN" messages={[firstMessage, nextMessage]} />,
-    );
-    expect(scrollIntoView).toHaveBeenLastCalledWith({ behavior: "smooth", block: "end" });
-  });
-
   it("uses instant scrolling for appended messages when reduced motion is requested", () => {
     const reducedMotionQuery = {
       matches: true,
@@ -321,8 +260,8 @@ describe("reference chat components", () => {
     vi.mocked(window.matchMedia)
       .mockReturnValueOnce(reducedMotionQuery)
       .mockReturnValueOnce(reducedMotionQuery);
-    const scrollIntoView = vi.mocked(Element.prototype.scrollIntoView);
-    scrollIntoView.mockClear();
+    const scrollTo = vi.mocked(Element.prototype.scrollTo);
+    scrollTo.mockClear();
     const firstMessage: ChatMessage = {
       conversationId: "one",
       createdAt: 1,
@@ -348,7 +287,7 @@ describe("reference chat components", () => {
       />,
     );
 
-    expect(scrollIntoView).not.toHaveBeenCalled();
+    expect(scrollTo).not.toHaveBeenCalledWith(expect.objectContaining({ behavior: "smooth" }));
     expect(conversation!.scrollTop).toBe(1_000);
   });
 
@@ -550,7 +489,7 @@ describe("reference chat components", () => {
       id: "assistant-1",
       role: "assistant",
       status: "complete",
-      text: "彩叶~上海今天晴哦！[1][2]",
+      text: "彩叶~上海今天晴哦！[1][2]\n\n取第一项用 `days[0]`",
       sources: [
         { title: "必应搜索结果一", url: "https://www.bing.com/" },
         { title: "必应搜索结果二", url: "https://cn.bing.com/" },
@@ -567,7 +506,8 @@ describe("reference chat components", () => {
     // 开关关闭：正文中的 [n] 标记与来源列表一并隐藏（仅展示层，存储不变）
     rerender(<ConversationView locale="zh-CN" messages={[base]} showSources={false} />);
     expect(screen.getByText("彩叶~上海今天晴哦！")).toBeInTheDocument();
-    expect(screen.queryByText(/\[\d\]/u)).not.toBeInTheDocument();
+    // 代码里的下标不是引用标记
+    expect(screen.getAllByText(/\[\d\]/u).map((element) => element.textContent)).toEqual(["days[0]"]);
     expect(screen.queryByLabelText("参考来源")).not.toBeInTheDocument();
   });
 

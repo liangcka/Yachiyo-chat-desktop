@@ -181,7 +181,7 @@ export class LlmSettingsService {
       throw new Error("Provider of an existing entry cannot change");
     }
     const baseUrl = input.baseUrl?.trim() || undefined;
-    if (baseUrl !== undefined && !isValidBaseUrl(baseUrl)) {
+    if (baseUrl !== undefined && !isValidBaseUrl(baseUrl, isDesktopApp())) {
       throw new Error("Invalid base URL");
     }
     let trimmedKey = input.apiKey.trim();

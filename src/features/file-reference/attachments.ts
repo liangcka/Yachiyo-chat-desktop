@@ -1,4 +1,5 @@
 import type { Locale } from "../../domain/chat";
+import { fencedCode } from "../../domain/markdown-code";
 
 export interface TextAttachment { name: string; content: string }
 /** 视频只以本地路径随消息发出：模型可用工具处理该文件，消息里的路径行渲染为播放器 */
@@ -18,7 +19,7 @@ export async function readTextAttachment(file: File, locale: Locale = "zh-CN"): 
 
 const NEXT_ATTACHMENT = "(?=\\n\\n【(?:附件|视频) |$)";
 const ATTACHMENT_BLOCK = new RegExp(
-  `【附件 ([^】\\n]+)】\\n\`\`\`\\n([\\s\\S]*?)\\n\`\`\`${NEXT_ATTACHMENT}|【视频 ([^】\\n]+)】\\n([^\\n]+)${NEXT_ATTACHMENT}`,
+  `【附件 ([^】\\n]+)】\\n(\`{3,})\\n([\\s\\S]*?)\\n\\2${NEXT_ATTACHMENT}|【视频 ([^】\\n]+)】\\n([^\\n]+)${NEXT_ATTACHMENT}`,
   "uy",
 );
 
@@ -29,8 +30,8 @@ function parseAttachmentTail(tail: string): ComposerAttachment[] | undefined {
     const match = ATTACHMENT_BLOCK.exec(tail);
     if (match === null) return undefined;
     attachments.push(match[1] !== undefined
-      ? { name: match[1], content: match[2] }
-      : { kind: "video", name: match[3], path: match[4] });
+      ? { name: match[1], content: match[3] }
+      : { kind: "video", name: match[4], path: match[5] });
     if (tail.startsWith("\n\n", ATTACHMENT_BLOCK.lastIndex)) ATTACHMENT_BLOCK.lastIndex += 2;
   }
   return attachments;
@@ -52,5 +53,5 @@ export function splitMessageAttachments(text: string): { text: string; attachmen
 export function appendAttachments(text: string, attachments: ComposerAttachment[]): string {
   return [text, ...attachments.map((file) => "kind" in file
     ? `【视频 ${file.name}】\n${file.path}`
-    : `【附件 ${file.name}】\n\`\`\`\n${file.content}\n\`\`\``)].filter(Boolean).join("\n\n");
+    : `【附件 ${file.name}】\n${fencedCode(file.content)}`)].filter(Boolean).join("\n\n");
 }

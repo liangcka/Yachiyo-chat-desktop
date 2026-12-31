@@ -52,12 +52,12 @@ describe("每轮文件修改汇总", () => {
   it("运行绑定项目时以改动账本为准：包含命令产生的改动与审阅状态，并打开该任务的审阅", async () => {
     vi.mocked(listRunChanges).mockReset()
       .mockResolvedValueOnce([
-        { path: "src/main.ts", kind: "modified", state: "agent", source: "file_tool", calls: ["edit"], baseline: { present: true }, current: { present: true } },
-        { path: "package-lock.json", kind: "modified", state: "agent", source: "command", calls: ["cmd"], baseline: { present: true }, current: { present: true } },
+        { path: "src/main.ts", kind: "modified", state: "agent", source: "file_tool", calls: ["edit"], baseline: { present: true }, agent: { present: true }, current: { present: true } },
+        { path: "package-lock.json", kind: "modified", state: "agent", source: "command", calls: ["cmd"], baseline: { present: true }, agent: { present: true }, current: { present: true } },
       ])
       .mockResolvedValue([
-        { path: "src/main.ts", kind: "modified", state: "reverted", source: "file_tool", calls: ["edit"], baseline: { present: true }, current: { present: true } },
-        { path: "package-lock.json", kind: "modified", state: "agent", source: "command", calls: ["cmd"], baseline: { present: true }, current: { present: true } },
+        { path: "src/main.ts", kind: "modified", state: "reverted", source: "file_tool", calls: ["edit"], baseline: { present: true }, agent: { present: true }, current: { present: true } },
+        { path: "package-lock.json", kind: "modified", state: "agent", source: "command", calls: ["cmd"], baseline: { present: true }, agent: { present: true }, current: { present: true } },
       ]);
     const openReview = vi.fn();
     const stopped: ChatMessage = {

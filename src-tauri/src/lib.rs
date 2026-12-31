@@ -4,17 +4,22 @@ pub mod control_overlay;
 pub mod crypto;
 mod diagnostics;
 pub mod gateway;
+mod main_window;
 pub mod mcp;
 #[cfg(desktop)]
 mod quick_entry;
+#[cfg(desktop)]
+mod run_notice;
 pub mod server;
 pub mod tools;
+#[cfg(desktop)]
+mod terminal;
 pub mod types;
 
 use crypto::keys::KeyStore;
 use server::http::{generate_gateway_token, start_local_server_with_shared};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -28,6 +33,10 @@ pub struct DesktopState {
     pub http_client: reqwest::Client,
     pub server_port: AtomicU16,
     pub gateway_token: String,
+    /// 界面内容搜索的序号：新的搜索开始后，仍在扫描的旧搜索据此停下
+    pub search_sequence: Arc<AtomicU64>,
+    /// 界面发起的 Git 提交，供中止耗时的提交钩子
+    pub commits: tools::process::ProcessTable,
 }
 
 /// 桌面端 IPC 工具白名单：与前端 `executeDesktopAgentTool` 的实际调用点对齐
@@ -356,19 +365,85 @@ fn search_workspace_files(
 }
 
 
-/// diff 审阅基线：读取文件在 HEAD 的内容
+/// 工作区文件清单，命令面板据此在界面侧即时筛选
 #[tauri::command]
-async fn read_head_file(
-    workspace: Option<String>,
-    path: String,
-) -> Result<tools::git::HeadFile, String> {
-    let Some(root) = ipc_workspace(workspace.as_deref())? else {
-        return Ok(tools::git::HeadFile {
-            present: false,
-            content: String::new(),
-        });
-    };
-    tools::git::read_head_file(&path, &root).await
+async fn list_workspace_files(workspace: String) -> Result<tools::search::WorkspaceFileList, String> {
+    tauri::async_runtime::spawn_blocking(move || tools::search::list_files(&required_workspace(&workspace)?))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// 搜索工作区内容，结果逐批推给界面；再次调用会中止上一次搜索，空查询只用于中止
+#[tauri::command]
+async fn search_workspace_content(
+    state: State<'_, DesktopState>,
+    workspace: String,
+    query: tools::search::ContentQuery,
+    on_files: tauri::ipc::Channel<Vec<tools::search::ContentFile>>,
+) -> Result<tools::search::ContentSummary, String> {
+    let current = state.search_sequence.clone();
+    let sequence = current.fetch_add(1, Ordering::SeqCst) + 1;
+    tauri::async_runtime::spawn_blocking(move || {
+        let root = required_workspace(&workspace)?;
+        let cancelled = || current.load(Ordering::SeqCst) != sequence;
+        tools::search::search_content(&query, &root, &cancelled, &mut |files| {
+            // 面板已关闭时发送失败，不影响扫描收尾
+            let _ = on_files.send(files);
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn get_git_state(workspace: String) -> Result<tools::repository::RepositoryState, String> {
+    tools::repository::state(&required_workspace(&workspace)?).await
+}
+
+#[tauri::command]
+async fn get_git_line_counts(workspace: String) -> Result<Vec<tools::repository::FileLines>, String> {
+    tools::repository::line_counts(&required_workspace(&workspace)?).await
+}
+
+/// 文件在 HEAD 或暂存区里的内容，差异视图以它为原文
+#[tauri::command]
+async fn read_git_version(workspace: String, path: String, staged: bool) -> Result<tools::versioned::TextView, String> {
+    tools::repository::read_version(&required_workspace(&workspace)?, &path, staged).await
+}
+
+#[tauri::command]
+async fn list_git_commits(workspace: String, limit: usize) -> Result<Vec<tools::repository::CommitSummary>, String> {
+    tools::repository::recent_commits(&required_workspace(&workspace)?, limit.clamp(1, 100)).await
+}
+
+#[tauri::command]
+async fn read_commit_material(
+    workspace: String,
+    selection: tools::repository::Selection,
+    hidden: Vec<String>,
+) -> Result<tools::repository::CommitMaterial, String> {
+    tools::repository::commit_material(&required_workspace(&workspace)?, &selection, &hidden).await
+}
+
+/// 提交选中的内容；独占工作区，Agent 正在写文件时拒绝
+#[tauri::command]
+async fn commit_git(
+    state: State<'_, DesktopState>,
+    workspace: String,
+    selection: tools::repository::Selection,
+    message: String,
+    id: String,
+) -> Result<tools::repository::CommitOutcome, String> {
+    // 网络盘上核对路径就可能要几秒，先登记，这段时间里的中止才不会落空
+    let call = state.commits.prepare(&id, "git commit", std::path::Path::new(&workspace));
+    let root = required_workspace(&workspace)?;
+    let _lease = state.workspace_manager.acquire_workspace(&root)?;
+    tools::repository::commit(&root, &selection, &message, &call).await
+}
+
+#[tauri::command]
+fn cancel_git_commit(state: State<DesktopState>, id: String) -> bool {
+    state.commits.stop_call(&id)
 }
 
 /// 原生系统文件夹选择器（对标 "Open workspace" 对话框）
@@ -380,12 +455,6 @@ async fn pick_folder(title: Option<String>) -> Result<Option<String>, String> {
     }
     let res = dialog.pick_folder().await;
     Ok(res.map(|h| h.path().to_string_lossy().to_string()))
-}
-
-/// 退出并完全关闭桌面端应用（销毁窗口并终止后台进程）
-#[tauri::command]
-fn exit_app(app: tauri::AppHandle) {
-    app.exit(0);
 }
 
 /// 最小化当前窗口
@@ -635,6 +704,10 @@ fn restrict_window_commands(
         {
             let webview = invoke.message.webview();
             let label = webview.label();
+            if label != "main" && invoke.message.command().starts_with("terminal_") {
+                invoke.resolver.reject("终端仅限主窗口使用。");
+                return true;
+            }
             if label == quick_entry::WINDOW
                 && !matches!(
                     invoke.message.command(),
@@ -691,6 +764,8 @@ pub fn run() {
         http_client,
         server_port: AtomicU16::new(28888),
         gateway_token: gateway_token.clone(),
+        search_sequence: Arc::default(),
+        commits: tools::process::ProcessTable::new(),
     };
 
     let ks_for_server = Arc::clone(&key_store);
@@ -701,8 +776,13 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(desktop)]
     let builder = builder
+        .plugin(tauri_plugin_notification::init())
+        .manage(terminal::Terminals::default())
         .manage(quick_entry::QuickEntry::default())
         .on_window_event(quick_entry::window_event);
+    let builder = builder
+        .manage(main_window::ExitGuard::default())
+        .on_window_event(main_window::window_event);
     builder
         .plugin(diagnostics::logger())
         // 应用内更新：安装包签名由发布流程生成，公钥写在 tauri.conf.json
@@ -715,10 +795,7 @@ pub fn run() {
                 .build(),
         )
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.show();
-                let _ = window.set_focus();
-            }
+            main_window::show(app);
         }))
         .manage(desktop_state)
         .manage(control_overlay::ControlOverlayState::default())
@@ -779,14 +856,9 @@ pub fn run() {
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "quit" => {
-                        app.exit(0);
-                    }
+                    "quit" => main_window::request_exit(app),
                     "show" => {
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        main_window::show(app);
                     }
                     #[cfg(desktop)]
                     "quick_entry" => {
@@ -801,20 +873,37 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
-                        }
+                        main_window::show(tray.app_handle());
                     }
                 })
                 .build(app)?;
 
             #[cfg(desktop)]
-            quick_entry::setup(app.handle());
+            {
+                quick_entry::setup(app.handle());
+                run_notice::setup(app.handle())?;
+            }
             Ok(())
         })
         .invoke_handler(restrict_window_commands(tauri::generate_handler![
+            #[cfg(desktop)]
+            terminal::terminal_shells,
+            #[cfg(desktop)]
+            terminal::terminal_list,
+            #[cfg(desktop)]
+            terminal::terminal_open,
+            #[cfg(desktop)]
+            terminal::terminal_attach,
+            #[cfg(desktop)]
+            terminal::terminal_ack,
+            #[cfg(desktop)]
+            terminal::terminal_write,
+            #[cfg(desktop)]
+            terminal::terminal_resize,
+            #[cfg(desktop)]
+            terminal::terminal_close,
+            #[cfg(desktop)]
+            run_notice::notify_run,
             #[cfg(desktop)]
             quick_entry::get_quick_entry_status,
             #[cfg(desktop)]
@@ -855,9 +944,16 @@ pub fn run() {
             list_checkpoints,
             restore_checkpoint,
             list_workspace_entries,
-            read_head_file,
+            get_git_state,
+            get_git_line_counts,
+            read_git_version,
+            list_git_commits,
+            read_commit_material,
+            commit_git,
+            cancel_git_commit,
             pick_folder,
-            exit_app,
+            main_window::exit_app,
+            main_window::set_exit_guard,
             open_external_url,
             check_for_update,
             minimize_window,
@@ -865,6 +961,8 @@ pub fn run() {
             is_window_maximized,
             allow_asset_files,
             search_workspace_files,
+            list_workspace_files,
+            search_workspace_content,
             list_mcp_servers,
             get_mcp_server,
             save_mcp_server,
@@ -892,6 +990,8 @@ pub fn run() {
         .run(|app, event| {
             // 托盘退出等路径不会经过遮罩的隐藏流程，退出前确保系统光标已恢复并清理全部 MCP 子进程
             if let tauri::RunEvent::Exit = event {
+                #[cfg(desktop)]
+                app.state::<terminal::Terminals>().shutdown();
                 computer::restore_system_cursor();
                 let mcp = Arc::clone(&app.state::<DesktopState>().mcp_manager);
                 let _ = tauri::async_runtime::block_on(async move {

@@ -1,6 +1,7 @@
 pub mod fs;
 pub mod git;
 pub mod process;
+pub mod repository;
 pub mod search;
 pub mod shell;
 pub mod versioned;

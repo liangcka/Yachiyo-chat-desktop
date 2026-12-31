@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   extractFileReferences,
   expandFileReferences,
+  formatFileReference,
   hasFileReferences,
 } from "./expand-file-references";
 
@@ -28,6 +29,26 @@ describe("extractFileReferences", () => {
     expect(extractFileReferences("看「@a/b.ts」")).toEqual(["a/b.ts"]);
   });
 
+  it("生成的引用都能被识别，路径里有空格或标点时加引号", () => {
+    expect(formatFileReference("src/a.ts")).toBe("@src/a.ts");
+    expect(formatFileReference("src/a.ts", { start: 3, end: 3 })).toBe("@src/a.ts:3");
+    expect(formatFileReference("我的 笔记/说明（新）.md", { start: 3, end: 12 })).toBe('@"我的 笔记/说明（新）.md":3-12');
+    const text = `看 ${formatFileReference("我的 笔记/说明（新）.md", { start: 3, end: 12 })} 和 ${formatFileReference("src/a.ts", { start: 1, end: 2 })}。`;
+    expect(extractFileReferences(text)).toEqual(["我的 笔记/说明（新）.md:3-12", "src/a.ts:1-2"]);
+  });
+
+  it("没有扩展名的文件也能带行号引用", () => {
+    expect(formatFileReference("LICENSE", { start: 2, end: 5 })).toBe("@LICENSE:2-5");
+    expect(formatFileReference("Dockerfile", { start: 2, end: 5 })).toBe('@"Dockerfile":2-5');
+    expect(extractFileReferences('看 @LICENSE:2-5 与 @"Dockerfile":2-5')).toEqual(["LICENSE:2-5", "Dockerfile:2-5"]);
+  });
+
+  it("代码里的 @ 不是引用，不会带上本机文件", () => {
+    expect(extractFileReferences("解释这段写法：\n```md\n@C:/Users/me/private.txt\n```\n以及 `npm i @types/node`，对照 @src/a.ts")).toEqual(["src/a.ts"]);
+    expect(extractFileReferences("1. ```text\n   @C:/Users/me/private.txt\n   ```\n2. 对照 @src/a.ts")).toEqual(["src/a.ts"]);
+    expect(hasFileReferences("```py\n@app.route('/')\n```")).toBe(false);
+  });
+
   it("hasFileReferences 与提取一致", () => {
     expect(hasFileReferences("普通消息")).toBe(false);
     expect(hasFileReferences("看 @a/b.ts")).toBe(true);
@@ -49,6 +70,20 @@ describe("expandFileReferences", () => {
     expect(result).toContain("【引用文件 src/a.ts】");
     expect(result).toContain("```");
     expect(result).toContain("console.log(1);");
+  });
+
+  it("带行号时只引用这几行，超出末尾的部分截去，起始行不存在时说明", async () => {
+    const readFile = vi.fn().mockResolvedValue("一\r\n二\r\n三\r\n四");
+    const result = await expandFileReferences("看 @src/a.ts:2-3 与 @src/a.ts:4-9 与 @src/a.ts:8", readFile);
+    expect(readFile).toHaveBeenCalledWith("src/a.ts");
+    expect(result).toContain("【引用文件 src/a.ts 第 2-3 行】\n```\n二\n三\n```");
+    expect(result).toContain("【引用文件 src/a.ts 第 4 行】\n```\n四\n```");
+    expect(result).toContain("没有第 8 行：文件共 4 行");
+  });
+
+  it("文件自带代码围栏时用更长的围栏包住", async () => {
+    const result = await expandFileReferences("看 @README.md", vi.fn().mockResolvedValue("```js\n1\n```"));
+    expect(result).toContain("````\n```js\n1\n```\n````");
   });
 
   it("读取失败以占位标注，不中断整体展开", async () => {

@@ -1,5 +1,6 @@
 import type { ChatMessage, CommandRecord } from "./chat";
-import { projectToolStep } from "./tool-projection";
+import { projectToolStep, READ_ONLY_KINDS } from "./tool-projection";
+import { onlyVerifies } from "./verification";
 
 /**
  * 运行结束时仍未解决的问题，只依据执行记录：命令以网关回报的结论为准，
@@ -24,6 +25,8 @@ export function collectUnresolvedIssues(message: ChatMessage): UnresolvedIssue[]
 
   for (const step of message.toolSteps ?? []) {
     const projection = projectToolStep(step);
+    // 用户已经作出决定，没有执行；此前同一操作的失败仍然算数
+    if (projection.status === "declined") continue;
     if (projection.kind === "command" && projection.command !== undefined) {
       // 同一命令以最后一次为准：重跑通过即视为已解决；用户主动停止的命令不算失败
       commands.delete(projection.command);
@@ -75,11 +78,20 @@ export function unconfirmedOperations(message: ChatMessage): UnconfirmedOperatio
     if (projection.status !== "unknown") continue;
     seen.add(step.id);
     const target = projection.path ?? projection.command;
-    const sideEffect = projection.kind !== "file_read" && projection.kind !== "search" && projection.kind !== "git" && projection.kind !== "web" && projection.kind !== "plan" && projection.kind !== "guideline";
-    operations.push({ name: step.name, ...(target !== undefined ? { target } : {}), sideEffect });
+    operations.push({ name: step.name, ...(target !== undefined ? { target } : {}), sideEffect: !READ_ONLY_KINDS.has(projection.kind) });
   }
   for (const operation of message.cancellation?.unknown ?? []) {
     if (!seen.has(operation.callId)) operations.push({ name: operation.name, sideEffect: true });
   }
   return operations;
+}
+
+/** 已经成功的写入、命令和外部调用，从头再做一遍会重复执行；只做测试与检查的命令重跑没有影响，不算在内 */
+export function finishedSideEffects(message: ChatMessage): string[] {
+  const finished = (message.toolSteps ?? []).flatMap((step) => {
+    const { kind, name, status, path, command } = projectToolStep(step);
+    if (status !== "succeeded" || READ_ONLY_KINDS.has(kind) || (command !== undefined && onlyVerifies(command))) return [];
+    return [path ?? command ?? name];
+  });
+  return [...new Set(finished)];
 }

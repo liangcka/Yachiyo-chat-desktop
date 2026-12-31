@@ -20,6 +20,11 @@
   --text-muted: #9b9b9b;
   --text-dim: #707070;
   --danger: #e05252;
+  /* 差异的增删行，与代码配色叠加后仍满足 4.5:1 */
+  --diff-add-text: #7fcf94;
+  --diff-add-bg: rgb(74 222 128 / 10%);
+  --diff-del-text: #f0909a;
+  --diff-del-bg: rgb(239 107 115 / 10%);
   --warning: #f59e0b;
 
   --interactive-hover: rgba(255, 255, 255, 0.05);
@@ -102,8 +107,8 @@
   /* ─── 字体与系统过渡 ─── */
   --dsw-font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC',
     'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Helvetica, Arial, sans-serif;
-  --ds-font-family-code: 'SF Mono', 'JetBrains Mono', 'Fira Code', Consolas,
-    'Liberation Mono', Menlo, Courier, 'PingFang SC', 'Microsoft YaHei';
+  --ds-font-family-code: 'SF Mono', 'JetBrains Mono', 'Cascadia Code', 'Cascadia Mono',
+    'Fira Code', Consolas, 'Liberation Mono', Menlo, 'PingFang SC', 'Microsoft YaHei', monospace;
   --ds-ease-in-out: var(--ease-in-out);
   --ds-ease-out: var(--ease-out);
   --ds-ease-hover: var(--ease-hover);
@@ -292,6 +297,10 @@
   --text-muted: #6b6b6b;
   --text-dim: #8c8c8c;
   --danger: #d9383a;
+  --diff-add-text: #1a6e37;
+  --diff-add-bg: rgb(22 163 74 / 10%);
+  --diff-del-text: #b02a37;
+  --diff-del-bg: rgb(217 56 58 / 8%);
   --warning: #d97706;
 
   --interactive-hover: rgba(0, 0, 0, 0.04);

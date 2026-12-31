@@ -73,6 +73,8 @@ export interface SupplementRecord {
 
 /** 运行过程中网关给出的说明（run_note 事件） */
 export type RunNoteRecord =
+  | { readonly kind: "upstream_resumed"; readonly attempt: number }
+  | { readonly kind: "answer_requested" }
   | {
       readonly kind: "context_compacted";
       readonly foldedTurns: number;
@@ -176,6 +178,8 @@ export interface ToolStep {
     readonly durationMs: number;
     readonly endedAtMs?: number;
     readonly command?: CommandRecord;
+    /** 用户拒绝了这次操作，没有执行 */
+    readonly declined?: boolean;
   };
 }
 
@@ -231,6 +235,13 @@ export function extractLatestTodos(
   return undefined;
 }
 
+/** 本地运行诊断，仅用于显示，不能作为对话正文发送。 */
+export interface RunFailure {
+  readonly code: string;
+  readonly detail?: string;
+  readonly at: number;
+}
+
 export interface ChatMessage {
   id: string;
   branchRootId?: string;
@@ -240,6 +251,7 @@ export interface ChatMessage {
   text: string;
   imageId?: string;
   status: MessageStatus;
+  failure?: RunFailure;
   createdAt: number;
   /** 服务端按输出上限截断回复时为 true */
   truncated?: boolean;

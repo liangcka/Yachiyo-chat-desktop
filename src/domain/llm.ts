@@ -351,6 +351,21 @@ export interface ActiveLlmConfig {
   readonly custom?: CustomModelSettings;
 }
 
+/** 请求里与模型有关的字段；未配置模型时为空，由服务端选用默认模型 */
+export function modelRequestFields(config: ActiveLlmConfig | undefined) {
+  if (config === undefined) return {};
+  return {
+    provider: config.provider,
+    apiKey: config.apiKey,
+    model: config.model,
+    ...(config.baseUrl !== undefined ? { baseUrl: config.baseUrl } : {}),
+    ...(config.keySlot !== undefined ? { keySlot: config.keySlot } : {}),
+    ...(config.custom !== undefined && config.baseUrl !== undefined
+      ? { customModel: customModelRequestOptions(config.custom) }
+      : {}),
+  };
+}
+
 /** 配置在列表与模型选择器中的名称：自定义模型优先用展示名 */
 export function entryDisplayModel(entry: { readonly model: string; readonly custom?: CustomModelSettings }): string {
   return entry.custom?.displayName ?? entry.model;
@@ -672,11 +687,24 @@ export function isValidApiKey(value: string): boolean {
   return /^[\x20-\x7E]+$/u.test(trimmed);
 }
 
-/** 前端 Base URL 校验：https 起始、无空白字符、≤2048（与后端校验对齐） */
-export function isValidBaseUrl(value: string): boolean {
+/** 端点是否在本机上（Ollama、LM Studio 等），与 Rust 网关的 is_loopback_endpoint 一致 */
+export function isLoopbackEndpoint(value: string): boolean {
+  try {
+    const { hostname } = new URL(value.trim());
+    return hostname === "localhost" || hostname === "[::1]" || /^127(?:\.\d{1,3}){3}$/u.test(hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** 本机服务通常不校验 Key，留空时用它占位，让保存与请求沿用同一套流程 */
+export const LOCAL_SERVICE_API_KEY = "local-service-without-key";
+
+/** 前端 Base URL 校验：https 起始、无空白字符、≤2048（与后端校验对齐）；桌面网关能访问本机，本机服务可以使用 http */
+export function isValidBaseUrl(value: string, desktop: boolean): boolean {
   const trimmed = value.trim();
-  if (trimmed.length === 0 || trimmed.length > 2048) return false;
-  return /^https:\/\/\S+$/u.test(trimmed);
+  if (trimmed.length > 2048 || !/^https?:\/\/\S+$/u.test(trimmed)) return false;
+  return trimmed.startsWith("https://") || (desktop && isLoopbackEndpoint(trimmed));
 }
 
 /** 未显式声明上下文窗口、且不在内置映射表中的自定义模型兜底预算 */

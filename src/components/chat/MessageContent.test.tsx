@@ -41,11 +41,20 @@ describe("MessageContent 过程摘要", () => {
     expect(screen.getByText("先检查。")).toBeVisible();
     const failedGroup = screen.getByText("1 步失败").closest("details")!;
     fireEvent.click(failedGroup.querySelector("summary")!);
-    fireEvent.click(screen.getByRole("button", { name: /运行 `check`/ }));
+    fireEvent.click(screen.getByRole("button", { name: /运行 check/ }));
     expect(screen.getByText("配置缺失")).toBeVisible();
     fireEvent.click(summary);
     expect(screen.getByText("先检查。")).not.toBeVisible();
     expect(screen.getByText("最终回答。")).toBeVisible();
+  });
+
+  it("用户拒绝的步骤标明已拒绝，不计入失败，也不列为未解决的问题", () => {
+    const [read, run] = agentMessage().toolSteps!;
+    const message = agentMessage({ toolSteps: [read!, { ...run!, result: { output: "用户拒绝了本次操作。", isError: true, durationMs: 3, declined: true } }] });
+    render(<MessageContent message={message} locale="zh-CN" hideCitations={false} />);
+    expect(screen.getByText("已处理 25 秒 · 运行 2 步")).toBeInTheDocument();
+    expect(screen.getByText("已拒绝")).toBeInTheDocument();
+    expect(screen.queryByText(/步失败|未解决/u)).toBeNull();
   });
 
   it("过程区里没有正文间隔的连续思考/工具合并为一条思考 + 一个工具组", () => {
@@ -110,7 +119,7 @@ describe("MessageContent 过程摘要", () => {
     const pendingPermission = { toolName: "run_command", argumentsJson: '{"command":"last"}' };
     const { container, rerender } = render(<ConversationView messages={[history, message]} locale="zh-CN" pendingPermission={pendingPermission} />);
     expect(screen.getAllByText("等待批准")).toHaveLength(1);
-    const pending = screen.getByRole("button", { name: /运行 `last` 等待批准/ });
+    const pending = screen.getByRole("button", { name: /运行 last 等待批准/ });
     expect(within(pending).queryByRole("status")).toHaveTextContent("等待批准");
     expect(pending.querySelector(".tool-card__spinner")).toBeNull();
     expect(container.querySelectorAll(".tool-card__spinner")).toHaveLength(2);
@@ -136,9 +145,9 @@ describe("MessageContent 过程摘要", () => {
         pendingPermission={{ toolName: "run_command", argumentsJson: '{"command":"echo second"}' }}
       />,
     );
-    const secondBtn = screen.getByRole("button", { name: /运行 `echo second` 等待批准/ });
+    const secondBtn = screen.getByRole("button", { name: /运行 echo second 等待批准/ });
     expect(within(secondBtn).getByText("等待批准")).toBeInTheDocument();
-    const firstBtn = screen.getByRole("button", { name: /运行 `echo first`/ });
+    const firstBtn = screen.getByRole("button", { name: /运行 echo first/ });
     expect(within(firstBtn).queryByText("等待批准")).toBeNull();
 
     // 参数不匹配时退回同名第一个未完成步骤
@@ -150,7 +159,7 @@ describe("MessageContent 过程摘要", () => {
         pendingPermission={{ toolName: "run_command", argumentsJson: '{"command":"echo unknown"}' }}
       />,
     );
-    const fallbackFirst = screen.getByRole("button", { name: /运行 `echo first` 等待批准/ });
+    const fallbackFirst = screen.getByRole("button", { name: /运行 echo first 等待批准/ });
     expect(within(fallbackFirst).getByText("等待批准")).toBeInTheDocument();
   });
 

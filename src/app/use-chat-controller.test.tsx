@@ -1,5 +1,8 @@
-import { act, renderHook, waitFor } from "@testing-library/react";
+import { act, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
+import { ConversationRepository } from "../data/conversation-repository";
+import { YachiyoDatabase } from "../data/db";
+import { MessageBubble } from "../components/MessageBubble";
 import type { ChatMessage, Conversation, Locale, StoredImage } from "../domain/chat";
 import { copyFor } from "../i18n/messages";
 import {
@@ -85,6 +88,46 @@ function deferred<T = void>() {
 }
 
 describe("useChatController", () => {
+  it("空回复的失败原因脱敏后随消息保存，重载后仍显示且不发给模型", async ({ onTestFinished }) => {
+    const db = new YachiyoDatabase(`yachiyo-test-${crypto.randomUUID()}`);
+    onTestFinished(async () => { await db.delete(); });
+    const repository = new ConversationRepository(db);
+    const active = await repository.createConversation("zh-CN");
+    const detail = "上游返回错误 401 Unauthorized：Incorrect API key provided sk-private-value";
+    const streamChat = vi.fn<StreamChatFunction>()
+      .mockRejectedValueOnce(new ChatClientError("PROVIDER_ERROR", undefined, detail))
+      .mockImplementationOnce(async (_request, options) => {
+        options.onDelta("已完成");
+        return { truncated: false };
+      });
+    const mount = () => renderHook(() => useChatController({ repository, streamChat, autoAiTitle: false }));
+    const first = mount();
+    await waitFor(() => expect(first.result.current.phase).toBe("idle"));
+    await act(async () => first.result.current.send("查看项目"));
+    const failed = first.result.current.messages.at(-1);
+    expect(failed).toMatchObject({
+      status: "failed", text: "",
+      failure: { code: "PROVIDER_ERROR", at: expect.any(Number), detail: expect.stringContaining("Incorrect API key") },
+    });
+    const stored = (await repository.listMessages(active.id)).at(-1);
+    expect(stored?.failure).toEqual(failed?.failure);
+    expect(JSON.stringify(stored)).not.toContain("sk-private-value");
+    first.unmount();
+    db.close();
+    await db.open();
+
+    const reloaded = mount();
+    await waitFor(() => expect(reloaded.result.current.phase).toBe("idle"));
+    const message = reloaded.result.current.messages.at(-1)!;
+    expect(message.failure).toEqual(stored?.failure);
+    render(<MessageBubble locale="zh-CN" message={message} />);
+    expect(screen.getByText(/密钥/)).toBeInTheDocument();
+    expect(screen.getByText(/Incorrect API key/)).toBeInTheDocument();
+    await act(async () => reloaded.result.current.send("继续"));
+    expect(streamChat).toHaveBeenCalledTimes(2);
+    expect(JSON.stringify(streamChat.mock.calls[1]![0])).not.toMatch(/Incorrect API key|PROVIDER_ERROR|sk-private-value/);
+  });
+
   it("分叉事务保留新版本锚点，后续存储失败仍可恢复旧版本", async () => {
     const user: ChatMessage = { ...greeting, id: "u", role: "user", text: "问题", createdAt: 12 };
     const old: ChatMessage = { ...greeting, id: "old", text: "旧回答", createdAt: 13 };
@@ -133,7 +176,7 @@ describe("useChatController", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repositoryWith(), streamChat: stream, autoAiTitle: false }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let first: Promise<void>;
+    let first: Promise<unknown>;
     act(() => { first = result.current.send("开始"); });
     await waitFor(() => expect(result.current.phase).toBe("streaming"));
     await act(async () => { await result.current.send("请更简洁"); await first; });
@@ -141,6 +184,29 @@ describe("useChatController", () => {
     expect(result.current.messages.filter((message) => message.role === "user").map((message) => message.text)).toEqual(["开始", "请更简洁"]);
     expect(result.current.messages.find((message) => message.interrupted)?.status).toBe("stopped");
   });
+  it("对话之外的一次性请求只带给出的内容与发起时的模型，不写入会话", async () => {
+    const repository = repositoryWith();
+    const stream = vi.fn<StreamChatFunction>(async (_request, options) => { options.onDelta("修正排序"); return { truncated: false }; });
+    const { result, rerender } = renderHook(({ activeLlmConfig }) => useChatController({ repository, streamChat: stream, autoAiTitle: false, activeLlmConfig }), {
+      initialProps: { activeLlmConfig: { apiKey: "sk-test-12345678901234567890", model: "claude-sonnet-5", provider: "claude" as "claude" | "deepseek" } },
+    });
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+    vi.mocked(repository.putMessage).mockClear();
+    const onDelta = vi.fn();
+    const { signal } = new AbortController();
+    const send = result.current.askOnce("commit");
+    // 准备差异期间切换到了另一家的模型
+    rerender({ activeLlmConfig: { apiKey: "sk-other-1234567890123456789", model: "deepseek-v4", provider: "deepseek" } });
+    await act(async () => send("差异", { onDelta, signal }));
+    expect(stream).toHaveBeenCalledExactlyOnceWith(
+      { locale: "zh-CN", messages: [{ role: "user", text: "差异" }], mode: "commit", provider: "claude", apiKey: "sk-test-12345678901234567890", model: "claude-sonnet-5" },
+      { onDelta, signal },
+    );
+    expect(onDelta).toHaveBeenCalledWith("修正排序");
+    expect(repository.putMessage).not.toHaveBeenCalled();
+    expect(result.current.phase).toBe("idle");
+  });
+
   it("按事件顺序保存正文、思考和工具，并在终态保留思考耗时", async () => {
     const repository = repositoryWith();
     let now = 100;
@@ -188,7 +254,7 @@ describe("useChatController", () => {
       id: ids("user-1", "assistant-1"), now: () => now, repository, streamChat: stream,
     }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void>;
+    let sending: Promise<unknown>;
     act(() => { sending = result.current.send("检查文件"); });
     await waitFor(() => expect(result.current.messages.at(-1)?.thought).toBe("检查复核"));
     const segments = result.current.messages.at(-1)?.contentSegments;
@@ -346,7 +412,7 @@ describe("useChatController", () => {
     );
     await waitFor(() => expect(result.current.phase).toBe("idle"));
 
-    let sendPromise: Promise<void> = Promise.resolve();
+    let sendPromise: Promise<unknown> = Promise.resolve();
     act(() => {
       sendPromise = result.current.send("累了");
     });
@@ -419,12 +485,13 @@ describe("useChatController", () => {
         options.onToolCall?.({ id: "call-1", name: "list_directory", arguments: { path: "." } });
         options.onToolResult?.({ id: "call-1", name: "list_directory", output: "README.md\nrun.ps1", isError: false, durationMs: 10 });
         options.onDelta("已帮您查看目录");
-        throw new ChatClientError("PROVIDER_ERROR");
+        throw new ChatClientError("PROVIDER_ERROR", undefined, "上游流读取失败: 诊断信息");
       })
       .mockImplementationOnce(async (request, options) => {
         // 关键断言：第二次请求必须包含前一次执行过的工具步骤和结果
         const roles = request.messages.map((m) => m.role);
         expect(roles).toContain("tool");
+        expect(JSON.stringify(request)).not.toMatch(/诊断信息|PROVIDER_ERROR/);
         expect(request.messages.some((m) => m.role === "tool" && m.text.includes("run.ps1"))).toBe(true);
         options.onDelta("接续完成！");
         return { truncated: false };
@@ -533,18 +600,18 @@ describe("useChatController", () => {
       options.onDelta("后台完成");
       return { truncated: false };
     });
-    const onBackgroundRunFinished = vi.fn();
+    const onRunEvent = vi.fn();
     const { result } = renderHook(() =>
       useChatController({
         id: ids("user-1", "assistant-1", "new-greeting"),
         repository,
         streamChat: stream,
-        onBackgroundRunFinished,
+        onRunEvent,
       }),
     );
     await waitFor(() => expect(result.current.phase).toBe("idle"));
 
-    let sendPromise = Promise.resolve();
+    let sendPromise: Promise<unknown> = Promise.resolve();
     act(() => {
       sendPromise = result.current.send("切走以后也要继续");
     });
@@ -567,12 +634,88 @@ describe("useChatController", () => {
     expect(stream.mock.calls.filter(([request]) => request.mode === undefined)).toHaveLength(1);
     expect(result.current.messages).toEqual([]);
     expect(result.current.runningConversations.size).toBe(0);
-    expect(onBackgroundRunFinished).toHaveBeenCalledWith(conversation.id, "complete");
+    expect(onRunEvent).toHaveBeenCalledExactlyOnceWith({ conversationId: conversation.id, kind: "complete", foreground: false });
     const writes = vi.mocked(repository.putMessage).mock.calls.map(([message]) => message);
     expect(writes.filter((message) => message.conversationId === nextConversation.id)).toHaveLength(0);
     expect(writes.at(-1)).toEqual(
       expect.objectContaining({ conversationId: conversation.id, id: "assistant-1", status: "complete", text: "后台完成" }),
     );
+  });
+
+  it("新对话还在创建时提交的内容发到新对话里，原会话不受影响", async () => {
+    const created = deferred<Conversation>();
+    const next = { ...conversation, id: "conversation-2", title: "新的对话 2" };
+    const repository = repositoryWith({ createConversation: vi.fn(() => created.promise) });
+    const stream = vi.fn<StreamChatFunction>(async (_request, options) => {
+      options.onDelta("好的");
+      return { truncated: false };
+    });
+    const { result } = renderHook(() => useChatController({ id: ids("user-1", "assistant-1"), repository, streamChat: stream }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    await act(async () => {
+      const creating = result.current.newConversation();
+      const again = result.current.newConversation();
+      const sending = result.current.send("给新对话的问题");
+      created.resolve(next);
+      await Promise.all([creating, again, sending]);
+    });
+
+    expect(repository.createConversation).toHaveBeenCalledOnce();
+    expect(result.current.activeConversation?.id).toBe(next.id);
+    expect(result.current.messages.map((message) => message.text)).toEqual(["给新对话的问题", "好的"]);
+    const writes = vi.mocked(repository.putMessage).mock.calls.map(([message]) => message.conversationId);
+    expect(new Set(writes)).toEqual(new Set([next.id]));
+  });
+
+  it("新对话没能建成时，等着发给它的内容不会落到原来的会话", async () => {
+    const created = deferred<Conversation>();
+    const repository = repositoryWith({ createConversation: vi.fn(() => created.promise) });
+    const stream = vi.fn<StreamChatFunction>();
+    const { result } = renderHook(() => useChatController({ id: ids("user-1", "assistant-1"), repository, streamChat: stream }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    await act(async () => {
+      const creating = result.current.newConversation();
+      const sending = result.current.send("给新对话的问题");
+      const supplementing = result.current.supplement("给新对话的补充");
+      created.reject(new Error("事务中止"));
+      await creating;
+      expect(await sending).toBe(false);
+      expect(await supplementing).toBe("unavailable");
+    });
+
+    expect(result.current).toMatchObject({ errorCode: "STORAGE_ERROR", phase: "error" });
+    expect(result.current.activeConversation?.id).toBe(conversation.id);
+    expect(result.current.messages.map((message) => message.text)).not.toContain("给新对话的问题");
+    expect(repository.putMessage).not.toHaveBeenCalled();
+    expect(stream).not.toHaveBeenCalled();
+  });
+
+  it("新对话还在创建时添加的图片随消息发出，原会话的图片不带过去", async () => {
+    const created = deferred<Conversation>();
+    const repository = repositoryWith({ createConversation: vi.fn(() => created.promise) });
+    const stream = vi.fn<StreamChatFunction>(async (_request, options) => {
+      options.onDelta("好的");
+      return { truncated: false };
+    });
+    const image: StoredImage = { id: "image-1", conversationId: conversation.id, blob: new Blob(["图"], { type: "image/jpeg" }), height: 1, mimeType: "image/jpeg", width: 1 };
+    const { result } = renderHook(() => useChatController({ id: ids("user-1", "assistant-1"), repository, streamChat: stream }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    act(() => result.current.setPendingImage({ ...image, id: "旧会话的图片" }));
+    await act(async () => {
+      const creating = result.current.newConversation();
+      result.current.setPendingImage(image);
+      const sending = result.current.send("看看这张图");
+      created.resolve({ ...conversation, id: "conversation-2" });
+      await creating;
+      expect(await sending).toBe(true);
+    });
+
+    expect(repository.putImage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "image-1", conversationId: "conversation-2" }));
+    expect(result.current.messages.map((message) => message.text)).toEqual(["看看这张图", "好的"]);
+    expect(result.current.pendingImage).toBeUndefined();
   });
 
   it("reattaches live progress when switching back to a running conversation", async () => {
@@ -1229,7 +1372,7 @@ describe("useChatController", () => {
     );
     await waitFor(() => expect(result.current.phase).toBe("idle"));
 
-    let sendPromise: Promise<void> = Promise.resolve();
+    let sendPromise: Promise<unknown> = Promise.resolve();
     act(() => {
       sendPromise = result.current.send("流式测试");
     });
@@ -1492,7 +1635,7 @@ describe("useChatController", () => {
     );
     await waitFor(() => expect(result.current.phase).toBe("idle"));
 
-    let sendPromise: Promise<void> = Promise.resolve();
+    let sendPromise: Promise<unknown> = Promise.resolve();
     act(() => {
       sendPromise = result.current.send("新发送的消息");
     });

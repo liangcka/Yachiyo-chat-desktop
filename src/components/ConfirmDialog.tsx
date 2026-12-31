@@ -10,6 +10,8 @@ export interface ConfirmDialogProps {
   cancelLabel: string;
   /** 破坏性操作：确认按钮用警示色，默认焦点落在取消上，误按回车不会直接执行 */
   danger?: boolean;
+  /** 取消与确认之外的第三种选择，例如“不保存” */
+  alternative?: { label: string; onSelect: () => void };
   onConfirm: () => void;
   onCancel: () => void;
 }
@@ -25,6 +27,7 @@ export function ConfirmDialog({
   confirmLabel,
   cancelLabel,
   danger = false,
+  alternative,
   onConfirm,
   onCancel,
 }: ConfirmDialogProps) {
@@ -34,7 +37,13 @@ export function ConfirmDialog({
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   useEffect(() => {
-    if (open) (danger ? cancelRef : confirmRef).current?.focus();
+    if (!open) return;
+    const previous = document.activeElement;
+    (danger ? cancelRef : confirmRef).current?.focus();
+    return () => {
+      // 弹窗消失后焦点落在页面上才交还，操作本身已经移动焦点时不抢
+      if (document.activeElement === document.body && previous instanceof HTMLElement) previous.focus();
+    };
   }, [danger, open]);
 
   useEffect(() => {
@@ -79,6 +88,11 @@ export function ConfirmDialog({
           <button ref={cancelRef} type="button" className="confirm-dialog__button" onClick={onCancel}>
             {cancelLabel}
           </button>
+          {alternative !== undefined ? (
+            <button type="button" className="confirm-dialog__button" onClick={alternative.onSelect}>
+              {alternative.label}
+            </button>
+          ) : null}
           <button
             ref={confirmRef}
             type="button"

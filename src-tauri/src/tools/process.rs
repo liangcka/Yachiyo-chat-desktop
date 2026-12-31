@@ -10,7 +10,7 @@ use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 pub const DEFAULT_TIMEOUT_SECS: u64 = 120;
@@ -167,10 +167,28 @@ impl ProcessTable {
         }
     }
 
-    fn register(&self, info: ProcessInfo, stop: Arc<AtomicBool>) {
+    /// 启动命令之前还有准备工作时先登记，这段时间里的停止请求才不会落空；
+    /// 把同一个标志交给随后的命令，两者之间没有空档
+    pub fn prepare(&self, call_id: &str, command: &str, cwd: &Path) -> Preparation<'_> {
+        let (execution_id, stop) = self.register(Some(call_id), command, cwd);
+        Preparation { stop, _registration: Registration { table: Some(self), execution_id } }
+    }
+
+    fn register(&self, call_id: Option<&str>, command: &str, cwd: &Path) -> (String, Arc<AtomicBool>) {
+        let info = ProcessInfo {
+            execution_id: next_execution_id(),
+            call_id: call_id.map(str::to_string),
+            command: command.to_string(),
+            cwd: crate::tools::display_path(cwd),
+            pid: None,
+            started_at: now_ms(),
+        };
+        let execution_id = info.execution_id.clone();
+        let stop = Arc::new(AtomicBool::new(false));
         if let Ok(mut entries) = self.entries.lock() {
-            entries.insert(info.execution_id.clone(), ProcessEntry { info, stop });
+            entries.insert(execution_id.clone(), ProcessEntry { info, stop: Arc::clone(&stop) });
         }
+        (execution_id, stop)
     }
 
     fn set_pid(&self, execution_id: &str, pid: Option<u32>) {
@@ -201,6 +219,25 @@ impl Drop for Registration<'_> {
     }
 }
 
+/// 已登记、尚未启动命令的调用，见 ProcessTable::prepare
+pub struct Preparation<'a> {
+    stop: Arc<AtomicBool>,
+    _registration: Registration<'a>,
+}
+
+impl Preparation<'_> {
+    pub fn flag(&self) -> &AtomicBool {
+        &self.stop
+    }
+
+    /// 等到收到停止请求
+    pub async fn stopped(&self) {
+        while !self.stop.load(Ordering::SeqCst) {
+            tokio::time::sleep(LIVE_FLUSH_INTERVAL).await;
+        }
+    }
+}
+
 pub type OutputObserver<'a> = &'a (dyn Fn(OutputStream, &str) + Send + Sync);
 
 /// 命令执行的外部控制：运行级取消标志、进程表与增量输出回调均可缺省（界面终端只需结果）
@@ -212,6 +249,10 @@ pub struct CommandControl<'a> {
     pub observer: Option<OutputObserver<'a>>,
     /// 超出内存上限的完整日志写到该工作区的 `.yachiyo/spill/` 下
     pub log_root: Option<&'a Path>,
+    /// 写入标准输入的内容；缺省时标准输入为空
+    pub input: Option<&'a [u8]>,
+    /// 正常退出后保留它留下的后台进程（如签名用的 gpg-agent）；超时与取消仍终止整棵进程树
+    pub keep_background: bool,
 }
 
 fn next_execution_id() -> String {
@@ -773,6 +814,14 @@ impl ProcessTree {
         }
     }
 
+    /// 不再随句柄关闭而终止：Unix 的进程组本来就不会，Windows 需要去掉作业的限制
+    fn release(&self) {
+        #[cfg(target_os = "windows")]
+        if let Some(job) = &self.job {
+            job.release();
+        }
+    }
+
     fn terminate(&self) {
         #[cfg(unix)]
         if let Some(pid) = self.pid {
@@ -813,7 +862,7 @@ impl ProcessTree {
 }
 
 #[cfg(target_os = "windows")]
-mod windows_job {
+pub(crate) mod windows_job {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
@@ -830,27 +879,27 @@ mod windows_job {
 
     impl Job {
         pub fn assign(child: &tokio::process::Child) -> Option<Self> {
-            let process = child.raw_handle()? as HANDLE;
+            Self::assign_handle(child.raw_handle()? as HANDLE)
+        }
+
+        pub(crate) fn assign_handle(process: HANDLE) -> Option<Self> {
             // SAFETY: 参数均为有效指针或空指针，失败时返回空句柄
             unsafe {
                 let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
                 if job.is_null() {
                     return None;
                 }
-                let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-                limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-                let configured = SetInformationJobObject(
-                    job,
-                    JobObjectExtendedLimitInformation,
-                    &limits as *const _ as *const core::ffi::c_void,
-                    std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-                ) != 0;
-                if !configured || AssignProcessToJobObject(job, process) == 0 {
+                if !set_limits(job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) || AssignProcessToJobObject(job, process) == 0 {
                     CloseHandle(job);
                     return None;
                 }
                 Some(Self(job))
             }
+        }
+
+        /// 去掉“关闭即终止”限制，作业内仍在运行的进程不受句柄关闭影响
+        pub fn release(&self) {
+            set_limits(self.0, 0);
         }
 
         pub fn terminate(&self) {
@@ -873,6 +922,20 @@ mod windows_job {
                 )
             } != 0;
             if ok { info.ActiveProcesses } else { 0 }
+        }
+    }
+
+    fn set_limits(job: HANDLE, flags: u32) -> bool {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = flags;
+        // SAFETY: 句柄由调用方保证有效，缓冲区大小与结构体一致
+        unsafe {
+            SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                &limits as *const _ as *const core::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            ) != 0
         }
     }
 
@@ -902,27 +965,21 @@ pub async fn execute_command(command: &str, cwd: &Path, timeout: Duration, contr
             format!("命令 '{}' 包含潜在的破坏性操作，已被安全策略拦截，未执行。", command),
         );
     }
+    supervise(shell_command(command), command, cwd, timeout, control).await
+}
 
-    let execution_id = next_execution_id();
-    let stop_requested = Arc::new(AtomicBool::new(false));
-    if let Some(table) = control.processes {
-        table.register(
-            ProcessInfo {
-                execution_id: execution_id.clone(),
-                call_id: control.call_id.map(str::to_string),
-                command: command.to_string(),
-                cwd: crate::tools::display_path(cwd),
-                pid: None,
-                started_at: now_ms(),
-            },
-            Arc::clone(&stop_requested),
-        );
-    }
+/// 启动一个已准备好的进程并监督到结束。调用方负责让它自成进程组（Unix）、不弹出控制台窗口（Windows）；
+/// command 只用于记录与展示
+pub(crate) async fn supervise(mut cmd: Command, command: &str, cwd: &Path, timeout: Duration, control: CommandControl<'_>) -> CommandOutcome {
+    let (execution_id, stop_requested) = match control.processes {
+        Some(table) => table.register(control.call_id, command, cwd),
+        None => (next_execution_id(), Arc::new(AtomicBool::new(false))),
+    };
     let _registration = Registration { table: control.processes, execution_id: execution_id.clone() };
 
     let started = Instant::now();
-    let mut cmd = shell_command(command);
-    cmd.current_dir(cwd).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    let stdin = if control.input.is_some() { Stdio::piped() } else { Stdio::null() };
+    cmd.current_dir(cwd).stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
     let mut child = match cmd.spawn() {
         Ok(child) => child,
         Err(error) => {
@@ -934,6 +991,13 @@ pub async fn execute_command(command: &str, cwd: &Path, timeout: Duration, contr
     let tree = ProcessTree::attach(&child);
     if let Some(table) = control.processes {
         table.set_pid(&execution_id, tree.pid);
+    }
+    if let (Some(input), Some(mut stdin)) = (control.input, child.stdin.take()) {
+        let input = input.to_vec();
+        // 进程可能不读完就退出，写入失败以它的退出码为准
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(OutputStream, Vec<u8>)>();
@@ -998,6 +1062,8 @@ pub async fn execute_command(command: &str, cwd: &Path, timeout: Duration, contr
             }
         }
         exit_confirmed = status.is_some() && wait_tree_gone(&tree).await;
+    } else if control.keep_background {
+        tree.release();
     } else if tree.has_live_members() {
         // 主进程已退出但仍有后台进程：它们属于这次命令，随命令结束一并终止
         orphans_terminated = true;

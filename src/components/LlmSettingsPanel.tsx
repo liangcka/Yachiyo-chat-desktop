@@ -30,6 +30,7 @@ import {
 import type { Locale } from "../domain/chat";
 import { useLocale } from "../i18n/locale-context";
 import type { UiCopy } from "../i18n/messages";
+import { isDesktopApp } from "../services/app-platform";
 import { CustomModelForm } from "./settings/CustomModelForm";
 
 export interface LlmProviderEntry {
@@ -387,9 +388,9 @@ export function LlmSettingsPanel({
   }));
 
   const currentMeta = getProviderMeta(selectedProvider);
-  // Base URL 允许留空（走厂商原生端点），填写时必须是合法 https 地址
+  // Base URL 允许留空（走厂商原生端点），填写时必须是合法地址
   const trimmedBaseUrl = customBaseUrl.trim();
-  const isBaseUrlValid = trimmedBaseUrl.length === 0 || isValidBaseUrl(trimmedBaseUrl);
+  const isBaseUrlValid = trimmedBaseUrl.length === 0 || isValidBaseUrl(trimmedBaseUrl, isDesktopApp());
   // 弹窗编辑已有配置时沿用它的 Key；隐藏的兼容表单按厂商取第一条配置
   const storedEntry =
     modalMode === "config"

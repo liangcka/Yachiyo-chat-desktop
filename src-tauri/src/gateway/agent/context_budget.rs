@@ -147,21 +147,30 @@ fn call_target(call: &ToolInvocation) -> Option<String> {
 }
 
 /// 本次运行的进展：工具结果在执行时登记，较早的轮次被折叠时据此写出摘要
+/// 一次工具调用的结局。用户拒绝的调用没有执行，既不是失败，也没有改动文件
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallOutcome {
+    Succeeded,
+    Failed,
+    Declined,
+}
+
 #[derive(Debug, Default)]
 pub struct RunProgress {
-    outcomes: HashMap<String, (bool, String)>,
+    outcomes: HashMap<String, (CallOutcome, String)>,
     constraints: Vec<String>,
     actions: Vec<String>,
     files: BTreeSet<String>,
     failures: Vec<String>,
+    declined: Vec<String>,
     notes: Vec<String>,
     folded_turns: usize,
 }
 
 impl RunProgress {
-    /// 登记工具结果（是否失败与输出首行），供折叠时引用
-    pub fn record_result(&mut self, call_id: &str, is_error: bool, output: &str) {
-        self.outcomes.insert(call_id.to_string(), (is_error, first_line(output, 200)));
+    /// 登记工具结果（结局与输出首行），供折叠时引用
+    pub fn record_result(&mut self, call_id: &str, outcome: CallOutcome, output: &str) {
+        self.outcomes.insert(call_id.to_string(), (outcome, first_line(output, 200)));
     }
 
     /// 运行中送达的补充要求属于约束，折叠后仍须保留
@@ -181,11 +190,18 @@ impl RunProgress {
             }
             for call in tool_calls {
                 let target = call_target(call);
-                let (failed, detail) = self.outcomes.get(&call.id).cloned().unwrap_or((false, String::new()));
+                let (outcome, detail) = self.outcomes.get(&call.id).cloned().unwrap_or((CallOutcome::Succeeded, String::new()));
                 let label = match &target {
                     Some(target) => format!("{} {}", call.name, target),
                     None => call.name.clone(),
                 };
+                if outcome == CallOutcome::Declined {
+                    if self.declined.len() < MAX_FAILURES {
+                        self.declined.push(label);
+                    }
+                    continue;
+                }
+                let failed = outcome == CallOutcome::Failed;
                 if self.actions.len() < MAX_ACTIONS {
                     self.actions.push(format!("{label}：{}", if failed { "失败" } else { "完成" }));
                 }
@@ -216,6 +232,9 @@ impl RunProgress {
         }
         if !self.failures.is_empty() {
             sections.push(format!("出现过的失败：\n{}", self.failures.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n")));
+        }
+        if !self.declined.is_empty() {
+            sections.push(format!("用户拒绝、没有执行的操作（不要原样重试）：\n{}", self.declined.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n")));
         }
         if !self.actions.is_empty() {
             sections.push(format!("已执行的操作（按顺序）：\n{}", self.actions.iter().map(|item| format!("- {item}")).collect::<Vec<_>>().join("\n")));

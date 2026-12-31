@@ -72,13 +72,13 @@ pub fn validated_custom_model(request: &ClientChatRequest) -> Result<Option<&Cus
 /// 标题与摘要取两者较小值，避免小预算请求被放大
 pub fn max_tokens(format: ApiFormat, mode: Option<RequestMode>, agent: bool, options: &CustomModelOptions) -> Option<u32> {
     let anthropic = format == ApiFormat::AnthropicMessages;
-    let auxiliary = !agent && matches!(mode, Some(RequestMode::Title | RequestMode::Summary));
+    let auxiliary = !agent && mode.is_some_and(RequestMode::is_auxiliary);
     let fallback = if agent {
         anthropic.then_some(CUSTOM_ANTHROPIC_AGENT_MAX_TOKENS)
     } else {
         match mode {
             Some(RequestMode::Title) => Some(if anthropic { 1024 } else { 512 }),
-            Some(RequestMode::Summary) => Some(4096),
+            Some(RequestMode::Summary | RequestMode::Commit) => Some(4096),
             _ => anthropic.then_some(16_000),
         }
     };
@@ -111,7 +111,7 @@ fn remove_field(body: &mut Value, field: &str) {
 /// 在已构造好的请求体上套用自定义模型设置。显式思考开关覆盖厂商规则：关闭时去掉与之互斥的强度字段，
 /// 开启只作用于聊天与 Agent，标题与摘要保持厂商规则以免耗尽小预算
 pub fn apply_options(body: &mut Value, protocol: WireProtocol, options: &CustomModelOptions, mode: Option<RequestMode>, agent: bool) {
-    let auxiliary = !agent && matches!(mode, Some(RequestMode::Title | RequestMode::Summary));
+    let auxiliary = !agent && mode.is_some_and(RequestMode::is_auxiliary);
     let budget = max_tokens(options.api_format, mode, agent, options);
     let force_on = options.thinking == Some(ThinkingMode::On) && !auxiliary;
     let force_off = options.thinking == Some(ThinkingMode::Off);

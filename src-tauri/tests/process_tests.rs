@@ -1,5 +1,6 @@
 //! 受管命令执行的真实进程测试：退出码、超时、取消、单独停止、残留后台进程、增量输出与大日志
-#![cfg(unix)]
+
+mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,43 +9,25 @@ use yachiyo_desktop_lib::tools::process::{
     execute_command, format_for_model, CommandControl, CommandEndReason, OutputStream, ProcessTable,
 };
 use yachiyo_desktop_lib::tools::shell::run_command;
-
-fn process_alive(pid: i32) -> bool {
-    // 僵尸进程已退出，只是尚未被回收，不算存活
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')).unwrap_or(false),
-        Err(_) => false,
-    }
-}
-
-fn read_pid(path: &std::path::Path) -> i32 {
-    for _ in 0..50 {
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Ok(pid) = text.trim().parse() {
-                return pid;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    panic!("后台进程未写出 pid");
-}
+use support::{process_alive, read_pid, shell, spawn_child, wait_child};
 
 #[tokio::test]
 async fn non_zero_exit_is_a_failure_for_both_model_and_caller() {
     let dir = tempfile::tempdir().unwrap();
-    let outcome = execute_command("echo 测试失败 >&2; exit 3", dir.path(), Duration::from_secs(10), CommandControl::default()).await;
+    let command = shell("echo 测试失败 >&2; exit 3", "[Console]::Error.WriteLine('测试失败'); exit 3");
+    let outcome = execute_command(&command, dir.path(), Duration::from_secs(20), CommandControl::default()).await;
     assert_eq!(outcome.end_reason, CommandEndReason::Exited);
     assert_eq!(outcome.exit_code, Some(3));
     assert!(!outcome.succeeded());
     assert!(outcome.exit_confirmed);
     assert!(outcome.output.contains("测试失败"));
     let text = format_for_model(&outcome, None);
-    assert!(text.starts_with("[命令] echo 测试失败 >&2; exit 3\n"));
+    assert!(text.starts_with(&format!("[命令] {command}\n")));
     assert!(text.contains("[结果] 失败：退出码 3"));
 
-    let error = run_command("exit 2", dir.path(), Some(5)).await.expect_err("非零退出必须返回失败");
+    let error = run_command("exit 2", dir.path(), Some(20)).await.expect_err("非零退出必须返回失败");
     assert!(error.contains("失败：退出码 2"));
-    let ok = run_command("echo 完成", dir.path(), Some(5)).await.expect("零退出成功");
+    let ok = run_command("echo 完成", dir.path(), Some(20)).await.expect("零退出成功");
     assert!(ok.contains("[结果] 成功：退出码 0"));
 }
 
@@ -53,19 +36,15 @@ async fn timeout_terminates_the_whole_process_tree() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("child.pid");
     let started = Instant::now();
-    let outcome = execute_command(
-        &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
-        dir.path(),
-        Duration::from_secs(1),
-        CommandControl::default(),
-    )
-    .await;
+    // 留出 PowerShell 启动并拉起子进程的时间
+    let limit = Duration::from_secs(if cfg!(windows) { 8 } else { 1 });
+    let outcome = execute_command(&spawn_child(&pid_file, &wait_child()), dir.path(), limit, CommandControl::default()).await;
     assert_eq!(outcome.end_reason, CommandEndReason::TimedOut);
     assert!(outcome.exit_confirmed, "超时后必须确认整棵进程树退出");
-    assert!(started.elapsed() < Duration::from_secs(10));
-    let child = read_pid(&pid_file);
+    assert!(started.elapsed() < limit + Duration::from_secs(9));
+    let child = read_pid(&pid_file).await;
     assert!(!process_alive(child), "后台子进程 {child} 仍在运行");
-    assert!(format_for_model(&outcome, Some(Duration::from_secs(1))).contains("超时：超过 1 秒未结束"));
+    assert!(format_for_model(&outcome, Some(limit)).contains(&format!("超时：超过 {} 秒未结束", limit.as_secs())));
 }
 
 #[tokio::test]
@@ -73,14 +52,14 @@ async fn run_cancellation_stops_the_command_and_confirms_exit() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("child.pid");
     let cancelled = Arc::new(AtomicBool::new(false));
-    let flag = Arc::clone(&cancelled);
+    let (flag, child_started) = (Arc::clone(&cancelled), pid_file.clone());
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(400)).await;
+        read_pid(&child_started).await;
         flag.store(true, Ordering::SeqCst);
     });
     let started = Instant::now();
     let outcome = execute_command(
-        &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+        &spawn_child(&pid_file, &wait_child()),
         dir.path(),
         Duration::from_secs(60),
         CommandControl { cancelled: Some(&cancelled), ..Default::default() },
@@ -89,8 +68,8 @@ async fn run_cancellation_stops_the_command_and_confirms_exit() {
     assert_eq!(outcome.end_reason, CommandEndReason::Cancelled);
     assert!(outcome.exit_confirmed);
     assert!(!outcome.succeeded());
-    assert!(started.elapsed() < Duration::from_secs(10));
-    assert!(!process_alive(read_pid(&pid_file)));
+    assert!(started.elapsed() < Duration::from_secs(20));
+    assert!(!process_alive(read_pid(&pid_file).await));
 }
 
 #[tokio::test]
@@ -129,7 +108,7 @@ async fn background_processes_left_after_exit_are_terminated() {
     let pid_file = dir.path().join("server.pid");
     let started = Instant::now();
     let outcome = execute_command(
-        &format!("sleep 30 & echo $! > '{}'; echo 已启动", pid_file.display()),
+        &spawn_child(&pid_file, "echo 已启动"),
         dir.path(),
         Duration::from_secs(60),
         CommandControl::default(),
@@ -139,8 +118,8 @@ async fn background_processes_left_after_exit_are_terminated() {
     assert_eq!(outcome.exit_code, Some(0));
     assert!(outcome.orphans_terminated);
     assert!(outcome.exit_confirmed);
-    assert!(started.elapsed() < Duration::from_secs(10), "不能等后台进程跑满 30 秒");
-    assert!(!process_alive(read_pid(&pid_file)));
+    assert!(started.elapsed() < Duration::from_secs(20), "不能等后台进程跑满 30 秒");
+    assert!(!process_alive(read_pid(&pid_file).await));
     assert!(format_for_model(&outcome, None).contains("已随命令一并终止"));
 }
 
@@ -151,9 +130,12 @@ async fn output_is_streamed_while_the_command_runs() {
     let sink = Arc::clone(&chunks);
     let observer = move |stream: OutputStream, text: &str| sink.lock().unwrap().push((Instant::now(), stream, text.to_string()));
     let outcome = execute_command(
-        "echo 第一行; sleep 0.6; echo 错误 >&2; sleep 0.6; echo 最后一行",
+        &shell(
+            "echo 第一行; sleep 0.6; echo 错误 >&2; sleep 0.6; echo 最后一行",
+            "echo 第一行; Start-Sleep -Milliseconds 600; [Console]::Error.WriteLine('错误'); Start-Sleep -Milliseconds 600; echo 最后一行",
+        ),
         dir.path(),
-        Duration::from_secs(10),
+        Duration::from_secs(20),
         CommandControl { observer: Some(&observer), ..Default::default() },
     )
     .await;
@@ -169,9 +151,13 @@ async fn output_is_streamed_while_the_command_runs() {
 async fn huge_output_keeps_head_and_tail_and_writes_the_full_log() {
     let dir = tempfile::tempdir().unwrap();
     let outcome = execute_command(
-        "i=0; while [ $i -lt 30000 ]; do echo \"line $i 输出内容填充填充填充填充填充填充填充\"; i=$((i+1)); done",
+        &shell(
+            "i=0; while [ $i -lt 30000 ]; do echo \"line $i 输出内容填充填充填充填充填充填充填充\"; i=$((i+1)); done",
+            "0..29999 | ForEach-Object { \"line $_ 输出内容填充填充填充填充填充填充填充\" }",
+        ),
         dir.path(),
-        Duration::from_secs(60),
+        // 只核对内容：机器繁忙时 PowerShell 输出这么多行会超过一分钟
+        Duration::from_secs(240),
         CommandControl { log_root: Some(dir.path()), ..Default::default() },
     )
     .await;

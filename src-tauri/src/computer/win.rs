@@ -45,7 +45,7 @@ use windows_sys::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, CF_LOCALE, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentProcessId, OpenProcess, OpenProcessToken,
+    AttachThreadInput, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows_sys::Win32::UI::HiDpi::{
@@ -64,11 +64,11 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateCursor, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
+    BringWindowToTop, CreateCursor, EnumWindows, GetAncestor, GetClassNameW, GetCursorPos, GetForegroundWindow,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
     IsIconic, IsWindow, IsWindowVisible, PostMessageW, SetCursorPos, SetForegroundWindow,
-    SetSystemCursor, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, WindowFromPoint, GA_ROOT, GWL_EXSTYLE, HWND_TOPMOST,
+    SetSystemCursor, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindowAsync,
+    SystemParametersInfoW, WindowFromPoint, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, HWND_TOPMOST,
     MONITORINFOF_PRIMARY, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NO, OCR_NORMAL,
     OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
     SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -263,10 +263,12 @@ pub fn position_hud_window(
     }
 }
 
-pub fn perform(action: Action) -> Result<String, String> {
+pub fn perform(action: Action, cancelled: Option<&std::sync::atomic::AtomicBool>) -> Result<String, String> {
     ensure_per_monitor_dpi_aware();
     match action {
-        Action::App { name, mode } => app(&name, mode),
+        Action::App { name, mode } => app(&name, mode, &|| {
+            cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed))
+        }),
         Action::Click { target, button, clicks } => click(target, button, clicks),
         Action::Move { target } => move_cursor(target),
         Action::Scroll { target, direction, amount } => scroll(target, direction, amount),
@@ -1314,37 +1316,143 @@ fn shortcut(label: &str, keys: &[Key]) -> Result<String, String> {
     ))
 }
 
-fn focus_window(info: &WindowInfo) -> Result<(), String> {
-    unsafe {
-        if IsIconic(info.hwnd) != 0 {
-            ShowWindow(info.hwnd, SW_RESTORE);
-        }
-        if SetForegroundWindow(info.hwnd) == 0 {
-            // 前台锁会拒绝后台进程抢焦点；一次 Alt 按键可解除锁定后重试
-            let alt = Key { vk: 0x12, extended: false };
-            let _ = send(&[key_input(alt, false), key_input(alt, true)]);
-            SetForegroundWindow(info.hwnd);
-        }
-        if GetForegroundWindow() != info.hwnd {
-            return Err(format!(
-                "系统拒绝把「{}」切换到前台，请让彩叶手动点一下该窗口",
-                info.title
-            ));
-        }
-    }
-    Ok(())
+fn accepts_foreground(target: isize, current: isize, target_root: isize, current_root: isize) -> bool {
+    target != 0 && current != 0 && (target == current || (target_root != 0 && target_root == current_root))
 }
 
-fn app(name: &str, mode: AppMode) -> Result<String, String> {
+#[test]
+fn reliability_owned_dialog_is_acceptable() {
+    assert!(accepts_foreground(1, 1, 0, 0));
+    assert!(accepts_foreground(1, 2, 1, 1));
+    assert!(accepts_foreground(2, 3, 1, 1));
+    assert!(!accepts_foreground(1, 2, 1, 2));
+    assert!(!accepts_foreground(1, 2, 0, 0));
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum FocusStep { Direct, Alt, Attach, Wait, Stop }
+
+fn focus_step(elapsed_ms: u128, tries: usize, cancelled: bool) -> FocusStep {
+    match (elapsed_ms, tries) {
+        _ if cancelled || elapsed_ms >= 1000 => FocusStep::Stop,
+        (_, 0) => FocusStep::Direct,
+        (300.., 1) => FocusStep::Alt,
+        (650.., 2) => FocusStep::Attach,
+        _ => FocusStep::Wait,
+    }
+}
+
+#[test]
+fn reliability_focus_escalates_only_after_waiting() {
+    use FocusStep::*;
+    assert_eq!(focus_step(0, 0, false), Direct);
+    assert_eq!(focus_step(200, 1, false), Wait);
+    assert_eq!(focus_step(330, 1, false), Alt);
+    assert_eq!(focus_step(700, 2, false), Attach);
+    assert_eq!(focus_step(700, 2, true), Stop);
+    assert_eq!(focus_step(999, 3, false), Wait);
+    assert_eq!(focus_step(1000, 3, false), Stop);
+}
+
+struct InputAttachment(u32, u32);
+
+impl Drop for InputAttachment {
+    fn drop(&mut self) {
+        unsafe { AttachThreadInput(self.0, self.1, 0) };
+    }
+}
+
+fn foreground_label(hwnd: HWND) -> String {
+    let title = window_title(hwnd);
+    if hwnd.is_null() {
+        "暂无前台窗口".into()
+    } else if title.is_empty() {
+        format!("无标题窗口（{}，PID {}）", window_class(hwnd), window_pid(hwnd))
+    } else {
+        title
+    }
+}
+
+/// 窗口切换应当立刻放弃的原因。急停和取消会终止整个运行，人工接管只是暂停，恢复后还要继续。
+fn focus_abort(cancelled: &dyn Fn() -> bool) -> Option<String> {
+    if cancelled() || emergency_stop_requested() {
+        return Some(format!("{EMERGENCY_ABORTED_PREFIX}窗口切换已停止"));
+    }
+    super::global_control_gate()
+        .snapshot()
+        .paused
+        .then(|| "切换窗口期间检测到人工接管或暂停，请等待恢复后重新观察屏幕".to_string())
+}
+
+fn focus_window(info: &WindowInfo, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
+    let stopped = || focus_abort(cancelled).is_some();
+    let start = Instant::now();
+    let mut tries = 0;
+    loop {
+        let current = unsafe { GetForegroundWindow() };
+        let root = |hwnd| unsafe { GetAncestor(hwnd, GA_ROOTOWNER) as isize };
+        if accepts_foreground(info.hwnd as isize, current as isize, root(info.hwnd), root(current)) {
+            return Ok(format!("已切换到「{}」（{}），当前前台：「{}」", info.title, info.exe, foreground_label(current)));
+        }
+        let step = focus_step(start.elapsed().as_millis(), tries, stopped());
+        if step == FocusStep::Stop {
+            if let Some(reason) = focus_abort(cancelled) {
+                return Err(reason);
+            }
+            return Err(format!(
+                "未能切换到「{}」，当前前台：「{}」。请用 snapshot 核对窗口标题，用 look 检查遮挡或弹窗，再按完整标题切换。",
+                info.title, foreground_label(current)
+            ));
+        }
+        if step == FocusStep::Wait {
+            std::thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        if window_pid(info.hwnd) != info.pid {
+            return Err(format!("目标窗口已变化，当前前台：「{}」，请用 snapshot 重新定位", foreground_label(current)));
+        }
+        ensure_target_not_uipi_blocked(info.hwnd)
+            .map_err(|err| format!("{err}。当前前台：「{}」，请改用未提权窗口。", foreground_label(current)))?;
+        if stopped() { continue; }
+        tries += 1;
+        unsafe {
+            // 只还原已最小化的窗口。临时共享输入队列仅覆盖最后一次激活，不跨轮询等待。
+            let mut _attachment = None;
+            match step {
+                FocusStep::Direct if IsIconic(info.hwnd) != 0 => {
+                    ShowWindowAsync(info.hwnd, SW_RESTORE);
+                }
+                FocusStep::Alt => {
+                    let alt = Key { vk: 0x12, extended: false };
+                    let _ = send(&[key_input(alt, false), key_input(alt, true)]);
+                }
+                FocusStep::Attach => {
+                    let own = GetCurrentThreadId();
+                    let foreground = GetWindowThreadProcessId(current, null_mut());
+                    if foreground != 0 && own != foreground && AttachThreadInput(own, foreground, 1) != 0 {
+                        _attachment = Some(InputAttachment(own, foreground));
+                    }
+                    if !stopped() { BringWindowToTop(info.hwnd); }
+                }
+                _ => {}
+            }
+            if !stopped() { SetForegroundWindow(info.hwnd); }
+        }
+    }
+}
+
+fn app(name: &str, mode: AppMode, cancelled: &dyn Fn() -> bool) -> Result<String, String> {
     // 窗口切换/启动/关闭后立即使上一轮截屏 element_id 快照失效，避免跨窗口误点
     vision::invalidate_capture();
     match mode {
         AppMode::Launch => {
             if let Some(info) = find_window(name) {
-                focus_window(&info)?;
-                return Ok(format!("「{}」已在运行，已切换到前台", info.title));
+                return focus_window(&info, cancelled);
             }
             let before: HashSet<isize> = list_windows().iter().map(|w| w.hwnd as isize).collect();
+            if let Some(reason) = focus_abort(cancelled) {
+                return Err(reason);
+            }
             let file = wide(name);
             let verb = wide("open");
             let result = unsafe {
@@ -1358,16 +1466,12 @@ fn app(name: &str, mode: AppMode) -> Result<String, String> {
                 ));
             }
             match wait_for_new_window(&before) {
-                Some(info) => {
-                    let _ = focus_window(&info);
-                    Ok(format!(
-                        "已启动「{}」，窗口「{}」（{}）已出现，当前前台：「{}」",
-                        name,
-                        info.title,
-                        info.exe,
-                        window_title(unsafe { GetForegroundWindow() })
-                    ))
-                }
+                Some(info) => match focus_window(&info, cancelled) {
+                    Ok(status) => Ok(format!("已启动「{name}」，{status}")),
+                    Err(err) if err.starts_with(EMERGENCY_ABORTED_PREFIX) => Err(err),
+                    // 程序已经启动，按失败返回会让模型再启动一次
+                    Err(err) => Ok(format!("已启动「{name}」，但窗口没有切换到前台。{err}")),
+                },
                 None => Ok(format!(
                     "已发出启动「{}」的请求，但 {} 秒内没有出现新窗口（可能启动较慢或只驻留在托盘），请用 snapshot 确认",
                     name,
@@ -1378,8 +1482,7 @@ fn app(name: &str, mode: AppMode) -> Result<String, String> {
         AppMode::Focus => {
             let info = find_window(name)
                 .ok_or_else(|| format!("未找到与「{}」匹配的窗口，请先用 snapshot 查看", name))?;
-            focus_window(&info)?;
-            Ok(format!("已切换到「{}」（{}）", info.title, info.exe))
+            focus_window(&info, cancelled)
         }
         AppMode::Close => {
             let info = find_window(name)

@@ -1102,6 +1102,11 @@ fn settle_after(action: &Action) -> Duration {
     })
 }
 
+tokio::task_local! {
+    // MCP 调用在取消后仍可能等待收尾，窗口切换只在所属运行存活时允许抢焦点。
+    pub(crate) static FOCUS_CANCELLED: Arc<AtomicBool>;
+}
+
 pub async fn execute(tool: &str, args: &serde_json::Value) -> Result<String, String> {
     if emergency_stop_requested() {
         return Err(format!("{EMERGENCY_ABORTED_PREFIX}控制会话已急停中止"));
@@ -1126,7 +1131,8 @@ pub async fn execute(tool: &str, args: &serde_json::Value) -> Result<String, Str
             return Ok(format!("已等待 {} 毫秒", duration.as_millis()));
         }
         let settle = settle_after(&action);
-        let output = tokio::task::spawn_blocking(move || win::perform(action))
+        let cancelled = FOCUS_CANCELLED.try_with(Arc::clone).ok();
+        let output = tokio::task::spawn_blocking(move || win::perform(action, cancelled.as_deref()))
             .await
             .map_err(|e| format!("桌面控制执行中断: {}", e))??;
         if !settle.is_zero() && !emergency_stop_requested() {

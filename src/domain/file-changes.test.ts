@@ -49,10 +49,10 @@ describe("reviewableRuns", () => {
       user("u1", "修复\n  登录"), reply("a1", "run-1", "D:/alpha"),
       user("u2", "闲聊"), reply("a2", "run-2", null),
       user("u3", "重试"), reply("a3", "run-1", "D:/alpha"),
-      user("u4", "更新文档"), reply("a4", "run-4", "D:/beta"),
+      user("u4", "更新文档"), { ...reply("a4", "run-4", "D:/beta"), status: "streaming" },
     ])).toEqual([
-      { runId: "run-4", workspace: "D:/beta", startedAt: 4, request: "更新文档" },
-      { runId: "run-1", workspace: "D:/alpha", startedAt: 1, request: "修复 登录" },
+      { runId: "run-4", workspace: "D:/beta", startedAt: 4, request: "更新文档", running: true },
+      { runId: "run-1", workspace: "D:/alpha", startedAt: 1, request: "修复 登录", running: false },
     ]);
   });
 });

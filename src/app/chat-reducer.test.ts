@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { ChatMessage, Conversation } from "../domain/chat";
+import type { ChatMessage, Conversation, StoredImage } from "../domain/chat";
 import { chatReducer, initialChatState, type ChatState } from "./chat-reducer";
 
 const conversation: Conversation = {
@@ -118,8 +118,7 @@ describe("chatReducer", () => {
     });
     const failed = chatReducer(withText, {
       type: "failed",
-      errorCode: "PROVIDER_ERROR",
-      errorDetail: "上游返回错误 400：Invalid reasoning_effort",
+      failure: { code: "PROVIDER_ERROR", detail: "上游返回错误 400：Invalid reasoning_effort", at: 4 },
       messageId: assistant.id,
     });
 
@@ -167,7 +166,7 @@ describe("chatReducer", () => {
       { type: "send-started", user, assistant },
     );
     const failed = chatReducer(streaming, {
-      errorCode: "NETWORK_ERROR",
+      failure: { code: "NETWORK_ERROR", at: 4 },
       messageId: assistant.id,
       type: "failed",
     });
@@ -449,6 +448,14 @@ describe("agent 工具事件动作", () => {
     expect(state.pendingPermission).toBeUndefined();
   });
 
+  it("send-started 只撤下随消息发出的图片，重新生成和之后才添加的图片留在输入框", () => {
+    const image: StoredImage = { id: "image-1", conversationId: conversation.id, blob: new Blob(), width: 1, height: 1, mimeType: "image/webp" };
+    const pending = chatReducer(baseState, { type: "pending-image-changed", image });
+    expect(chatReducer(pending, { type: "send-started", user: { ...user, imageId: "image-1" }, assistant }).pendingImage).toBeUndefined();
+    expect(chatReducer(pending, { type: "send-started", user: { ...user, imageId: "image-0" }, assistant }).pendingImage).toBe(image);
+    expect(chatReducer(pending, { type: "send-started", assistant }).pendingImage).toBe(image);
+  });
+
   it("send-started 清除 pendingPermission", () => {
     let state = chatReducer(baseState, {
       type: "permission-requested",
@@ -490,7 +497,7 @@ describe("agent 工具事件动作", () => {
     const failed = chatReducer(state, {
       type: "failed",
       messageId: "a1",
-      errorCode: "PROVIDER_ERROR",
+      failure: { code: "PROVIDER_ERROR", at: 4 },
       latencyMs: 80,
     });
     expect(failed.pendingPermission).toBeUndefined();

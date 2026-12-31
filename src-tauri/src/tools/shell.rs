@@ -23,7 +23,7 @@ pub fn is_dangerous_command(command: &str) -> bool {
 
     has_indirect_execution(&tokens, &normalized)
         || has_sensitive_path_access(&tokens, &normalized)
-        || has_destructive_delete(&tokens)
+        || has_destructive_delete(&tokens, command)
         || has_root_overwrite(&tokens)
         || has_host_level_destruction(&tokens)
 }
@@ -164,11 +164,30 @@ fn has_recursive_flag(tokens: &[&str]) -> bool {
 }
 
 /// 删除族：递归删除动词命中盘根或关键系统路径
-fn has_destructive_delete(tokens: &[&str]) -> bool {
+fn has_destructive_delete(tokens: &[&str], command: &str) -> bool {
     let has_delete_verb = tokens
         .iter()
         .any(|token| DELETE_VERBS.contains(&command_name(token)));
-    has_delete_verb && has_recursive_flag(tokens) && has_root_target(tokens)
+    if !has_delete_verb || !has_recursive_flag(tokens) || !has_root_target(tokens) {
+        return false;
+    }
+    // 动词、递归标志与路径仍按整段脚本关联，这样才能拦住经变量、管道或切换目录间接指向根目录的写法
+    let normalized = normalize_command(&mask_boolean_checks(command));
+    has_root_target(&normalized.split(' ').collect::<Vec<_>>())
+}
+
+/// 忽略 `$x.EndsWith('/')` 这类判断里的分隔符：它只产生真假值，不可能成为删除目标。
+/// `-replace`、`-join`、`Replace` 等会产出字符串，有可能拼出根路径，照旧按路径对待。
+fn mask_boolean_checks(command: &str) -> std::borrow::Cow<'_, str> {
+    static CHECKS: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(concat!(
+            r"(?i)(?:^|[;(\r\n{=!]|[\s(]-(?:and|or|not)\s)[\t ]*",
+            r"\$\w+(?:\.\w+)*\.(?:endswith|startswith|contains)",
+            r#"\(\s*(?:'[/\\]{1,2}'|"[/\\]{1,2}")\s*\)"#,
+        ))
+        .expect("布尔判断的正则是固定字面量")
+    });
+    CHECKS.replace_all(command, |captures: &regex::Captures<'_>| captures[0].replace(['/', '\\'], "_"))
 }
 
 fn is_root_target(token: &str) -> bool {
@@ -303,3 +322,57 @@ pub fn detect_and_append_host_environment_hints(command_str: &str, output: &mut 
     }
 }
 
+#[cfg(test)]
+mod delete_tests {
+    use super::*;
+
+    #[test]
+    fn reliability_string_separators_are_not_delete_targets() {
+        for script in [
+            "if ($x.EndsWith('/')) { Remove-Item $dest -Recurse -Force }",
+            "if (-not $item.FullName.StartsWith(\"/\")) { Remove-Item $dest -Recurse -Force }",
+            "if ($ok -and $x.EndsWith('/')) { Remove-Item $dest -Recurse -Force }",
+            r"$nested = $x.Contains('\'); Remove-Item $dest -Recurse -Force",
+            "Remove-Item $dest -Recurse -Force; if (!$x.EndsWith('/')) { exit 1 }",
+        ] {
+            assert!(!is_dangerous_command(script), "{script}");
+        }
+    }
+
+    #[test]
+    fn reliability_root_deletion_stays_blocked() {
+        for script in [
+            r"Remove-Item C:\ -Recurse -Force",
+            r"$p = 'C:\'; Remove-Item $p -Recurse -Force",
+            r"Get-ChildItem C:\ | Remove-Item -Recurse -Force",
+            r"cd C:\; Remove-Item * -Recurse -Force",
+            r"foreach ($d in 'C:\','D:\') { Remove-Item $d -Recurse -Force }",
+            r"$p = 'C:/'.TrimEnd('/') + '/'; Remove-Item $p -Recurse -Force",
+            r#"cmd /c "rd /s /q C:\""#,
+            "rm -rf /",
+            "$x.EndsWith('/'); rm -rf '/'",
+            "Remove-Item -Recurse $x.EndsWith('/')",
+            "& { $x -join '/' } | Remove-Item -Recurse",
+            "$x -split '/'; ri -Recurse '\\'",
+            "$p = '/'; $x.Replace('/', '-'); Remove-Item -Recurse $p",
+            "Remove-Item -Recurse ($x.Split((Get-Item '/')))",
+            "Remove-Item -Recurse -split '/'",
+            "Remove-Item -Recurse ($x -join '/')",
+            "Remove-Item -Recurse ($x -replace 'x','/')",
+            "$x.Split('/'); ri -Recurse /Windows",
+            "$p = $x -join '/'; Remove-Item $p -Recurse",
+            "$path = $x -join '/'; Remove-Item ${path} -Recurse",
+            "$x -replace 'x','/' | Remove-Item -Recurse",
+            "$x.Replace('x','/') | Remove-Item -Recurse",
+            "Remove-Item -Recurse ($x.Replace('x','/'))",
+            "$x.EndsWith('/'); format C:\\",
+            "iex 'Remove-Item $dest -Recurse'; $x.EndsWith('/')",
+            "function clear { Remove-Item $script:p -Recurse }; $p = $x -replace '-','/'; clear",
+            "function root {\n$x -replace '-','/'\n}\nRemove-Item (root) -Recurse",
+            "if ($x.EndsWith('/')) { Remove-Item '/' -Recurse }",
+            "$x.Replace('/', '-').EndsWith('/'); Remove-Item $dest -Recurse",
+        ] {
+            assert!(is_dangerous_command(script), "{script}");
+        }
+    }
+}

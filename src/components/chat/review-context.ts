@@ -4,10 +4,18 @@ import { createContext } from "react";
 export interface ReviewTarget {
   readonly runId: string;
   readonly workspace: string;
+  /** 打开后定位到这个文件 */
+  readonly path?: string;
 }
 
 /** 打开右侧审阅面板；给出运行时直接审阅该任务的改动，缺省时审阅当前会话最近一次改动文件的任务 */
 export const OpenReviewContext = createContext<((target?: ReviewTarget) => void) | undefined>(undefined);
+
+/** 在编辑器中打开项目内的文件并定位；缺省时文件路径按普通文字显示 */
+export const OpenFileContext = createContext<((target: { path: string; line?: number; column?: number }) => void) | undefined>(undefined);
+
+/** 打开模型配置页，检查当前服务和密钥。 */
+export const OpenModelSettingsContext = createContext<(() => void) | undefined>(undefined);
 
 /** 为当前未绑定项目的任务选择并绑定项目；缺省时只切换界面当前项目 */
 export const BindProjectContext = createContext<(() => void) | undefined>(undefined);

@@ -1,12 +1,14 @@
 import { ChevronLeft, ChevronRight, Copy, Pencil, RotateCcw, RotateCw } from "lucide-react";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ChatMessage, Locale } from "../domain/chat";
+import { stripCitationMarkers } from "../domain/markdown-code";
 import { splitMessageAttachments } from "../features/file-reference/attachments";
 import { copyFor } from "../i18n/messages";
 import { ImageLightbox } from "./chat/ImageLightbox";
 import { MarkdownContent } from "./chat/MarkdownContent";
 import { MessageAttachments } from "./chat/MessageAttachments";
 import { MessageContent } from "./chat/MessageContent";
+import { RunFailureNotice } from "./chat/RunFailureNotice";
 import { RunRecoveryNotice } from "./chat/RunRecoveryNotice";
 
 export interface MessageBubbleProps {
@@ -22,7 +24,6 @@ export interface MessageBubbleProps {
   versions?: number[];
   onVersionChange?: (messageId: string, version: number) => void;
   onToast?: (message: string) => void;
-  onImageLoad?: () => void;
   /** 仅最后一条回复传入：Agent 未正常收尾时提供“继续”入口 */
   onContinue?: () => void;
   isLastAssistant?: boolean;
@@ -39,11 +40,6 @@ function messageLabel(role: ChatMessage["role"], locale: Locale): string {
   return role === "assistant" ? "八千代的回复" : "我的消息";
 }
 
-/** 去除联网回复正文中的 [n] 引用标记（仅展示层，存储保留原文） */
-function stripCitationMarkers(text: string): string {
-  return text.replace(/\[(\d{1,2})\]/gu, "");
-}
-
 /** memo 化：流式期间只有最后一条消息变化，其余气泡跳过重渲（配合上游稳定回调引用） */
 export const MessageBubble = memo(function MessageBubble({
   imageUrl,
@@ -51,7 +47,6 @@ export const MessageBubble = memo(function MessageBubble({
   isLastAssistant,
   locale,
   message,
-  onImageLoad,
   onContinue,
   onRecall,
   onRegenerate,
@@ -289,7 +284,11 @@ export const MessageBubble = memo(function MessageBubble({
 
   const hasVersions = versions !== undefined && versions.length > 1;
   const isEmpty = !hasText && !hasImage && !hasToolSteps && !message.thought?.trim();
-  if (isEmpty && !isTyping && !hasVersions) {
+  const hasFailure = message.role === "assistant" && (message.status === "failed" || message.loopStopped === true);
+  const hasRecovery = message.recovery !== undefined || message.reconnecting === true;
+  const hasNotes = message.status === "complete" && Boolean(message.runNotes?.length);
+  const contextOverflow = hasNotes && message.runNotes?.some((note) => note.kind === "context_overflow");
+  if (isEmpty && !isTyping && !hasVersions && !hasFailure && !hasRecovery && !hasNotes) {
     return null;
   }
 
@@ -297,15 +296,13 @@ export const MessageBubble = memo(function MessageBubble({
   // Agent 未正常收尾时说明原因：中断/出错，或最后一步是工具调用、之后没有正文
   const endedOnTool = message.contentSegments?.at(-1)?.type === "tool";
   const runEndNote =
-    message.role !== "assistant" || isEmpty || message.loopStopped === true || message.truncated === true || message.recovery !== undefined
+    message.role !== "assistant" || isEmpty || hasFailure || contextOverflow || message.truncated === true || hasRecovery
       ? undefined
       : message.status === "stopped"
         ? copyFor(locale).runStopped
-        : message.status === "failed"
-          ? copyFor(locale).runFailed
-          : message.status === "complete" && hasToolSteps && endedOnTool
-            ? copyFor(locale).runNoFinalAnswer
-            : undefined;
+        : message.status === "complete" && hasToolSteps && endedOnTool
+          ? copyFor(locale).runNoFinalAnswer
+          : undefined;
   // 取消要等网关确认命令等操作收尾：收尾期间与无法确认的结果都如实说明，不伪装成已停止
   const copy = copyFor(locale);
   const cancelNote =
@@ -326,7 +323,9 @@ export const MessageBubble = memo(function MessageBubble({
   const hasMenuOptions = onRecall !== undefined;
   const showVersions = Boolean(hasVersions && !isGenerating && !isStreamingMessage);
   const showCopy = Boolean(hasText && !isStreamingMessage);
-  const showRegenerate = Boolean(onRegenerate !== undefined && !isStreamingMessage);
+  const showRegenerate = Boolean(onRegenerate !== undefined && !isStreamingMessage && !hasFailure && !hasRecovery && !contextOverflow);
+  const latest = (isLastAssistant ?? (onContinue !== undefined)) && !isGenerating;
+  const retry = onRegenerate && (() => onRegenerate(message.id));
 
   return (
     // eslint-disable-next-line jsx-a11y/click-events-have-key-events, jsx-a11y/no-noninteractive-element-interactions
@@ -358,7 +357,7 @@ export const MessageBubble = memo(function MessageBubble({
               if (!ignoreNextClickRef.current) setPreviewOpen(true);
             }}
           >
-            <img alt="" className="message-bubble__image" onLoad={onImageLoad} src={imageUrl} />
+            <img alt="" className="message-bubble__image" src={imageUrl} />
           </button>
         ) : (
           <div aria-hidden="true" className="message-bubble__image message-bubble__image--loading" />
@@ -391,10 +390,8 @@ export const MessageBubble = memo(function MessageBubble({
             <button type="submit" className="message-bubble__edit-save" disabled={!editText.trim()}>{locale === "ja-JP" ? "保存して再生成" : "保存并重新生成"}</button>
           </div>
         </form>
-      ) : isEmpty && message.status === "failed" && message.role === "assistant" ? (
-        <p>{locale === "ja-JP" ? "返信を生成できませんでした。" : "本次回复未生成。"}</p>
       ) : message.role === "assistant" ? (
-        <MessageContent message={message} locale={locale} hideCitations={hideCitations} pendingPermission={pendingPermission} pendingToolName={pendingToolName} latest={onContinue !== undefined} />
+        <MessageContent message={message} locale={locale} hideCitations={hideCitations} pendingPermission={pendingPermission} pendingToolName={pendingToolName} latest={latest && !hasFailure && !hasRecovery} />
       ) : userText.trim().length > 0 ? (
         <div
           className={`message-bubble__user-bubble${bubbleReturning ? " message-bubble__user-bubble--returning" : ""}`}
@@ -424,11 +421,8 @@ export const MessageBubble = memo(function MessageBubble({
         </div>
         </div>
       ) : null}
-      {message.truncated === true ? (
+      {message.truncated === true && !hasFailure && !hasRecovery ? (
         <span className="message-bubble__truncated">{copyFor(locale).truncated}</span>
-      ) : null}
-      {message.loopStopped === true ? (
-        <span className="message-bubble__truncated">{copyFor(locale).loopStopped}</span>
       ) : null}
       {cancelNote !== undefined ? (
         <div
@@ -438,13 +432,11 @@ export const MessageBubble = memo(function MessageBubble({
           <span>{cancelNote}</span>
         </div>
       ) : null}
-      {message.role === "assistant" ? (
-        <RunRecoveryNotice
-          message={message}
-          locale={locale}
-          latest={onContinue !== undefined}
-          {...(onRegenerate !== undefined ? { onRegenerate: () => onRegenerate(message.id) } : {})}
-        />
+      {hasRecovery ? (
+        <RunRecoveryNotice message={message} locale={locale} latest={latest} onRegenerate={retry} />
+      ) : hasFailure ? (
+        <RunFailureNotice message={message} locale={locale} latest={latest} onRegenerate={retry}
+          emptyVersion={isEmpty && hasVersions} />
       ) : null}
       {runEndNote !== undefined ? (
         <div className="message-bubble__run-note" role="status">

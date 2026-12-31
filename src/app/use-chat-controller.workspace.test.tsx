@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { ChatMessage, Conversation } from "../domain/chat";
 import type { StreamChatOptions, StreamChatRequest, StreamChatResult } from "../services/chat-client";
 import { projectManager } from "../services/project-manager";
+import { subscribeWorkspaceFilesChanged, type WorkspaceFilesChanged } from "../services/workspace-events";
 import { useChatController, type ChatRepository, type StreamChatFunction } from "./use-chat-controller";
 
 const bridge = vi.hoisted(() => ({
@@ -103,7 +104,7 @@ describe("任务与工作区归属", () => {
 
     const release = deferred();
     gate.putMessage = release.promise;
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("修复 @src/app.ts 里的测试"); });
     // 用户在落盘与引用展开完成前切到另一个项目
     await act(async () => { await projectManager.switchProject("D:/beta"); });
@@ -119,6 +120,45 @@ describe("任务与工作区归属", () => {
     expect(bridge.executeDesktopAgentTool).toHaveBeenCalledWith("read_file", { path: "src/app.ts" }, "D:/alpha");
     expect(result.current.activeConversation?.workspace).toBe("D:/alpha");
     expect(result.current.messages.at(-1)?.run).toMatchObject({ id: "run-1", workspace: "D:/alpha" });
+  });
+
+  it("上一条还在准备或项目绑定失败时，没有发出去的内容要如实返回", async () => {
+    const { repository } = memoryRepository(baseConversation);
+    const { stream, requests } = recordingStream();
+    const { result } = renderHook(() => useChatController({ repository, streamChat: stream, autoAiTitle: false }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    vi.mocked(repository.setConversationWorkspace!).mockRejectedValueOnce(new Error("事务中止"));
+    await act(async () => expect(await result.current.send("没能绑定")).toBe(false));
+    expect(result.current).toMatchObject({ errorCode: "STORAGE_ERROR", phase: "error" });
+    await act(async () => {
+      expect(await Promise.all([result.current.send("第一条"), result.current.send("第二条")])).toEqual([true, false]);
+    });
+    expect(requests).toHaveLength(1);
+    expect(result.current.messages.map((message) => message.text)).toEqual(["第一条", "完成"]);
+  });
+
+  it("上一轮已经结束、结果还在保存时，可以接着发下一条", async () => {
+    const { repository, gate } = memoryRepository(baseConversation);
+    const { stream } = recordingStream();
+    const { result } = renderHook(() => useChatController({ repository, streamChat: stream, autoAiTitle: false }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+
+    const saving = deferred();
+    stream.mockImplementationOnce(async (_request, options) => {
+      gate.putMessage = saving.promise;
+      options.onDelta("第一轮");
+      return { truncated: false };
+    });
+    let sending: Promise<unknown> | undefined;
+    act(() => { sending = result.current.send("第一条"); });
+    await waitFor(() => expect(result.current.messages.at(-1)).toMatchObject({ status: "complete", text: "第一轮" }));
+    act(() => { sending = Promise.all([sending, result.current.send("第二条")]); });
+    await act(async () => {
+      saving.resolve();
+      expect(await sending).toEqual([true, true]);
+    });
+    expect(result.current.messages.map((message) => message.text)).toEqual(["第一条", "第一轮", "第二条", "完成"]);
   });
 
   it("没有项目记录的旧会话不采用当前项目，等待用户显式绑定", async () => {
@@ -169,6 +209,37 @@ describe("任务与工作区归属", () => {
     bridge.setDesktopWorkspaceRoot.mockImplementation(async (path: string) => ({ ok: true as const, path: path.trim() || null }));
   });
 
+  it("Agent 改动文件后通知其他视图：写入带路径，命令与中断的步骤通知整个工作区", async () => {
+    await projectManager.switchProject("D:/alpha");
+    const { repository } = memoryRepository(baseConversation);
+    const events: WorkspaceFilesChanged[] = [];
+    const unsubscribe = subscribeWorkspaceFilesChanged((event) => events.push(event));
+    const gate = { written: deferred(), read: deferred() };
+    const stream = vi.fn<StreamChatFunction>(async (request, options) => {
+      options.onRunStarted?.({ runId: request.agent!.runId!, workspace: "D:/alpha", executionMode: "confirm", startedAt: 1 });
+      options.onToolCall?.({ id: "read", name: "read_file", arguments: { path: "src/a.ts" } });
+      options.onToolResult?.({ id: "read", name: "read_file", output: "", isError: false, durationMs: 1 });
+      for (const path of ["src/a.ts", "src/b.ts"]) {
+        options.onToolCall?.({ id: path, name: "write_file", arguments: { path } });
+        options.onToolResult?.({ id: path, name: "write_file", output: "", isError: false, durationMs: 1 });
+      }
+      await gate.written.promise;
+      options.onToolCall?.({ id: "build", name: "run_command", arguments: { command: "npm run build" } });
+      await gate.read.promise;
+      throw new Error("连接中断");
+    });
+    const { result } = renderHook(() => useChatController({ repository, streamChat: stream, autoAiTitle: false, runId: () => "run-1" }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+    let sending: Promise<unknown> | undefined;
+    act(() => { sending = result.current.send("改两个文件"); });
+    await waitFor(() => expect(events).toEqual([{ workspace: "D:/alpha", paths: ["src/a.ts", "src/b.ts"] }]));
+    // 命令还没有返回就中断：它可能已经改动了文件
+    await act(async () => { gate.written.resolve(); gate.read.resolve(); await sending; });
+    await waitFor(() => expect(events).toHaveLength(2));
+    expect(events[1]).toEqual({ workspace: "D:/alpha" });
+    unsubscribe();
+  });
+
   it("执行模式在提交时固定，准备期间切换模式不影响本次运行", async () => {
     await projectManager.switchProject("D:/alpha");
     const { repository, gate } = memoryRepository(baseConversation);
@@ -179,7 +250,7 @@ describe("任务与工作区归属", () => {
 
     const release = deferred();
     gate.putMessage = release.promise;
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("只看看"); });
     act(() => result.current.setExecutionMode("full_auto"));
     await act(async () => {

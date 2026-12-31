@@ -93,6 +93,7 @@ export interface UiCopy {
   readonly compressingContext: string;
   readonly memoryLabel: string;
   readonly loadEarlierLabel: string;
+  readonly scrollToLatest: string;
   readonly userMemoryEntry: string;
   readonly userMemoryTitle: string;
   readonly userMemoryDescription: string;
@@ -141,27 +142,15 @@ export interface UiCopy {
   readonly editorSaveHint: string;
   readonly editorCloseTab: string;
   readonly reviewTitle: string;
-  readonly reviewGitTitle: string;
-  readonly reviewEmpty: string;
-  readonly reviewEmptyTitle: string;
-  readonly reviewEmptyDesc: string;
   readonly selectProject: string;
   readonly changeProject: string;
   readonly noProjectSelected: string;
   readonly fileTreeTitle: string;
   readonly checkpointsTitle: string;
   readonly terminalTitle: string;
-  readonly reviewCards: string;
-  readonly reviewCompare: string;
-  readonly reviewAddedNote: string;
-  readonly reviewDeletedNote: string;
-  readonly reviewNoSelection: string;
-  readonly reviewDiffEmpty: string;
-  readonly reviewFilesLabel: string;
   readonly reviewEntryButton: string;
   readonly reviewTaskTab: string;
   readonly reviewGitTab: string;
-  readonly reviewGitReadOnlyNote: string;
   readonly reviewNoRun: string;
   readonly refreshFileTree: string;
   readonly treeLoading: string;
@@ -279,6 +268,7 @@ const chinese = Object.freeze({
   compressingContext: "正在压缩上下文…",
   memoryLabel: "对话记忆",
   loadEarlierLabel: "加载更早的消息",
+  scrollToLatest: "回到最新",
   userMemoryEntry: "长期记忆",
   userMemoryTitle: "长期记忆管理",
   userMemoryDescription:
@@ -327,27 +317,15 @@ const chinese = Object.freeze({
   editorSaveHint: "Ctrl+S 保存（核对版本，覆盖前备份）",
   editorCloseTab: "关闭标签页",
   reviewTitle: "变更审阅",
-  reviewGitTitle: "工作区差异（相对 HEAD）",
-  reviewEmpty: "没有未提交的改动",
-  reviewEmptyTitle: "没有未提交的改动",
-  reviewEmptyDesc: "这里只读显示相对 Git HEAD 的全部未提交改动",
   selectProject: "选择项目",
   changeProject: "更换",
   noProjectSelected: "未选择项目",
   fileTreeTitle: "文件树",
   checkpointsTitle: "检查点",
   terminalTitle: "终端",
-  reviewCards: "卡片",
-  reviewCompare: "对比",
-  reviewAddedNote: "未跟踪的新文件",
-  reviewDeletedNote: "已删除",
-  reviewNoSelection: "选择左侧变更文件查看差异",
-  reviewDiffEmpty: "与 HEAD 无内容差异",
-  reviewFilesLabel: "变更文件",
   reviewEntryButton: "审阅",
   reviewTaskTab: "本次任务",
   reviewGitTab: "工作区 Git",
-  reviewGitReadOnlyNote: "只读：包含任务开始前就有的改动。要撤销 Agent 的改动，请在“本次任务”中操作。",
   reviewNoRun: "当前会话还没有改动过文件的任务",
   refreshFileTree: "刷新文件树",
   treeLoading: "加载工作区…",
@@ -465,6 +443,7 @@ const japanese = Object.freeze({
   compressingContext: "コンテキストを圧縮中…",
   memoryLabel: "会話の記憶",
   loadEarlierLabel: "前のメッセージを読み込む",
+  scrollToLatest: "最新に戻る",
   userMemoryEntry: "長期記憶",
   userMemoryTitle: "長期記憶の管理",
   userMemoryDescription:
@@ -514,27 +493,15 @@ const japanese = Object.freeze({
   editorSaveHint: "Ctrl+S で保存（バージョン確認・上書き前にバックアップ）",
   editorCloseTab: "タブを閉じる",
   reviewTitle: "変更レビュー",
-  reviewGitTitle: "ワークスペースの差分（HEAD 比較）",
-  reviewEmpty: "未コミットの変更はありません",
-  reviewEmptyTitle: "未コミットの変更はありません",
-  reviewEmptyDesc: "Git HEAD と比べた未コミットの変更をすべて閲覧専用で表示します",
   selectProject: "プロジェクトを選択",
   changeProject: "変更",
   noProjectSelected: "プロジェクト未選択",
   fileTreeTitle: "ファイルツリー",
   checkpointsTitle: "チェックポイント",
   terminalTitle: "ターミナル",
-  reviewCards: "カード",
-  reviewCompare: "比較",
-  reviewAddedNote: "未追跡の新規ファイル",
-  reviewDeletedNote: "削除済み",
-  reviewNoSelection: "左側の変更ファイルを選択して差分を確認",
-  reviewDiffEmpty: "HEAD との差分はありません",
-  reviewFilesLabel: "変更ファイル",
   reviewEntryButton: "レビュー",
   reviewTaskTab: "今回のタスク",
   reviewGitTab: "ワークスペース Git",
-  reviewGitReadOnlyNote: "閲覧専用：タスク開始前からある変更も含みます。Agent の変更を取り消すには「今回のタスク」で操作してください。",
   reviewNoRun: "このチャットにはファイルを変更したタスクがまだありません",
   refreshFileTree: "ファイルツリーを更新",
   treeLoading: "ワークスペースを読み込み中…",

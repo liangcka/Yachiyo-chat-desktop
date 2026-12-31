@@ -1,4 +1,5 @@
 use regex::{Regex, RegexBuilder};
+use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,14 @@ const GREP_DEFAULT_HEAD_LIMIT: usize = 250;
 const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const PARALLEL_BATCH_SIZE: usize = 256;
 const MAX_SEARCH_WORKERS: usize = 8;
+/// 界面“按名字打开文件”一次取回的文件数上限，之后的筛选在界面侧完成
+const FILE_LIST_LIMIT: usize = 20_000;
+/// 界面内容搜索的结果上限：总数，以及单个文件内（避免一份生成文件占满结果）
+const CONTENT_MATCH_LIMIT: usize = 500;
+const CONTENT_FILE_MATCH_LIMIT: usize = 100;
+/// 超长行（压缩过的脚本等）只取匹配处附近的一段，单位为字符
+const CONTENT_EXCERPT_CHARS: usize = 240;
+const CONTENT_EXCERPT_LEAD: usize = 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GrepOutputMode {
@@ -639,6 +648,182 @@ pub fn grep_files(options: &GrepOptions<'_>, workspace_root: &Path) -> Result<St
     Ok(lines.join("\n"))
 }
 
+/// 工作区文件清单（遵循忽略规则），供界面按名字查找
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkspaceFileList {
+    pub files: Vec<String>,
+    /// 文件过多，清单不完整
+    pub truncated: bool,
+}
+
+pub fn list_files(workspace_root: &Path) -> Result<WorkspaceFileList, String> {
+    let root = resolve_search_root(None, workspace_root)?;
+    let (mut paths, truncated) = collect_walk_files(&root, &root);
+    paths.sort();
+    Ok(WorkspaceFileList {
+        truncated: truncated || paths.len() > FILE_LIST_LIMIT,
+        files: paths.iter().take(FILE_LIST_LIMIT).map(|path| relative_to(path, &root)).collect(),
+    })
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ContentQuery {
+    pub text: String,
+    pub case_sensitive: bool,
+    pub whole_word: bool,
+    pub regex: bool,
+}
+
+/// 一处匹配。列从 1 起算，按 UTF-16 计数，与编辑器一致；start / end 是匹配在 text 中的位置
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentMatch {
+    pub line: usize,
+    pub column: usize,
+    pub end_column: usize,
+    pub text: String,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentFile {
+    pub path: String,
+    pub matches: Vec<ContentMatch>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContentSummary {
+    pub matches: usize,
+    pub files: usize,
+    /// 达到结果或扫描上限，实际匹配可能更多
+    pub limited: bool,
+}
+
+fn utf16_len(text: &str) -> usize {
+    text.encode_utf16().count()
+}
+
+/// 匹配所在行的摘录，返回文字与其在行内的起始字节
+fn excerpt(line: &str, match_start: usize) -> (&str, usize) {
+    if line.chars().count() <= CONTENT_EXCERPT_CHARS {
+        let trimmed = line.trim_start();
+        let from = (line.len() - trimmed.len()).min(match_start);
+        return (line[from..].trim_end(), from);
+    }
+    let from = line[..match_start].char_indices().rev().take(CONTENT_EXCERPT_LEAD).last().map_or(match_start, |(index, _)| index);
+    let to = line[from..].char_indices().nth(CONTENT_EXCERPT_CHARS).map_or(line.len(), |(index, _)| from + index);
+    (&line[from..to], from)
+}
+
+fn content_matches(text: &str, regex: &Regex) -> Vec<ContentMatch> {
+    let mut matches = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        for found in regex.find_iter(line) {
+            // 能匹配空串的正则（如 a*）没有可定位的内容
+            if found.is_empty() {
+                continue;
+            }
+            let (shown, from) = excerpt(line, found.start());
+            let shown_end = from + shown.len();
+            matches.push(ContentMatch {
+                line: index + 1,
+                column: utf16_len(&line[..found.start()]) + 1,
+                end_column: utf16_len(&line[..found.end()]) + 1,
+                start: utf16_len(&line[from..found.start()]),
+                end: utf16_len(&line[from..found.end().min(shown_end).max(found.start())]),
+                text: shown.to_string(),
+            });
+            if matches.len() == CONTENT_FILE_MATCH_LIMIT {
+                return matches;
+            }
+        }
+    }
+    matches
+}
+
+/// 界面的内容搜索：逐批交出按文件分组的结果，`cancelled` 为真时尽快停下
+pub fn search_content(
+    query: &ContentQuery,
+    workspace_root: &Path,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    on_files: &mut dyn FnMut(Vec<ContentFile>),
+) -> Result<ContentSummary, String> {
+    let pattern = if query.regex { query.text.clone() } else { regex::escape(&query.text) };
+    let pattern = if query.whole_word { format!(r"\b(?:{pattern})\b") } else { pattern };
+    let mut summary = ContentSummary { matches: 0, files: 0, limited: false };
+    if query.text.is_empty() {
+        return Ok(summary);
+    }
+    let regex = RegexBuilder::new(&pattern)
+        .case_insensitive(!query.case_sensitive)
+        .size_limit(1 << 20)
+        .build()
+        .map_err(|e| format!("正则表达式无效：{e}"))?;
+    let root = resolve_search_root(None, workspace_root)?;
+    let (mut files, truncated_scan) = collect_walk_files(&root, &root);
+    // 结果边搜边显示，扫描顺序就是显示顺序
+    files.sort();
+    summary.limited = truncated_scan;
+    let workers = worker_count();
+
+    for batch in files.chunks(PARALLEL_BATCH_SIZE) {
+        if cancelled() {
+            break;
+        }
+        let mut found: Vec<ContentFile> = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .chunks(batch.len().div_ceil(workers))
+                .map(|part| {
+                    let (regex, root) = (&regex, &root);
+                    scope.spawn(move || {
+                        let mut out = Vec::new();
+                        for file in part {
+                            if cancelled() {
+                                break;
+                            }
+                            let matches = read_text_file(file).map(|text| content_matches(&text, regex)).unwrap_or_default();
+                            if !matches.is_empty() {
+                                out.push(ContentFile { path: relative_to(file, root), matches });
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|handle| handle.join().unwrap_or_default()).collect()
+        });
+        let mut kept = 0;
+        for file in &mut found {
+            let room = CONTENT_MATCH_LIMIT - summary.matches;
+            if room == 0 {
+                summary.limited = true;
+                break;
+            }
+            if file.matches.len() > room || file.matches.len() == CONTENT_FILE_MATCH_LIMIT {
+                summary.limited = true;
+            }
+            file.matches.truncate(room);
+            summary.matches += file.matches.len();
+            kept += 1;
+        }
+        found.truncate(kept);
+        summary.files += kept;
+        if !found.is_empty() && !cancelled() {
+            on_files(found);
+        }
+        if summary.matches == CONTENT_MATCH_LIMIT {
+            summary.limited = true;
+            break;
+        }
+    }
+    Ok(summary)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -725,6 +910,78 @@ mod tests {
         assert!(out.starts_with("src/main.ts:1:import { app }"));
         assert!(out.contains("head_limit=1"));
         assert!(grep_files(&GrepOptions { pattern: "(", ..options }, dir.path()).is_err());
+    }
+
+    fn search(root: &Path, query: ContentQuery) -> (Vec<ContentFile>, ContentSummary) {
+        let mut files = Vec::new();
+        let summary = search_content(&query, root, &|| false, &mut |batch| files.extend(batch)).unwrap();
+        (files, summary)
+    }
+
+    #[test]
+    fn file_list_follows_ignore_rules() {
+        let dir = fixture();
+        fs::write(dir.path().join(".gitignore"), "*.bin\n").unwrap();
+        let list = list_files(dir.path()).unwrap();
+        assert_eq!(list.files, [".gitignore", "README.md", "src/components/Button.tsx", "src/main.ts"]);
+        assert!(!list.truncated);
+    }
+
+    #[test]
+    fn content_search_reports_editor_columns() {
+        let dir = fixture();
+        // 🌙 在 UTF-16 中占两个单元，列号要与编辑器一致
+        fs::write(dir.path().join("src/moon.ts"), "const a = 1;\n    log('🌙月相', moonPhase); // MoonPhase\n").unwrap();
+        let (files, summary) = search(dir.path(), ContentQuery { text: "moonphase".into(), ..Default::default() });
+        assert_eq!(summary, ContentSummary { matches: 2, files: 1, limited: false });
+        assert_eq!(files[0].path, "src/moon.ts");
+        let first = &files[0].matches[0];
+        assert_eq!((first.line, first.column, first.end_column), (2, 17, 26));
+        assert_eq!(first.text, "log('🌙月相', moonPhase); // MoonPhase");
+        let shown: Vec<u16> = first.text.encode_utf16().collect();
+        assert_eq!(String::from_utf16(&shown[first.start..first.end]).unwrap(), "moonPhase");
+
+        let exact = ContentQuery { text: "MoonPhase".into(), case_sensitive: true, ..Default::default() };
+        assert_eq!(search(dir.path(), exact).1.matches, 1);
+        let word = ContentQuery { text: "moon".into(), whole_word: true, ..Default::default() };
+        assert_eq!(search(dir.path(), word).1.matches, 0);
+    }
+
+    #[test]
+    fn content_search_treats_plain_text_literally_and_reports_bad_regex() {
+        let dir = fixture();
+        assert_eq!(search(dir.path(), ContentQuery { text: "start()".into(), ..Default::default() }).1.matches, 1);
+        assert_eq!(search(dir.path(), ContentQuery { text: "app\\.\\w+".into(), regex: true, ..Default::default() }).1.matches, 1);
+        assert_eq!(search(dir.path(), ContentQuery { text: "z*".into(), regex: true, ..Default::default() }).1.matches, 0, "只匹配空串时没有结果");
+        let bad = ContentQuery { text: "(".into(), regex: true, ..Default::default() };
+        assert!(search_content(&bad, dir.path(), &|| false, &mut |_| {}).unwrap_err().contains("正则表达式无效"));
+    }
+
+    #[test]
+    fn content_search_limits_results_and_long_lines() {
+        let dir = fixture();
+        for index in 0..8 {
+            fs::write(dir.path().join(format!("many-{index}.txt")), "needle\n".repeat(150)).unwrap();
+        }
+        let (files, summary) = search(dir.path(), ContentQuery { text: "needle".into(), ..Default::default() });
+        assert_eq!(summary, ContentSummary { matches: CONTENT_MATCH_LIMIT, files: 5, limited: true });
+        assert!(files.iter().all(|file| file.matches.len() == CONTENT_FILE_MATCH_LIMIT));
+
+        let long = tempfile::tempdir().unwrap();
+        fs::write(long.path().join("min.js"), format!("{}目标{}", "甲".repeat(5000), "乙".repeat(5000))).unwrap();
+        let (files, _) = search(long.path(), ContentQuery { text: "目标".into(), ..Default::default() });
+        let found = &files[0].matches[0];
+        assert_eq!((found.column, found.start, found.end), (5001, CONTENT_EXCERPT_LEAD, CONTENT_EXCERPT_LEAD + 2));
+        assert_eq!(found.text.chars().count(), CONTENT_EXCERPT_CHARS);
+    }
+
+    #[test]
+    fn cancelled_content_search_stops_without_results() {
+        let dir = fixture();
+        let mut batches = 0;
+        let query = ContentQuery { text: "app".into(), ..Default::default() };
+        let summary = search_content(&query, dir.path(), &|| true, &mut |_| batches += 1).unwrap();
+        assert_eq!((summary.matches, batches), (0, 0));
     }
 
     #[test]

@@ -17,8 +17,8 @@ export type ToolKind =
   | "mcp"
   | "other";
 
-/** running 尚未返回；unknown 运行已结束却没有结果，或命令未能确认退出 */
-export type ToolStepStatus = "running" | "succeeded" | "failed" | "cancelled" | "unknown";
+/** running 尚未返回；declined 用户拒绝，没有执行；unknown 运行已结束却没有结果，或命令未能确认退出 */
+export type ToolStepStatus = "running" | "succeeded" | "failed" | "declined" | "cancelled" | "unknown";
 
 export interface ToolProjection {
   readonly id: string;
@@ -48,6 +48,9 @@ const KINDS: Readonly<Record<string, ToolKind>> = {
   task: "subagent",
   read_guideline: "guideline",
 };
+
+/** 不会改动工作区文件的工具 */
+export const READ_ONLY_KINDS: ReadonlySet<ToolKind> = new Set(["file_read", "search", "git", "web", "plan", "guideline"]);
 
 export function toolKind(name: string): ToolKind {
   if (name.startsWith("mcp__")) return "mcp";
@@ -87,6 +90,7 @@ export function commandStatus(record: CommandRecord | undefined): CommandStatus 
 
 function stepStatus(step: ToolStep, settled: boolean): ToolStepStatus {
   if (step.result === undefined) return settled ? "unknown" : "running";
+  if (step.result.declined === true) return "declined";
   if (step.result.command !== undefined) {
     switch (commandStatus(step.result.command)) {
       case "passed":
@@ -119,4 +123,25 @@ export function projectToolStep(step: ToolStep, settled = true): ToolProjection 
     status: stepStatus(step, settled),
     ...(step.result?.command !== undefined ? { record: step.result.command } : {}),
   };
+}
+
+/** 出错的步骤。用户自己拒绝或停止的不算 */
+export function isFailedStep(step: ToolStep): boolean {
+  const { status } = projectToolStep(step);
+  return step.result?.isError === true && status !== "declined" && status !== "cancelled";
+}
+
+/** 指向工作区之外、或无法直接当作相对路径使用的写法 */
+const NOT_RELATIVE = /^(?:[a-z]:|\/)|(?:^|\/)\.\.(?:\/|$)/iu;
+
+/**
+ * 工具返回后可能变化的文件。写入类只影响目标路径；命令、子代理与 MCP 工具可能改动任何文件，返回 "any"；
+ * 还没有返回结果的步骤按可能已经改动处理
+ */
+export function touchedFiles(step: ToolStep): "any" | readonly string[] {
+  const { kind, path, status } = projectToolStep(step);
+  if (READ_ONLY_KINDS.has(kind) || status === "declined") return [];
+  if (kind !== "file_write" || status === "unknown") return "any";
+  if (status !== "succeeded" || path === undefined) return [];
+  return NOT_RELATIVE.test(path) ? "any" : [path];
 }

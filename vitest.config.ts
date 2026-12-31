@@ -41,6 +41,8 @@ export default defineConfig({
   },
   test: {
     environment: "jsdom",
+    // 渲染完整界面的用例平时要两三秒，机器繁忙时会超过默认的 5 秒
+    testTimeout: 15_000,
     include: ["src/**/*.test.{ts,tsx}"],
     setupFiles: ["./src/test/setup.ts"],
   },

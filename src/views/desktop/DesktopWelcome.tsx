@@ -20,8 +20,8 @@ export function DesktopWelcome({ locale, needsModelSetup = false, onSetupModel }
           <strong>{isJapanese ? "まずはモデルを接続しよう" : "先连接一个模型"}</strong>
           <span>
             {isJapanese
-              ? "いずれかのプロバイダーの API キーを入力すると会話を始められます。キーはこの PC に暗号化して保存されます。"
-              : "填写任一厂商的 API Key 即可开始对话，Key 只加密保存在这台电脑上。"}
+              ? "いずれかのプロバイダーの API キーを入力するか、この PC のモデルサービスに接続すると会話を始められます。キーはこの PC に暗号化して保存されます。"
+              : "填写任一厂商的 API Key，或连接本机的模型服务，即可开始对话。Key 只加密保存在这台电脑上。"}
           </span>
         </div>
         <button type="button" className="desktop-hero__setup-action" onClick={onSetupModel}>

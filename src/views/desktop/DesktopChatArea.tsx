@@ -13,6 +13,7 @@ import {
 } from "lucide-react";
 import type { KeyboardEvent } from "react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { NightSky } from "../../components/brand/NightSky";
 import { ContextMeter } from "../../components/ContextMeter";
 import { ConversationView } from "../../components/ConversationView";
 import { ModelSelect } from "../../components/desktop/ModelSelect";
@@ -21,9 +22,10 @@ import { PlanStrip } from "../../components/desktop/PlanStrip";
 import { ReasoningEffortSelect } from "../../components/desktop/ReasoningEffortSelect";
 import { ProjectSelector } from "../../components/desktop/ProjectSelector";
 import { ConversationProjectBar } from "../../components/desktop/ConversationProjectBar";
-import { BindProjectContext, FollowUpContext, StopCommandContext } from "../../components/chat/review-context";
+import { BindProjectContext, FollowUpContext, OpenModelSettingsContext, StopCommandContext } from "../../components/chat/review-context";
 import { PermissionCard } from "../../components/tools/PermissionCard";
 import { appendAttachments, COMPOSER_CHARACTER_LIMIT, readTextAttachment, type ComposerAttachment, type VideoAttachment } from "../../features/file-reference/attachments";
+import { formatFileReference } from "../../features/file-reference/expand-file-references";
 import { isVideoPath } from "../../features/file-reference/video-links";
 import { ImageProcessingError, maximumSourceBytes } from "../../features/capture/image-processor";
 import { extractLatestTodos, runWorkspaceFor, workspaceBinding } from "../../domain/chat";
@@ -104,6 +106,7 @@ export function DesktopChatArea({
   const activeLlmEntry = llmEntries.find((entry) => entry.id === llmActiveEntryId);
   const needsModelSetup = isDesktopApp() && activeLlmEntry === undefined;
 
+  const openModelSettings = useCallback(() => onOpenSettings?.("models"), [onOpenSettings]);
   // 走与输入框相同的发送入口，但不带输入框里的附件
   const controllerLocale = controller.locale;
   const handleContinue = useCallback(() => {
@@ -179,7 +182,8 @@ export function DesktopChatArea({
     setAttachments([]);
     void controller.supplement(content).then((result) => {
       if (result === "unavailable") {
-        setComposerValue(text);
+        // 其间又输入了内容时排在它前面；附件已经从输入框撤下，要随文字一起放回
+        setComposerValue((current) => [content, current].filter(Boolean).join("\n"));
         showToast(isJapanese ? "タスクの準備中のため追加できません。少し待つか、停止してから送信してください" : "任务尚未就绪，暂时不能追加补充；稍后再试，或停止后发送", "error");
       } else if (result === "undelivered") {
         showToast(isJapanese ? "タスクが終了処理中のため届きませんでした。メッセージの下から新しいメッセージとして送信できます" : "任务正在收尾，补充未送达；可在消息下方作为新消息发送", "error");
@@ -298,7 +302,7 @@ export function DesktopChatArea({
     const atIdx = filePickerAtIndex >= 0 ? filePickerAtIndex : cursorPos;
     const before = composerValue.slice(0, atIdx);
     const after = composerValue.slice(cursorPos);
-    const inserted = /\s/u.test(path) ? `@"${path}" ` : `@${path} `;
+    const inserted = `${formatFileReference(path)} `;
     const nextValue = `${before}${inserted}${after}`;
     setComposerValue(nextValue);
     setFilePickerOpen(false);
@@ -536,6 +540,7 @@ export function DesktopChatArea({
 
       {isOffline ? <p className="status-banner">{copy.offline}</p> : null}
       {controller.phase === "error" &&
+      !controller.messages.some((message) => message.id === controller.errorMessageId && message.status === "failed") &&
       controller.errorCode !== "DAILY_QUOTA_EXCEEDED" &&
       controller.errorCode !== "SESSION_REQUIRED" ? (
         <div className="status-banner status-banner--error">
@@ -902,6 +907,7 @@ export function DesktopChatArea({
       ) : null}
       {/* 消息流与 Hero 区域 */}
       <div className={`desktop-chat-body ${isBlank ? "desktop-chat-body--welcome" : ""}`}>
+        <NightSky visible={isBlank} />
         {isBlank ? (
           <DesktopWelcome
             locale={controller.locale}
@@ -910,6 +916,7 @@ export function DesktopChatArea({
           />
         ) : (
           <div className="desktop-conversation-region">
+            <OpenModelSettingsContext.Provider value={onOpenSettings && openModelSettings}>
             <BindProjectContext.Provider value={requestProjectBinding}>
             <StopCommandContext.Provider value={controller.stopToolCall}>
             <FollowUpContext.Provider value={isOffline || isCompressing || isStreaming ? undefined : sendFollowUp}>
@@ -936,6 +943,7 @@ export function DesktopChatArea({
             </FollowUpContext.Provider>
             </StopCommandContext.Provider>
             </BindProjectContext.Provider>
+            </OpenModelSettingsContext.Provider>
           </div>
         )}
 

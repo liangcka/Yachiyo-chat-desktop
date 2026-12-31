@@ -705,7 +705,9 @@ async fn test_loop_write_permission_denied() {
     assert!(matches!(outcome, LoopOutcome::Completed { .. }));
     let all = events.lock().unwrap();
     assert!(all.iter().any(|ev| matches!(ev, ClientStreamEvent::PermissionRequest { .. })));
-    assert!(all.iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, .. })));
+    let result = all.iter().find(|ev| matches!(ev, ClientStreamEvent::ToolResult { .. })).unwrap();
+    assert!(matches!(result, ClientStreamEvent::ToolResult { is_error: true, declined: true, .. }));
+    assert!(yachiyo_desktop_lib::gateway::stream::encode_client_event(result).contains("\"declined\":true"), "界面据此显示“已拒绝”而不是失败");
     assert!(!dir.path().join("out.txt").exists());
 }
 
@@ -807,7 +809,7 @@ async fn test_loop_permission_timeout_treated_as_denied() {
     .unwrap();
 
     assert!(matches!(outcome, LoopOutcome::Completed { .. }));
-    assert!(events.lock().unwrap().iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, .. })));
+    assert!(events.lock().unwrap().iter().any(|ev| matches!(ev, ClientStreamEvent::ToolResult { is_error: true, declined: false, .. })), "没人回应不等于用户拒绝");
     assert!(!dir.path().join("t.txt").exists());
 }
 
@@ -1452,12 +1454,12 @@ fn test_tool_loop_detector_catches_short_cycles_only() {
     }
     assert_eq!(detector.record(&call("b"), &output("b")), ToolLoopVerdict::Nudge);
 
-    // 调用相同但结果在变（轮询）时放宽到 5 次
+    // 结果在变化时连续轮询 20 次才提醒。
     let mut polling = ToolLoopDetector::default();
-    for round in 0..4 {
+    for round in 0..19 {
         assert_eq!(polling.record(&call("status"), &output(&format!("第 {round} 次"))), ToolLoopVerdict::Progressing);
     }
-    assert_eq!(polling.record(&call("status"), &output("第 4 次")), ToolLoopVerdict::Nudge);
+    assert_eq!(polling.record(&call("status"), &output("第 19 次")), ToolLoopVerdict::Nudge);
 }
 
 #[test]
@@ -1599,6 +1601,8 @@ async fn test_rejected_reasoning_effort_retries_without_it_and_notifies() {
         tools_schema: Vec::new(),
         reasoning_effort: Some("max"),
         effort_rejected: Arc::new(AtomicBool::new(false)),
+        markerless: Arc::default(),
+        tools_disabled: false,
         custom_model: None,
     };
     let (sink, events) = collector();
@@ -1734,6 +1738,8 @@ async fn test_custom_model_agent_turn_uses_selected_anthropic_format() {
         tools_schema: Vec::new(),
         reasoning_effort: None,
         effort_rejected: Arc::new(AtomicBool::new(false)),
+        markerless: Arc::default(),
+        tools_disabled: false,
         custom_model: Some(custom),
     };
     let (sink, _events) = collector();
@@ -1911,6 +1917,26 @@ fn test_retry_after_parsing_and_exponential_jitter_bounds() {
 }
 
 #[tokio::test]
+async fn only_a_local_service_that_is_not_running_is_reported_without_retrying() {
+    use yachiyo_desktop_lib::gateway::agent::runtime::is_transient_send_error;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let refused = client.post(&url).send().await.unwrap_err();
+    assert!(!is_transient_send_error(&refused, &url));
+    // 远程服务连不上多半是网络一时不稳
+    assert!(is_transient_send_error(&refused, "https://api.example.com/v1/chat/completions"));
+
+    // 本机服务已经接受连接、中途断开，可能正在加载模型
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    tokio::spawn(async move { drop(listener.accept().await) });
+    let dropped = client.post(&url).send().await.unwrap_err();
+    assert!(is_transient_send_error(&dropped, &url));
+}
+
+#[tokio::test]
 async fn test_http_429_respects_retry_after_and_circuit_breaks_excessive_wait() {
     use axum::{body::Body, extract::State, http::StatusCode, response::Response, routing::post, Router};
     use std::sync::atomic::AtomicUsize;
@@ -1958,6 +1984,8 @@ async fn test_http_429_respects_retry_after_and_circuit_breaks_excessive_wait() 
         tools_schema: Vec::new(),
         reasoning_effort: None,
         effort_rejected: Arc::new(AtomicBool::new(false)),
+        markerless: Arc::default(),
+        tools_disabled: false,
         custom_model: None,
     };
 
@@ -1981,7 +2009,7 @@ async fn test_http_429_respects_retry_after_and_circuit_breaks_excessive_wait() 
 }
 
 #[tokio::test]
-async fn test_pure_thought_stream_disconnect_retries_while_text_or_tool_calls_do_not() {
+async fn test_thought_text_and_unfinished_tool_disconnects_recover() {
     use axum::{body::Body, extract::State, response::Response, routing::post, Router};
     use futures::stream;
     use std::sync::atomic::AtomicUsize;
@@ -2066,6 +2094,8 @@ async fn test_pure_thought_stream_disconnect_retries_while_text_or_tool_calls_do
             tools_schema: Vec::new(),
             reasoning_effort: None,
             effort_rejected: Arc::new(AtomicBool::new(false)),
+            markerless: Arc::default(),
+            tools_disabled: false,
             custom_model: None,
         };
         let (sink, events) = collector();
@@ -2089,10 +2119,352 @@ async fn test_pure_thought_stream_disconnect_retries_while_text_or_tool_calls_do
             tools_schema: Vec::new(),
             reasoning_effort: None,
             effort_rejected: Arc::new(AtomicBool::new(false)),
+            markerless: Arc::default(),
+            tools_disabled: false,
             custom_model: None,
         };
         let (sink, _) = collector();
-        assert!(exec.execute_checked(&msgs, &sink).await.is_err());
-        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1, "已有正文或工具调用后严禁整轮重放");
+        let outcome = exec.execute_checked(&msgs, &sink).await.unwrap().outcome;
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(outcome.tool_calls.is_empty());
+        assert_eq!(outcome.reasoning, "完整思考");
+        let expected = if matches!(mode, FirstAttemptMode::TextThenError) { "已有正文最终结论" } else { "最终结论" };
+        assert_eq!(outcome.text, expected);
     }
+}
+
+#[test]
+fn reliability_new_results_reset_warning_but_alternation_does_not() {
+    use yachiyo_desktop_lib::gateway::agent::loop_guard::{ToolLoopDetector, ToolLoopVerdict::*};
+    let mut detector = ToolLoopDetector::default();
+    let mut record = |path: &str| detector.record(&read_call("x", path).tool_calls, &[path.to_owned()]);
+    for path in ["a", "a", "a", "b", "b", "b"] {
+        assert_ne!(record(path), Stop);
+    }
+    let mut detector = ToolLoopDetector::default();
+    let mut record = |path: &str| detector.record(&read_call("x", path).tool_calls, &[path.to_owned()]);
+    for i in 0..2 {
+        for path in ["a", "b", "a", "b", "a"] {
+            assert_eq!(record(path), Progressing);
+        }
+        assert_eq!(record("b"), if i == 0 { Nudge } else { Stop });
+    }
+}
+
+#[test]
+fn reliability_changing_poll_has_a_wider_limit() {
+    use yachiyo_desktop_lib::gateway::agent::loop_guard::{ToolLoopDetector, ToolLoopVerdict::*};
+    let mut detector = ToolLoopDetector::default();
+    for i in 1..=40 {
+        let verdict = detector.record(&read_call("x", "status").tool_calls, &[i.to_string()]);
+        assert_eq!(verdict, match i { 20 => Nudge, 40 => Stop, _ => Progressing });
+    }
+}
+
+use yachiyo_desktop_lib::gateway::agent::runtime::HttpTurnExecutor;
+
+const END: &str = "data: [DONE]\n\n";
+const READ: &str = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\"}\"}}]}}]}\n\n";
+
+fn fragment(text: &str) -> String {
+    format!("data: {}\n\n", serde_json::json!({"choices":[{"delta":{"content":text}}]}))
+}
+
+async fn scripted_sse(replies: Vec<String>) -> (HttpTurnExecutor, Arc<Mutex<Vec<serde_json::Value>>>) {
+    use futures::StreamExt;
+    use axum::{body::Body, routing::post, Json, Router};
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let app = Router::new().route("/chat/completions", post(move |Json(body): Json<serde_json::Value>| {
+        let mut log = seen.lock().unwrap();
+        let reply = replies[log.len().min(replies.len() - 1)].clone();
+        log.push(body);
+        async move {
+            if reply == "挂起" {
+                return std::future::pending().await;
+            }
+            if let Some(part) = reply.strip_suffix("断开") {
+                let chunk = axum::body::Bytes::copy_from_slice(part.as_bytes());
+                let stream = futures::stream::iter([Ok(chunk)]).chain(futures::stream::once(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    Err(std::io::Error::from(std::io::ErrorKind::ConnectionReset))
+                }));
+                Body::from_stream(stream)
+            } else {
+                Body::from(reply)
+            }
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (HttpTurnExecutor {
+        client: reqwest::Client::new(), fallback_client: None, provider_id: ProviderId::Openai,
+        base_url: Some(format!("http://{addr}")), api_key: "k".into(), model: "m".into(),
+        system_prompt: "sys".into(), tools_schema: get_agent_tools_schema(), reasoning_effort: None,
+        effort_rejected: Arc::new(AtomicBool::new(false)),
+        markerless: Arc::default(),
+        tools_disabled: false, custom_model: None,
+    }, requests)
+}
+
+fn task_messages() -> Vec<AgentMessage> {
+    vec![AgentMessage::User { text: "读文件".into(), image_data_url: None }]
+}
+
+async fn run_script(exec: &HttpTurnExecutor, cancel: &AtomicBool, sink: &yachiyo_desktop_lib::gateway::agent::runtime::EventSink) -> LoopOutcome {
+    let dir = temp_workspace();
+    std::fs::write(dir.path().join("a.txt"), "内容").unwrap();
+    run_agent_loop(task_messages(), get_agent_tools_schema(), AgentLoopConfig::default(),
+        exec, &ApprovalRegistry::new(), &mut None, cancel, sink, Some(dir.path()), &exec.client).await.unwrap()
+}
+
+#[tokio::test]
+async fn reliability_loop_summary_is_streamed_and_cannot_run_tools() {
+    let mut replies = vec![format!("{READ}{END}"); 6];
+    replies.push(format!("{}{READ}data: {{\"usage\":{{\"completion_tokens\":9}},\"choices\":[]}}\n\n{END}", fragment("读完，等待指示")));
+    let (exec, log) = scripted_sse(replies).await;
+    let (sink, events) = collector();
+    let result = run_script(&exec, &AtomicBool::new(false), &sink).await;
+    assert_eq!(log.lock().unwrap().len(), 7);
+    assert_eq!(log.lock().unwrap()[6]["tool_choice"], "none");
+    assert!(matches!(result, LoopOutcome::LoopDetected { usage } if usage.completion_tokens == Some(9)));
+    let events = events.lock().unwrap();
+    assert!(events.iter().any(|ev| matches!(ev, ClientStreamEvent::Delta {text} if text == "读完，等待指示")));
+    assert_eq!(events.iter().filter(|ev| matches!(ev, ClientStreamEvent::ToolResult {..})).count(), 6);
+}
+
+#[tokio::test]
+async fn reliability_resume_stitches_stream_and_history() {
+    let (exec, log) = scripted_sse(vec![
+        fragment("先读取配置，再") + "断开",
+        fragment("读取配置，再") + &fragment("启动服务") + "断开",
+        fragment("先读取") + &fragment("配置，再启动服务，最后验证") + READ + END,
+        fragment("完成") + END,
+    ]).await;
+    let (sink, events) = collector();
+    assert!(matches!(run_script(&exec, &AtomicBool::new(false), &sink).await, LoopOutcome::Completed { .. }));
+    let log = log.lock().unwrap();
+    assert_eq!(log.len(), 4);
+    assert!(log[1].to_string().contains("先读取配置，再"));
+    assert!(log[3].to_string().contains("先读取配置，再启动服务，最后验证"));
+    let events = events.lock().unwrap();
+    let text: String = events.iter().filter_map(|e| match e {
+        ClientStreamEvent::Delta {text} => Some(text.as_str()), _ => None,
+    }).collect();
+    assert_eq!(text, "先读取配置，再启动服务，最后验证完成");
+    assert!(events.iter().any(|e| matches!(e, ClientStreamEvent::RunNote {kind,detail} if kind=="upstream_resumed" && detail["attempt"]==1)));
+}
+
+/// 重发到一半又断开时，暂存的片段还分不清是新内容还是重发，要等下一次响应重新给出
+#[tokio::test]
+async fn reliability_repeated_disconnects_do_not_duplicate_resent_text() {
+    let (exec, log) = scripted_sse(vec![
+        fragment("先读取配置，再启动") + "断开",
+        fragment("先读取配置") + "断开",
+        fragment("先读取配置，再启动服务") + END,
+    ]).await;
+    let (sink, events) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "先读取配置，再启动服务");
+    assert_eq!(log.lock().unwrap().len(), 3);
+    let shown: String = events.lock().unwrap().iter().filter_map(|event| match event {
+        ClientStreamEvent::Delta { text } => Some(text.as_str()), _ => None,
+    }).collect();
+    assert_eq!(shown, "先读取配置，再启动服务");
+}
+
+#[tokio::test]
+async fn reliability_markerless_endpoint_is_probed_once() {
+    let (exec, log) = scripted_sse(vec![fragment("前"), fragment("后"), fragment("下一轮")]).await;
+    let (sink, _) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "前后");
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "下一轮");
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+/// 连接两次都在中途干净地关闭：第二次只重发了开头，既不能接在正文后面，也不能当作已经说完
+#[tokio::test]
+async fn reliability_partly_resent_answer_is_asked_for_again() {
+    let resent = || fragment("先读取配置");
+    let (exec, log) = scripted_sse(vec![fragment("先读取配置，再启动"), resent(), fragment("先读取配置，再启动服务") + END]).await;
+    let (sink, _) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "先读取配置，再启动服务");
+    assert_eq!(log.lock().unwrap().len(), 3);
+
+    // 重试用完时保留已有的正文
+    let (exec, log) = scripted_sse(vec![fragment("先读取配置，再启动"), resent(), resent()]).await;
+    let (sink, _) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "先读取配置，再启动");
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+/// 续写的内容恰好在前文出现过，却不是从某一行或某一句重新写起：那是新内容，不能当作重发丢掉
+#[tokio::test]
+async fn reliability_a_value_that_occurred_before_is_kept() {
+    let (exec, log) = scripted_sse(vec![fragment("A=12345，B="), fragment("12345"), fragment("12345")]).await;
+    let (sink, _) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "A=12345，B=12345");
+    assert_eq!(log.lock().unwrap().len(), 2);
+}
+
+fn note_kinds(events: &Mutex<Vec<ClientStreamEvent>>) -> Vec<String> {
+    events.lock().unwrap().iter().filter_map(|event| match event {
+        ClientStreamEvent::RunNote { kind, .. } => Some(kind.clone()),
+        _ => None,
+    }).collect()
+}
+
+#[tokio::test]
+async fn reliability_markerless_endpoint_keeps_a_finished_answer() {
+    // 端点从不发送结束标记，首答其实已经完整：续写得不到新内容时，不能把它判成失败
+    let (exec, log) = scripted_sse(vec![fragment("完整答复"), String::new()]).await;
+    let (sink, events) = collector();
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "完整答复");
+    assert_eq!(log.lock().unwrap().len(), 2);
+    assert!(note_kinds(&events).is_empty());
+}
+
+#[tokio::test]
+async fn reliability_failed_recovery_is_not_reported_as_resumed() {
+    let (exec, log) = scripted_sse(vec![fragment("半句") + "断开", String::from("断开")]).await;
+    let (sink, events) = collector();
+    assert!(exec.execute(&task_messages(), &sink).await.is_err());
+    assert_eq!(log.lock().unwrap().len(), 3);
+    assert!(note_kinds(&events).is_empty());
+}
+
+#[tokio::test]
+async fn reliability_empty_stream_is_an_error() {
+    let (exec, log) = scripted_sse(vec![String::new()]).await;
+    let (sink, _) = collector();
+    assert!(exec.execute(&task_messages(), &sink).await.is_err());
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn reliability_empty_finished_turn_gets_one_more_chance() {
+    for reply in [END.to_string(), fragment("答复") + END] {
+        let (exec, log) = scripted_sse(vec![END.into(), reply.clone()]).await;
+        let (sink, events) = collector();
+        let outcome = exec.execute(&task_messages(), &sink).await.unwrap();
+        assert_eq!(log.lock().unwrap().len(), 2);
+        assert_eq!(outcome.text, if reply == END { "" } else { "答复" });
+        // 连接没有断过，说明里不能写成断线恢复
+        assert_eq!(note_kinds(&events), if reply == END { vec![] } else { vec!["answer_requested"] });
+    }
+}
+
+#[tokio::test]
+async fn reliability_cancel_during_recovery() {
+    let (exec, log) = scripted_sse(vec![fragment("半句") + "断开"]).await;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let sink: yachiyo_desktop_lib::gateway::agent::runtime::EventSink = Arc::new(move |e| {
+        if matches!(e, LoopEmit::Event(ClientStreamEvent::Delta {..})) {
+            let flag = flag.clone();
+            // 正文到达 30ms 后连接断开，300ms 时必然处在重试前的等待里
+            tokio::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    let result = tokio::time::timeout(std::time::Duration::from_secs(1), run_script(&exec, &cancel, &sink)).await.unwrap();
+    assert!(matches!(result, LoopOutcome::Cancelled {..}));
+    assert_eq!(log.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn reliability_tool_fragment_is_discarded() {
+    let partial = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"broken\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\"}}]}}]}\n\n";
+    for suffix in ["断开", ""] {
+        let (exec, log) = scripted_sse(vec![partial.to_owned() + suffix, READ.to_owned() + END]).await;
+        let (sink, _) = collector();
+        let checked = exec.execute_checked(&task_messages(), &sink).await.unwrap();
+        assert!(checked.tool_errors.is_empty());
+        assert_eq!(checked.outcome.tool_calls.len(), 1);
+        assert_eq!(checked.outcome.tool_calls[0].id, "c1");
+        assert!(!log.lock().unwrap()[1].to_string().contains("broken"));
+    }
+}
+
+#[tokio::test]
+async fn reliability_empty_or_failed_summary_preserves_stop_reason() {
+    for reply in [END.to_string(), String::from("断开")] {
+        let mut replies = vec![format!("{READ}{END}"); 6];
+        replies.push(reply);
+        let (exec, log) = scripted_sse(replies).await;
+        let (sink, _) = collector();
+        let result = run_script(&exec, &AtomicBool::new(false), &sink).await;
+        assert_eq!(log.lock().unwrap().len(), 7);
+        assert!(matches!(result, LoopOutcome::LoopDetected { .. }));
+    }
+}
+
+#[tokio::test]
+async fn reliability_persistent_disconnect_has_a_hard_limit() {
+    let (exec, log) = scripted_sse(vec![
+        fragment("甲") + "断开", fragment("乙") + "断开", fragment("丙") + "断开",
+    ]).await;
+    let (sink, _) = collector();
+    assert!(exec.execute(&task_messages(), &sink).await.is_err());
+    assert_eq!(log.lock().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn reliability_eof_resumes_without_replaying_partial_thoughts() {
+    let first = "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"残缺思考\"}}]}\n\n";
+    let (exec, log) = scripted_sse(vec![
+        first.to_owned() + &fragment("前半"), fragment("后半") + END,
+        fragment("另"), fragment("一句") + END,
+    ]).await;
+    let (sink, _) = collector();
+    let outcome = exec.execute(&task_messages(), &sink).await.unwrap();
+    assert_eq!(outcome.text, "前半后半");
+    assert!(outcome.reasoning.is_empty());
+    assert!(outcome.native.is_empty());
+    assert!(!log.lock().unwrap()[1].to_string().contains("残缺思考"));
+    assert_eq!(exec.execute(&task_messages(), &sink).await.unwrap().text, "另一句");
+}
+
+#[tokio::test]
+async fn reliability_unfinished_tool_name_is_not_an_empty_argument_call() {
+    let name_only = "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"broken\",\"function\":{\"name\":\"read_file\",\"arguments\":\"\"}}]}}]}\n\n";
+    let (exec, _) = scripted_sse(vec![name_only.to_owned(), READ.to_owned() + END]).await;
+    let (sink, _) = collector();
+    let outcome = exec.execute(&task_messages(), &sink).await.unwrap();
+    assert_eq!(outcome.tool_calls.len(), 1);
+    assert_eq!(outcome.tool_calls[0].arguments["path"], "a.txt");
+}
+
+#[test]
+fn reliability_changing_poll_gets_wait_advice_after_static_warning() {
+    use yachiyo_desktop_lib::gateway::agent::loop_guard::{ToolLoopDetector, ToolLoopVerdict::*};
+    let mut detector = ToolLoopDetector::default();
+    let calls = read_call("x", "status").tool_calls;
+    for expected in [Progressing, Progressing, Nudge] {
+        assert_eq!(detector.record(&calls, &["排队中".into()]), expected);
+    }
+    for i in 1..=20 {
+        assert_eq!(detector.record(&calls, &[i.to_string()]), if i == 20 { Nudge } else { Progressing });
+    }
+}
+
+#[tokio::test]
+async fn reliability_cancelling_summary_preserves_stop_reason() {
+    let mut replies = vec![format!("{READ}{END}"); 6];
+    replies.push("挂起".into());
+    let (exec, log) = scripted_sse(replies).await;
+    let (sink, _) = collector();
+    let cancel = AtomicBool::new(false);
+    let cancel_summary = async {
+        while log.lock().unwrap().len() < 7 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    };
+    let (result, _) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(run_script(&exec, &cancel, &sink), cancel_summary)
+    }).await.unwrap();
+    assert!(matches!(result, LoopOutcome::LoopDetected { .. }));
 }

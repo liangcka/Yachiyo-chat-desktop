@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocale } from "../../i18n/locale-context";
 import { ChevronRight, File as FileIcon, Folder, FolderOpen, Loader2 } from "lucide-react";
 import type { UiCopy } from "../../i18n/messages";
@@ -31,6 +31,11 @@ interface TreeNodeProps {
   onReferenceFile?: (path: string) => void;
 }
 
+/** 当前文件的行出现或变为当前时滚动到可见处 */
+function revealRow(row: HTMLButtonElement | null): void {
+  row?.scrollIntoView?.({ block: "nearest" });
+}
+
 function joinPath(dir: string, name: string): string {
   return dir === "" ? name : `${dir}/${name}`;
 }
@@ -57,6 +62,7 @@ function TreeNode({
   if (!isDir) {
     return (
       <button
+        ref={isActive ? revealRow : null}
         type="button"
         className={`tree-row tree-row--file ${isActive ? "tree-row--active" : ""}`}
         onClick={() => onOpenFile(path)}
@@ -203,6 +209,22 @@ export function FileTree({ workspace, copy, activePath, onOpenFile, onReferenceF
       loadEpochRef.current += 1;
     };
   }, [workspace]);
+
+  // 从别处打开的文件可能在折叠的目录里：逐级展开，让它在树里始终找得到。之后仍可手动折叠
+  const [revealedPath, setRevealedPath] = useState<string | null>(null);
+  const activeDirs = useMemo(() => {
+    const parts = (activePath ?? "").split("/").slice(0, -1);
+    return parts.map((_, index) => parts.slice(0, index + 1).join("/"));
+  }, [activePath]);
+  if (activePath && activePath !== revealedPath) {
+    setRevealedPath(activePath);
+    setExpandedDirs((current) => new Set([...current, ...activeDirs]));
+  }
+  useEffect(() => {
+    for (const dir of activeDirs) {
+      if (!entriesByDirRef.current.has(dir)) void fetchDir(dir);
+    }
+  }, [activeDirs, fetchDir]);
 
   const handleToggleDir = useCallback(
     (path: string) => {

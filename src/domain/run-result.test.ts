@@ -29,6 +29,18 @@ describe("运行结束时仍未解决的问题", () => {
     ]);
   });
 
+  it("用户拒绝的操作不算未解决，也不会抹掉之前真正的失败", () => {
+    const declined = (step: ToolStep): ToolStep => ({ ...step, result: { output: "用户拒绝了本次操作。", isError: true, durationMs: 1, declined: true } });
+    const issues = collectUnresolvedIssues({
+      ...base,
+      toolSteps: [
+        declined(command("c1", "npm publish", 0)), declined(write("w1", "src/a.ts", false)),
+        command("c2", "npm run lint", 2), declined(command("c3", "npm run lint", 0)),
+      ],
+    });
+    expect(issues).toEqual([expect.objectContaining({ kind: "command", command: "npm run lint", unknown: false })]);
+  });
+
   it("取消收尾时无法确认的操作、没有结果的步骤与未送达的补充都列出", () => {
     const issues = collectUnresolvedIssues({
       ...base,

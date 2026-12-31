@@ -91,9 +91,8 @@ pub fn build_gemini_contents(
 pub fn build_gemini_body(
     request: &ClientChatRequest,
 ) -> serde_json::Value {
-    let use_google_search = request.web_search.unwrap_or(false)
-        && request.mode != Some(crate::types::RequestMode::Summary)
-        && request.mode != Some(crate::types::RequestMode::Title);
+    let auxiliary = request.mode.is_some_and(crate::types::RequestMode::is_auxiliary);
+    let use_google_search = request.web_search.unwrap_or(false) && !auxiliary;
     let system_prompt = build_system_prompt(
         request.locale,
         request.mode,
@@ -101,7 +100,7 @@ pub fn build_gemini_body(
         request.current_time.as_deref(),
     );
 
-    let max_output_tokens = if let Some(crate::types::RequestMode::Summary) = request.mode {
+    let max_output_tokens = if let Some(crate::types::RequestMode::Summary | crate::types::RequestMode::Commit) = request.mode {
         4096
     } else if let Some(crate::types::RequestMode::Title) = request.mode {
         512
@@ -110,10 +109,7 @@ pub fn build_gemini_body(
     };
 
     // 思考摘要默认不返回，聊天显式 includeThoughts 才有 thought 流；辅助请求无需展示
-    let thinking_config = if matches!(
-        request.mode,
-        Some(crate::types::RequestMode::Summary | crate::types::RequestMode::Title)
-    ) {
+    let thinking_config = if auxiliary {
         json!({ "thinkingLevel": "low" })
     } else {
         json!({ "thinkingLevel": "low", "includeThoughts": true })

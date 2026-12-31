@@ -1,11 +1,10 @@
 //! 长任务的上下文预算与执行反馈：较早轮次折叠为运行进展摘要（目标、补充要求、操作、改动文件、失败都保留），
 //! 工具调用与结果成对折叠、近期轮次的原生输出原样保留；放不下时如实停止；交付前提醒未验证或验证失败。
 //! 模型由脚本替身驱动，文件写入与命令执行走真实路径。
-#![cfg(unix)]
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
-use yachiyo_desktop_lib::gateway::agent::context_budget::{compact_to_budget, estimate_messages, ContextBudget, RunProgress};
+use yachiyo_desktop_lib::gateway::agent::context_budget::{compact_to_budget, estimate_messages, CallOutcome, ContextBudget, RunProgress};
 use yachiyo_desktop_lib::gateway::agent::messages::AgentMessage;
 use yachiyo_desktop_lib::gateway::agent::permission::ApprovalRegistry;
 use yachiyo_desktop_lib::gateway::agent::run_registry::{Supplement, SupplementQueue};
@@ -133,7 +132,7 @@ async fn long_runs_fold_older_turns_into_a_progress_summary_that_keeps_goal_cons
     let mut script = Script::new(vec![
         call("1", "read_file", serde_json::json!({ "path": "big.txt" })),
         call("2", "write_file", serde_json::json!({ "path": "src/log.rs", "content": "pub fn log() {}\n" })),
-        call("3", "run_command", serde_json::json!({ "command": "echo 'error: 缺少依赖' >&2; exit 3" })),
+        call("3", "run_command", serde_json::json!({ "command": "echo 'error: 缺少依赖'; exit 3" })),
         call("4", "read_file", serde_json::json!({ "path": "big.txt" })),
         call("5", "read_file", serde_json::json!({ "path": "big.txt" })),
         // 按命令文本识别为验证（与界面判定一致），退出码 0：修改之后已验证，交付前不再提醒
@@ -223,6 +222,23 @@ async fn documentation_edits_and_verified_changes_finish_without_reminders() {
     let (_, events) = run(workspace.path(), &script, None, None).await;
     assert!(notes(&events, "verification_reminder").is_empty());
     assert_eq!(script.seen.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn declined_calls_are_folded_as_not_executed_instead_of_failed() {
+    let mut messages = vec![AgentMessage::User { text: "目标".to_string(), image_data_url: None }];
+    let mut progress = RunProgress::default();
+    for (index, (command, outcome)) in [("npm test", CallOutcome::Failed), ("npm publish", CallOutcome::Declined), ("git status", CallOutcome::Succeeded), ("git log", CallOutcome::Succeeded), ("git diff", CallOutcome::Succeeded)].into_iter().enumerate() {
+        let id = index.to_string();
+        progress.record_result(&id, outcome, "结果");
+        messages.push(AgentMessage::Assistant { text: String::new(), reasoning: String::new(), native: Vec::new(), tool_calls: vec![ToolInvocation { id: id.clone(), name: "run_command".to_string(), arguments: serde_json::json!({ "command": command }) }] });
+        messages.push(AgentMessage::ToolResult { tool_call_id: id, name: "run_command".to_string(), content: "y".repeat(1_200) });
+    }
+    compact_to_budget(&mut messages, 0, "目标", &mut progress, ContextBudget { input_tokens: 1_200 }, estimate_messages).unwrap().unwrap();
+    let summary = progress.render();
+    assert!(summary.contains("出现过的失败：\n- run_command npm test：结果\n\n"), "{summary}");
+    assert!(summary.contains("用户拒绝、没有执行的操作（不要原样重试）：\n- run_command npm publish\n\n"), "{summary}");
+    assert!(!summary.contains("npm publish：") && summary.contains("- run_command npm test：失败"), "{summary}");
 }
 
 #[test]

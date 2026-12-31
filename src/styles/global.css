@@ -31,6 +31,12 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 
+code, pre, kbd, samp {
+  font-family: var(--ds-font-family-code);
+  font-size: inherit;
+  font-variant-ligatures: none;
+}
+
 button,
 input,
 textarea {

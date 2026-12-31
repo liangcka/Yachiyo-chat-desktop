@@ -13,13 +13,16 @@ fn verification_pattern() -> &'static regex::Regex {
             r"(?i)(?:^|[\s;&|(])(?:npm|pnpm|yarn|bun|npx)\s+(?:run\s+)?(?:test|lint|typecheck|check|build|verify|e2e)\b",
             r"|(?:^|[\s;&|(])(?:vitest|jest|mocha|pytest|tox|tsc|eslint|ruff|mypy|flake8|playwright)\b",
             r"|(?:^|[\s;&|(])cargo\s+(?:test|check|clippy|build|nextest)\b",
+            // Node 自带的测试运行器；--test 前面可以有别的参数，--test-only 等单独出现时不算
+            r"|(?:^|[\s;&|(])node\s+(?:-\S+\s+)*--test(?:\s|$)",
             r"|(?:^|[\s;&|(])go\s+(?:test|vet|build)\b",
             r"|(?:^|[\s;&|(])(?:mvn|gradle|gradlew|\./gradlew)\b.*\b(?:test|check|build|verify)\b",
             r"|(?:^|[\s;&|(])(?:dotnet)\s+(?:test|build)\b",
             r"|(?:^|[\s;&|(])make\s+(?:test|check|lint|build)\b",
             r"|(?:^|[\s;&|(])python3?\s+-m\s+(?:pytest|unittest|mypy)\b",
-            // 在命令开头执行的项目测试或检查脚本（sh test.sh、./scripts/run-tests.sh、pwsh -File check.ps1）；cat test.sh 之类的读取不算
-            r"|(?:^|[;&|(]\s*)(?:(?:sh|bash|zsh|pwsh|powershell(?:\.exe)?)\s+(?:-\S+\s+)*)?(?:\.{0,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]*(?:test|tests|check|lint|verify)[\w.-]*\.(?:sh|bash|ps1|bat|cmd)\b",
+            // 在命令开头执行的项目测试或检查脚本（sh test.sh、./scripts/run-tests.sh、pwsh -File check.ps1）；cat test.sh 之类的读取不算。
+            // Windows 默认禁止运行脚本，调用时通常带 -ExecutionPolicy Bypass，它的取值不能当成脚本路径
+            r"|(?:^|[;&|(]\s*)(?:(?:sh|bash|zsh|pwsh|powershell(?:\.exe)?)\s+(?:-(?:ExecutionPolicy|ep|ex)\s+\w+\s+|-\S+\s+)*)?(?:\.{0,2}[\\/])?(?:[\w.-]+[\\/])*[\w.-]*(?:test|tests|check|lint|verify)[\w.-]*\.(?:sh|bash|ps1|bat|cmd)\b",
         ))
         .expect("验证命令正则有效")
     })
@@ -137,10 +140,10 @@ mod tests {
 
     #[test]
     fn project_test_scripts_count_only_when_executed() {
-        for command in ["sh test.sh", "./scripts/run-tests.sh --fast", "cd app && bash scripts/check.sh", "pwsh -NoProfile -File .\\scripts\\lint.ps1", "cargo test", "npm run lint"] {
+        for command in ["sh test.sh", "./scripts/run-tests.sh --fast", "cd app && bash scripts/check.sh", "pwsh -NoProfile -File .\\scripts\\lint.ps1", "powershell -NoProfile -ExecutionPolicy Bypass -File test.ps1", "cargo test", "npm run lint", "node --test", "cd app && node --experimental-strip-types --test test/"] {
             assert!(is_verification_command(command), "{command}");
         }
-        for command in ["cat test.sh", "vim scripts/lint.sh", "git status", "ls tests", "cat test.log"] {
+        for command in ["cat test.sh", "powershell -ExecutionPolicy Bypass -File build.ps1", "vim scripts/lint.sh", "git status", "ls tests", "cat test.log", "node server.js --test", "node --test-reporter=spec app.js"] {
             assert!(!is_verification_command(command), "{command}");
         }
     }

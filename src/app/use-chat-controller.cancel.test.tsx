@@ -96,7 +96,7 @@ describe("取消与命令执行状态", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repository(), streamChat: stream, autoAiTitle: false, runId: () => "run-1" }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("跑测试"); });
     await waitFor(() => expect(result.current.messages.at(-1)?.toolSteps?.[0]?.liveOutput).toContain("running 1/3"));
 
@@ -117,6 +117,49 @@ describe("取消与命令执行状态", () => {
     expect(result.current.runningConversations.has("c1")).toBe(false);
   });
 
+  it("等上一轮停下时切到别的会话，新消息和图片仍发到原来的会话", async () => {
+    const other: Conversation = { ...conversation, id: "c2", workspace: "D:/other" };
+    const stored = repository();
+    const { listMessages } = stored;
+    stored.getConversation = vi.fn(async (id: string) => (id === other.id ? other : conversation));
+    stored.listMessages = vi.fn(async (id: string) => (await listMessages(id)).filter((message) => message.conversationId === id));
+    const backendCancelled = deferred();
+    const requests: StreamChatRequest[] = [];
+    const stream = vi.fn<StreamChatFunction>(async (request, options) => {
+      requests.push(request);
+      if (requests.length > 1) {
+        options.onDelta("改好了");
+        return { truncated: false };
+      }
+      startRun(request, options);
+      await backendCancelled.promise;
+      return { truncated: false, stopReason: "cancelled" };
+    });
+    const { result } = renderHook(() => useChatController({ repository: stored, streamChat: stream, autoAiTitle: false }));
+    await waitFor(() => expect(result.current.phase).toBe("idle"));
+    let first: Promise<unknown> | undefined;
+    let second: Promise<unknown> | undefined;
+    act(() => { first = result.current.send("跑测试"); });
+    await waitFor(() => expect(result.current.messages.at(-1)?.toolSteps).toHaveLength(1));
+    act(() => { result.current.setPendingImage({ id: "image-1", conversationId: "c1", blob: new Blob(["图"], { type: "image/png" }), width: 1, height: 1, mimeType: "image/png" }); });
+    act(() => { second = result.current.send("按截图改"); });
+    await waitFor(() => expect(result.current.messages.at(-1)?.cancelRequested).toBe(true));
+
+    await act(async () => { await result.current.selectConversation(other.id); });
+    await act(async () => {
+      backendCancelled.resolve();
+      await first;
+      expect(await second).toBe(true);
+    });
+    expect(requests[1]?.agent).toMatchObject({ conversationId: "c1", workspace: "D:/demo" });
+    expect(stored.putImage).toHaveBeenCalledWith(expect.objectContaining({ id: "image-1", conversationId: "c1" }));
+    expect((await stored.listMessages("c1")).map(({ role, status, text }) => ({ role, status, text }))).toEqual([
+      { role: "user", status: "complete", text: "跑测试" }, { role: "assistant", status: "stopped", text: "" },
+      { role: "user", status: "complete", text: "按截图改" }, { role: "assistant", status: "complete", text: "改好了" },
+    ]);
+    expect(result.current).toMatchObject({ activeConversation: { id: "c2" }, messages: [] });
+  });
+
   it("取消接口不可用时断开连接，并如实标记未确认的操作", async () => {
     client.cancelAgentRun.mockResolvedValue("failed");
     const stream = vi.fn<StreamChatFunction>(async (request, options) => {
@@ -126,7 +169,7 @@ describe("取消与命令执行状态", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repository(), streamChat: stream, autoAiTitle: false }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("跑测试"); });
     await waitFor(() => expect(result.current.messages.at(-1)?.toolSteps).toHaveLength(1));
     await act(async () => { await result.current.stop(); await sending; });
@@ -150,7 +193,7 @@ describe("取消与命令执行状态", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repository(), streamChat: stream, autoAiTitle: false, runId: () => "run-2" }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("跑测试"); });
     await waitFor(() => expect(result.current.pendingPermission?.callId).toBe("t1"));
 
@@ -193,7 +236,7 @@ describe("取消与命令执行状态", () => {
     });
     const { result } = renderHook(() => useChatController({ repository: repository(), streamChat: stream, autoAiTitle: false }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("跑测试"); });
     await waitFor(() => expect(result.current.messages.at(-1)?.toolSteps?.[0]?.liveOutput?.endsWith("末尾的错误")).toBe(true));
     expect(result.current.messages.at(-1)?.toolSteps?.[0]?.liveOutput?.length).toBeLessThanOrEqual(8 * 1024);

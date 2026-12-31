@@ -6,12 +6,19 @@ use tokio::process::Command;
 /// Git 子进程默认超时时长（秒），防止凭证弹窗、网络或索引锁死导致永久挂起
 pub const GIT_COMMAND_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// diff 审阅的 HEAD 基线内容：present=false 表示无 HEAD 或文件不在 HEAD（新文件/空仓库）
-#[derive(Debug, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HeadFile {
-    pub present: bool,
-    pub content: String,
+/// 找不到 git 可执行文件
+pub const GIT_MISSING: &str = "没有找到 Git，请先安装并确认命令行里可以运行 git";
+
+/// 在指定目录运行 git：不弹出控制台窗口，提前放弃等待时结束进程
+pub(crate) fn git_command(cwd: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(cwd).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 pub async fn run_git_with_timeout(
@@ -20,42 +27,14 @@ pub async fn run_git_with_timeout(
     timeout: Duration,
     action: &str,
 ) -> Result<std::process::Output, String> {
-    let mut cmd = Command::new("git");
-    cmd.args(args)
-        .env("GIT_OPTIONAL_LOCKS", "0")
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut cmd = git_command(cwd);
+    cmd.args(args).env("GIT_OPTIONAL_LOCKS", "0").stdin(Stdio::null());
 
     match tokio::time::timeout(timeout, cmd.output()).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(e)) => Err(format!("Failed to run {}: {}", action, e)),
         Err(_) => Err(format!("{} 超时（超过 {} 秒）", action, timeout.as_secs())),
     }
-}
-
-pub async fn read_head_file(path_str: &str, cwd: &Path) -> Result<HeadFile, String> {
-    // git 内部路径分隔符固定为 `/`，Windows 下需转换
-    let git_path = path_str.replace('\\', "/");
-    let spec = format!("HEAD:{}", git_path);
-    let output = run_git_with_timeout(&["show", &spec], cwd, GIT_COMMAND_TIMEOUT, "git show").await?;
-
-    if !output.status.success() {
-        // 空仓库 / 文件不在 HEAD 属正常业务态，统一降级为 absent
-        return Ok(HeadFile { present: false, content: String::new() });
-    }
-
-    Ok(HeadFile {
-        present: true,
-        content: crate::tools::fs::decode_file_bytes(&output.stdout),
-    })
 }
 
 pub async fn git_status(cwd: &Path) -> Result<String, String> {

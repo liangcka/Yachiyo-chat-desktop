@@ -1,13 +1,16 @@
-import { CommandPalette, type PaletteCommand } from "../../components/desktop/CommandPalette";
 import { useComputerControlSession } from "../../features/computer-control/use-computer-control-session";
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import DragHandle from "../../components/DragHandle";
 import { useTheme } from "../../app/use-theme";
-import { useEditorWorkspace } from "../../app/use-editor-workspace";
+import { useEditorWorkspace, type EditorFileTab, type EditorLocation } from "../../app/use-editor-workspace";
+import { ConfirmDialog } from "../../components/ConfirmDialog";
 import type { SharedViewProps } from "../layout-types";
 import { DesktopChatArea } from "./DesktopChatArea";
+import { DesktopPalette } from "./DesktopPalette";
+import { ExitGuard } from "./ExitGuard";
 import {
   OpenArtifactContext,
+  OpenFileContext,
   OpenReviewContext,
   type ArtifactTarget,
   type ReviewTarget,
@@ -21,9 +24,17 @@ import type { DesktopRightTab } from "./sidebar/types";
 import type { SettingsTabKey } from "../../components/settings/SettingsModal";
 import { WhaleWidget } from "../../features/whale-widget/WhaleWidget";
 import { usePluginSettings } from "../../services/plugin-settings";
-import { useProjectState } from "../../services/project-manager";
-import { emitWorkspaceFilesChanged } from "../../services/workspace-events";
+import { formatFileReference } from "../../features/file-reference/expand-file-references";
+import { getProjectDisplayName, projectManager, sameWorkspace, useProjectState } from "../../services/project-manager";
+import { onRunNoticeOpened } from "../../services/run-notices";
+import { emitWorkspaceFilesChanged, refreshOnWindowFocus } from "../../services/workspace-events";
+import { flushSync } from "react-dom";
+import { focusedEditorSelection } from "../../components/editor/monaco-loader";
+import { useGitState } from "../../components/git/use-git-state";
+import { terminalShortcut } from "../../components/terminal/model";
+import type { TerminalPanelHandle } from "../../components/terminal/TerminalPanel";
 
+const TerminalPanel = lazy(() => import("../../components/terminal/TerminalPanel"));
 const EditorView = lazy(() =>
   import("../../components/editor/EditorView").then((m) => ({ default: m.EditorView })),
 );
@@ -116,6 +127,12 @@ function writeStoredWidth(key: string, value: number): void {
   }
 }
 
+/** 用于预填搜索框的选中文字；多行或过长的内容不适合逐行搜索 */
+function selectedText(): string {
+  const text = (focusedEditorSelection() ?? window.getSelection()?.toString() ?? "").trim();
+  return text.includes("\n") || text.length > 200 ? "" : text;
+}
+
 /* ── 组件 ────────────────────────────────────────────── */
 
 export function DesktopLayout(props: SharedViewProps) {
@@ -123,7 +140,19 @@ export function DesktopLayout(props: SharedViewProps) {
   const [userSidebarCollapsed, setUserSidebarCollapsed] = useState(false);
   /** 折叠后侧栏不留任何入口，窄视口下需要能临时展开 */
   const [narrowSidebarOpen, setNarrowSidebarOpen] = useState(false);
-  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [palette, setPalette] = useState<{ query: string; nonce: number } | null>(null);
+  const paletteNonce = useRef(0);
+  const closePalette = useCallback(() => setPalette(null), []);
+  /** query 开头的符号决定面板的模式 */
+  const openPalette = useCallback((query: string) => {
+    paletteNonce.current += 1;
+    setPalette({ query, nonce: paletteNonce.current });
+  }, []);
+  /** 快捷键：再按一次同样的快捷键收起，换一个快捷键则切换模式 */
+  const togglePalette = useCallback((query: string) => {
+    if (palette !== null && palette.query.charAt(0) === query.charAt(0)) closePalette();
+    else openPalette(query);
+  }, [closePalette, openPalette, palette]);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [settingsTab, setSettingsTab] = useState<SettingsTabKey>("general");
   const { theme, resolved, glass, setTheme, setGlass } = useTheme();
@@ -131,8 +160,10 @@ export function DesktopLayout(props: SharedViewProps) {
   // 中栏视图切换（对话 ↔ 编辑器）：editor 一旦挂载即常驻（隐藏不卸载），保留 Monaco 实例与 model
   const [centerView, setCenterView] = useState<CenterView>(readStoredCenterView);
   const [editorMounted, setEditorMounted] = useState(() => readStoredCenterView() === "editor");
-  const { activeProject, switchError } = useProjectState();
+  const { activeProject, recentProjects, switchError } = useProjectState();
   const editorWorkspace = useEditorWorkspace(activeProject);
+  const git = useGitState(isDesktopApp() ? activeProject : null);
+  useEffect(() => (activeProject === null ? undefined : refreshOnWindowFocus(activeProject)), [activeProject]);
 
   // 原生切换失败时前端项目保持不变，提示原因而不是静默停留在旧项目
   const { showToast, controller } = props;
@@ -150,6 +181,65 @@ export function DesktopLayout(props: SharedViewProps) {
     if (view === "editor") setEditorMounted(true);
     writeStoredCenterView(view);
   }, []);
+
+  // 停在编辑器视图时，选择或新建对话也要让对话显示出来，否则看起来像没有反应
+  const { selectConversation } = controller;
+  const showConversation = useCallback((id: string) => {
+    switchCenterView("chat");
+    return selectConversation(id);
+  }, [selectConversation, switchCenterView]);
+  const composerInput = useCallback(() => layoutRef.current?.querySelector<HTMLTextAreaElement>(".dsh-composer-card__textarea"), []);
+  const { onNewChat } = props;
+  const startNewChat = useCallback(async () => {
+    switchCenterView("chat");
+    await onNewChat();
+    composerInput()?.focus();
+  }, [composerInput, onNewChat, switchCenterView]);
+
+  // 点击系统通知：回到那个对话。通知发出之后对话可能已被删除
+  const openNotifiedConversation = useEffectEvent((id: string) => {
+    if (!props.conversations.some((conversation) => conversation.id === id)) return;
+    if (controller.activeConversation?.id === id) switchCenterView("chat");
+    else void showConversation(id);
+  });
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void onRunNoticeOpened((id) => openNotifiedConversation(id)).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    }).catch(() => undefined);
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  const { openFile } = editorWorkspace;
+  const openProjectFile = useCallback(async (path: string, location?: EditorLocation) => {
+    if (await openFile(path, { focus: true, ...(location !== undefined ? { location } : {}) })) switchCenterView("editor");
+    else showToast(controller.locale === "ja-JP" ? `ファイルを開けませんでした：${path}` : `无法打开文件：${path}`, "error");
+  }, [controller.locale, openFile, showToast, switchCenterView]);
+
+  /** 重新加载会丢掉未保存的修改，等待用户确认的标签 */
+  const [discarding, setDiscarding] = useState<EditorFileTab | null>(null);
+  const reloadFile = async (tab: EditorFileTab) => {
+    const error = await editorWorkspace.reloadTab(tab.key);
+    if (error !== undefined) showToast(controller.locale === "ja-JP" ? `${tab.path} を再読み込みできませんでした：${error}` : `没能重新加载 ${tab.path}：${error}`, "error");
+  };
+
+  // 回复中提到的文件属于对话绑定的项目，与当前项目不同时先切换过去
+  const mentionWorkspace = controller.activeConversation?.workspace ?? activeProject;
+  const openMentionedFile = useCallback(async ({ path, line, column }: { path: string; line?: number; column?: number }) => {
+    if (mentionWorkspace === null) return;
+    // 切换失败时由项目状态给出提示
+    if (!sameWorkspace(mentionWorkspace, activeProject) && !(await projectManager.switchProject(mentionWorkspace))) return;
+    const location = line === undefined ? undefined : { line, ...(column !== undefined ? { column } : {}) };
+    const opened = await openFile(path, { focus: true, workspace: projectManager.getState().activeProject ?? mentionWorkspace, ...(location !== undefined ? { location } : {}) });
+    if (opened) switchCenterView("editor");
+    // 回复里的路径常省略上级目录，打不开时按文件名再找一次
+    else openPalette(`${path.slice(Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\")) + 1)}${line === undefined ? "" : `:${line}`}`);
+  }, [activeProject, mentionWorkspace, openFile, openPalette, switchCenterView]);
 
   // 列宽状态：初始化从 localStorage 恢复
   const [sidebarWidth, setSidebarWidth] = useState(() =>
@@ -185,7 +275,7 @@ export function DesktopLayout(props: SharedViewProps) {
   }, []);
 
   const [reviewRequest, setReviewRequest] = useState<ReviewRequest>();
-  const handleOpenRightReview = useCallback((target?: ReviewTarget) => {
+  const openRightReview = useCallback((request: Omit<ReviewRequest, "nonce">) => {
     setRightPaneOpen(true);
     try {
       localStorage.setItem(STORAGE_RIGHT_PANE_OPEN, "true");
@@ -193,8 +283,10 @@ export function DesktopLayout(props: SharedViewProps) {
       /* 隐私模式下 localStorage 不可用 */
     }
     handleSelectRightTab("review");
-    setReviewRequest((current) => ({ nonce: (current?.nonce ?? 0) + 1, ...(target !== undefined ? { target } : {}) }));
+    setReviewRequest((current) => ({ nonce: (current?.nonce ?? 0) + 1, ...request }));
   }, [handleSelectRightTab]);
+  const handleOpenRightReview = useCallback((target?: ReviewTarget) => openRightReview({ target }), [openRightReview]);
+  const openGit = useCallback(() => openRightReview({ git: true }), [openRightReview]);
 
   const [artifactRequest, setArtifactRequest] = useState<ArtifactSelectionRequest>();
   const handleOpenArtifact = useCallback((target: ArtifactTarget) => {
@@ -256,20 +348,70 @@ export function DesktopLayout(props: SharedViewProps) {
     [handleOpenSettings, props, switchCenterView],
   );
 
+  const [terminalMounted, setTerminalMounted] = useState(false);
+  const [terminalOpen, setTerminalOpen] = useState(false);
+  const [terminalFocus, setTerminalFocus] = useState(0);
+  const returnFocus = useRef<HTMLElement | null>(null);
+  const openTerminal = useCallback(() => {
+    if (!isDesktopApp()) return;
+    const focused = document.activeElement;
+    if (focused instanceof HTMLElement && !focused.closest("[data-terminal]")) returnFocus.current = focused;
+    setTerminalMounted(true);
+    setTerminalOpen(true);
+    setTerminalFocus((value) => value + 1);
+  }, []);
+
+  const hideTerminal = useCallback(() => {
+    setTerminalOpen(false);
+    returnFocus.current?.focus();
+  }, []);
+
+  const toggleTerminal = terminalOpen ? hideTerminal : openTerminal;
+  const terminalPanel = useRef<TerminalPanelHandle>(null);
+
+  // 编辑器和终端都会消费按键，面板开关需要在捕获阶段处理。
+  useEffect(() => {
+    if (!isDesktopApp()) return;
+    const handleToggle = (event: KeyboardEvent) => {
+      const inside = event.target instanceof Element && !!event.target.closest("[data-terminal]");
+      const action = terminalShortcut(event, inside, terminalOpen);
+      if (action !== "toggle" && action !== "focus") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (event.repeat) return;
+      if (action === "focus") openTerminal();
+      else toggleTerminal();
+    };
+    window.addEventListener("keydown", handleToggle, true);
+    return () => window.removeEventListener("keydown", handleToggle, true);
+  }, [openTerminal, terminalOpen, toggleTerminal]);
+
   // 桌面端全局快捷键支持 (Ctrl/Cmd+N 新建, Ctrl/Cmd+1/2 切换视图, Ctrl/Cmd+B 切换成果面板, Ctrl/Cmd+[ 折叠侧边栏, Ctrl/Cmd+, 打开设置, Esc 关闭设置)
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof Element && e.target.closest("[data-terminal]")) return;
       const isModifier = e.ctrlKey || e.metaKey;
       if (isModifier && e.key.toLowerCase() === "k") {
         e.preventDefault();
-        if (!e.repeat) setPaletteOpen((open) => !open);
+        if (!e.repeat) togglePalette(isDesktopApp() ? ">" : "");
         return;
+      }
+
+      // 浏览器版没有本地文件，Ctrl+P 留给浏览器打印
+      if (isModifier && !e.altKey && isDesktopApp()) {
+        const query = e.key.toLowerCase() === "p" ? (e.shiftKey ? ">" : "")
+          : e.shiftKey && e.key.toLowerCase() === "f" ? `%${selectedText()}` : undefined;
+        if (query !== undefined) {
+          e.preventDefault();
+          if (!e.repeat) togglePalette(query);
+          return;
+        }
       }
 
       if (isModifier && (e.key === "n" || e.key === "N")) {
         e.preventDefault();
         if (e.repeat) return;
-        void props.onNewChat();
+        void startNewChat();
         return;
       }
 
@@ -321,7 +463,7 @@ export function DesktopLayout(props: SharedViewProps) {
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
     };
-  }, [handleOpenSettings, props, settingsOpen, switchCenterView, toggleRightPane, toggleSidebar]);
+  }, [handleOpenSettings, props, settingsOpen, startNewChat, switchCenterView, togglePalette, toggleRightPane, toggleSidebar]);
 
   /* ── 拖拽回调 ─────────────────────────────────────── */
 
@@ -377,14 +519,28 @@ export function DesktopLayout(props: SharedViewProps) {
   }, [props]);
 
   const paletteJa = props.controller.locale === "ja-JP";
-  const paletteCommands: PaletteCommand[] = [
-    ...props.conversations.map((conversation) => ({ id: `chat-${conversation.id}`, label: conversation.title, group: paletteJa ? "会話" : "对话", run: () => { void props.controller.selectConversation(conversation.id); switchCenterView("chat"); } })),
-    ...props.llmEntries.filter((entry) => entry.disabled !== true).map((entry) => ({ id: `model-${entry.id}`, label: entry.model || entry.provider, group: paletteJa ? "モデル" : "模型", run: () => { void props.onLlmActivate(entry.id); } })),
-    ...(paletteJa
-      ? ([ ["general", "一般"], ["models", "モデル"], ["browser", "ウェブ検索"], ["custom", "スキル"], ["shortcuts", "ショートカット"] ] as const)
-      : ([ ["general", "常规"], ["models", "模型"], ["browser", "联网搜索"], ["custom", "技能"], ["shortcuts", "快捷键"] ] as const)
-    ).map(([tab, label]) => ({ id: `settings-${tab}`, label, group: paletteJa ? "設定" : "设置", run: () => handleOpenSettings(tab) })),
-  ];
+
+  /** 把文字加到输入框末尾并转到对话，不发送 */
+  const quoteToComposer = (text: string, separator: string) => {
+    const draft = props.composerValue;
+    flushSync(() => {
+      switchCenterView("chat");
+      props.setComposerValue(draft === "" || (separator === " " && /\s$/u.test(draft)) ? draft + text : draft + separator + text);
+    });
+    const input = composerInput();
+    input?.focus();
+    input?.setSelectionRange(input.value.length, input.value.length);
+  };
+
+  const referenceFile = (text: string) => {
+    // 引用在对话所属的项目里读取，另一个项目的相对路径会读错或读不到
+    if (mentionWorkspace !== null && !sameWorkspace(mentionWorkspace, activeProject)) {
+      const name = getProjectDisplayName(mentionWorkspace, props.controller.locale);
+      props.showToast(paletteJa ? `この会話は ${name} のものです。別のプロジェクトのファイルは引用できません` : `当前对话属于 ${name}，不能引用其他项目的文件`, "error");
+      return;
+    }
+    quoteToComposer(text, " ");
+  };
 
   // AI 控制电脑期间由系统级全屏遮罩提示，按 Esc 取消控制
   useComputerControlSession(props.controller);
@@ -393,7 +549,9 @@ export function DesktopLayout(props: SharedViewProps) {
   /* ── 渲染 ─────────────────────────────────────────── */
 
   const effectiveSidebarWidth = sidebarCollapsed ? 0 : sidebarWidth;
-  const effectiveRightPaneWidth = Math.min(rightPaneWidth, Math.max(280, viewportWidth - effectiveSidebarWidth - 320));
+  // 编辑器视图里还有文件树，要多留一些宽度，代码才看得下
+  const centerMinimum = centerView === "editor" ? 720 : 320;
+  const effectiveRightPaneWidth = Math.min(rightPaneWidth, Math.max(280, viewportWidth - effectiveSidebarWidth - centerMinimum));
   const gridColumns = rightPaneOpen
     ? `${effectiveSidebarWidth}px minmax(0, 1fr) ${effectiveRightPaneWidth}px`
     : `${effectiveSidebarWidth}px minmax(0, 1fr)`;
@@ -406,10 +564,14 @@ export function DesktopLayout(props: SharedViewProps) {
         activeView={centerView}
         conversationTitle={props.controller.activeConversation?.title}
         copy={props.copy}
-        onNewChat={props.onNewChat}
-        onOpenSearch={() => setPaletteOpen(true)}
+        gitSnapshot={git.snapshot}
+        onOpenGit={openGit}
+        onNewChat={startNewChat}
+        onOpenSearch={() => openPalette(isDesktopApp() ? ">" : "")}
         onRenameConversation={props.onRename}
         onSwitchView={switchCenterView}
+        onToggleTerminal={toggleTerminal}
+        terminalOpen={terminalOpen}
         onToggleSidebar={toggleSidebar}
         onToggleRightPane={toggleRightPane}
         rightPaneOpen={rightPaneOpen}
@@ -437,10 +599,10 @@ export function DesktopLayout(props: SharedViewProps) {
                 onArchiveConversation={props.onArchive}
                 onDeleteConversation={props.onDelete}
                 onLocale={props.onLocale}
-                onNewChat={props.onNewChat}
+                onNewChat={startNewChat}
                 onOpenSettings={handleOpenSettings}
                 onRenameConversation={props.onRename}
-                onSelectConversation={props.controller.selectConversation}
+                onSelectConversation={showConversation}
                 onSelectRightTab={(tab) => { handleSelectRightTab(tab); setRightPaneOpen(tab !== "none"); }}
                 onSignOut={props.onSignOut}
                 onToggleTheme={handleToggleTheme}
@@ -464,14 +626,16 @@ export function DesktopLayout(props: SharedViewProps) {
           <div className="desktop-shell__chat">
             <OpenReviewContext.Provider value={handleOpenRightReview}>
               <OpenArtifactContext.Provider value={handleOpenArtifact}>
-                <DesktopChatArea
-                  {...props}
-                  onOpenSettings={handleOpenSettings}
-                  onRenameConversation={props.onRename}
-                  onToggleRightPane={toggleRightPane}
-                  rightPaneOpen={rightPaneOpen}
-                  resolvedTheme={resolved}
-                />
+                <OpenFileContext.Provider value={isDesktopApp() && mentionWorkspace !== null ? openMentionedFile : undefined}>
+                  <DesktopChatArea
+                    {...props}
+                    onOpenSettings={handleOpenSettings}
+                    onRenameConversation={props.onRename}
+                    onToggleRightPane={toggleRightPane}
+                    rightPaneOpen={rightPaneOpen}
+                    resolvedTheme={resolved}
+                  />
+                </OpenFileContext.Provider>
               </OpenArtifactContext.Provider>
             </OpenReviewContext.Provider>
           </div>
@@ -484,12 +648,31 @@ export function DesktopLayout(props: SharedViewProps) {
                 resolvedTheme={resolved}
                 hidden={centerView !== "editor"}
                 onOpenReview={handleOpenRightReview}
+                {...(isDesktopApp() ? { onReference: referenceFile } : {})}
+              />
+            </Suspense>
+          ) : null}
+          {terminalMounted && isDesktopApp() ? (
+            <Suspense fallback={null}>
+              <TerminalPanel
+                ref={terminalPanel}
+                open={terminalOpen}
+                focusRequest={terminalFocus}
+                workspace={activeProject}
+                theme={resolved}
+                ja={paletteJa}
+                onHide={hideTerminal}
+                onEmpty={() => {
+                  hideTerminal();
+                  setTerminalMounted(false);
+                }}
+                onReference={(text) => quoteToComposer(text, "\n\n")}
               />
             </Suspense>
           ) : null}
         </div>
 
-        {/* 右列：成果审阅与工件预览面板（Codex 风格差异审阅、工件画廊、工作区终端） */}
+        {/* 右列：成果审阅与工件预览面板 */}
         {rightPaneOpen ? (
           <div className="desktop-shell__details">
             <DragHandle
@@ -502,6 +685,7 @@ export function DesktopLayout(props: SharedViewProps) {
             <DesktopRightPane
               activeTab={rightPaneTab}
               {...(reviewRequest !== undefined ? { reviewRequest } : {})}
+              git={git}
               {...(artifactRequest !== undefined ? { artifactRequest } : {})}
               editorWorkspace={editorWorkspace}
               onClose={() => {
@@ -517,10 +701,10 @@ export function DesktopLayout(props: SharedViewProps) {
                 if (activeProject !== null) emitWorkspaceFilesChanged({ workspace: activeProject });
               }}
               onFixArtifact={handleFixArtifact}
-              onOpenFile={(path) => {
-                void editorWorkspace.openFile(path);
-                switchCenterView("editor");
-              }}
+              onOpenFile={(path) => void openProjectFile(path)}
+              {...(isDesktopApp() ? { onReferenceFile: (path: string) => referenceFile(`${formatFileReference(path)} `) } : {})}
+              onQuote={(text) => quoteToComposer(text, "\n\n")}
+              onOpenTerminal={openTerminal}
               onOpenReview={() => handleSelectRightTab("review")}
               onOpenSettings={handleOpenSettings}
               onSelectTab={handleSelectRightTab}
@@ -531,7 +715,81 @@ export function DesktopLayout(props: SharedViewProps) {
         ) : null}
       </div>
 
-      {paletteOpen ? <CommandPalette commands={paletteCommands} onClose={() => setPaletteOpen(false)} /> : null}
+      {palette !== null ? (
+        <DesktopPalette
+          key={palette.nonce}
+          state={{
+            ja: paletteJa,
+            desktop: isDesktopApp(),
+            project: activeProject,
+            recentProjects,
+            running: controller.runningConversations.has(controller.activeConversation?.id ?? ""),
+            executionMode: controller.agentMode,
+            dark: resolved === "dark",
+            ...(editorWorkspace.activeTab !== null ? { currentFile: editorWorkspace.activeTab.path } : {}),
+            models: props.llmEntries.filter((entry) => entry.disabled !== true).map((entry) => ({ id: entry.id, label: entry.model || entry.provider })),
+            ...(props.llmActiveEntryId !== undefined ? { activeModel: props.llmActiveEntryId } : {}),
+            conversations: props.conversations,
+            ...(controller.activeConversation !== undefined ? { activeConversation: controller.activeConversation.id } : {}),
+          }}
+          actions={{
+            newChat: () => void startNewChat(),
+            selectConversation: (id) => void showConversation(id),
+            showView: switchCenterView,
+            toggleSidebar,
+            toggleRightPane,
+            toggleTerminal,
+            newTerminal: () => { terminalPanel.current?.create(); openTerminal(); },
+            pickProject: () => void projectManager.pickAndOpenProject(),
+            openProject: (path) => void projectManager.switchProject(path),
+            openReview: () => handleOpenRightReview(),
+            openGit,
+            reloadFile: () => {
+              const tab = editorWorkspace.activeTab;
+              if (tab === null) return;
+              if (editorWorkspace.isSaved(tab.key, tab.content)) void reloadFile(tab);
+              else setDiscarding(tab);
+            },
+            setExecutionMode: controller.setExecutionMode,
+            selectModel: (id) => void props.onLlmActivate(id),
+            toggleTheme: handleToggleTheme,
+            stop: () => void controller.stop(),
+            openSettings: handleOpenSettings,
+            openPalette,
+          }}
+          workspace={activeProject}
+          initialQuery={palette.query}
+          {...(editorWorkspace.activeTab !== null
+            ? { currentFile: { path: editorWorkspace.activeTab.path, lines: editorWorkspace.activeTab.content.split("\n").length } }
+            : {})}
+          onOpenFile={openProjectFile}
+          onPickProject={() => void projectManager.pickAndOpenProject()}
+          onClose={closePalette}
+        />
+      ) : null}
+      <ConfirmDialog
+        open={discarding !== null}
+        danger
+        title={paletteJa ? `${discarding?.path ?? ""} の未保存の変更を破棄しますか？` : `放弃对 ${discarding?.path ?? ""} 的未保存修改？`}
+        message={paletteJa ? "エディターの内容はディスク上のファイルに置き換えられます。" : "编辑器里的内容会换成磁盘上的版本。"}
+        cancelLabel={paletteJa ? "キャンセル" : "取消"}
+        confirmLabel={paletteJa ? "破棄して再読み込み" : "放弃并重新加载"}
+        onConfirm={() => {
+          if (discarding !== null) void reloadFile(discarding);
+          setDiscarding(null);
+        }}
+        onCancel={() => setDiscarding(null)}
+      />
+      <ExitGuard
+        ja={paletteJa}
+        unsavedTabs={editorWorkspace.unsavedTabs}
+        running={controller.runningConversations.size}
+        onSave={editorWorkspace.saveTab}
+        onSaveFailed={(names) => {
+          switchCenterView("editor");
+          props.showToast(paletteJa ? `${names} を保存できなかったため、終了を取り消しました` : `${names} 没有保存成功，已取消退出`, "error");
+        }}
+      />
       {/* 现代化双栏设置中心 Modal */}
       {settingsOpen ? (
         <Suspense fallback={null}>

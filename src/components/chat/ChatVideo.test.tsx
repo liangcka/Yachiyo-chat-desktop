@@ -28,7 +28,7 @@ describe("消息中的视频", () => {
 
   it("句中的远程链接保留文字并在段落后接播放器，不走本地放行", () => {
     render(<MarkdownContent text="预览：https://cdn.test/v.webm" isAssistant />);
-    expect(screen.getByText("预览：https://cdn.test/v.webm")).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "https://cdn.test/v.webm" }).closest("p")).toHaveTextContent("预览：https://cdn.test/v.webm");
     expect(screen.getByLabelText("视频")).toHaveAttribute("src", "https://cdn.test/v.webm");
     expect(bridge.allowAssetFiles).not.toHaveBeenCalled();
   });

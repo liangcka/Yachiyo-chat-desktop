@@ -71,7 +71,7 @@ pub fn validated_base_url(request: &ClientChatRequest) -> Result<Option<&str>, S
         return Ok(None);
     };
     if !providers::openai_compat::is_valid_base_url(base_url) {
-        return Err("自定义端点需为 https:// 开头且不含空白".to_string());
+        return Err("自定义端点需为 https:// 开头且不含空白；http:// 只能用于本机服务".to_string());
     }
     if matches!(request.provider, Some(ProviderId::Claude | ProviderId::Gemini)) {
         return Err("自定义端点仅支持 OpenAI 兼容协议".to_string());
@@ -177,6 +177,11 @@ pub fn build_upstream_request(
     })
 }
 
+/// 带上原因的上游错误事件，措辞与 Agent 运行一致，界面据此给出对应的处理办法
+fn upstream_failure(error: String) -> String {
+    encode_client_event(&ClientStreamEvent::UpstreamError { message: agent::runtime::upstream_error_summary(&error) })
+}
+
 pub fn handle_chat_stream(
     client: reqwest::Client,
     fallback_client: Option<reqwest::Client>,
@@ -252,9 +257,7 @@ pub fn handle_chat_stream(
                     Ok(res) => res,
                     Err(fallback_err) => {
                         error!("备用 HTTP 客户端上游网络错误: {}", fallback_err);
-                        yield Ok(encode_client_event(&ClientStreamEvent::Error {
-                            code: "PROVIDER_STREAM_ERROR".to_string(),
-                        }));
+                        yield Ok(upstream_failure(format!("上游网络错误: {fallback_err}")));
                         return;
                     }
                 }
@@ -283,9 +286,7 @@ pub fn handle_chat_stream(
             Ok(res) => res,
             Err(err) => {
                 error!("Upstream network error: {}", err);
-                yield Ok(encode_client_event(&ClientStreamEvent::Error {
-                    code: "PROVIDER_STREAM_ERROR".to_string(),
-                }));
+                yield Ok(upstream_failure(format!("上游网络错误: {err}")));
                 return;
             }
         };
@@ -294,9 +295,7 @@ pub fn handle_chat_stream(
             let status = upstream_res.status();
             let err_text = upstream_res.text().await.unwrap_or_default();
             error!("Upstream returned error status {}: {}", status, err_text);
-            yield Ok(encode_client_event(&ClientStreamEvent::Error {
-                code: "PROVIDER_STREAM_ERROR".to_string(),
-            }));
+            yield Ok(upstream_failure(format!("上游返回错误 {status}: {err_text}")));
             return;
         }
 
@@ -312,9 +311,7 @@ pub fn handle_chat_stream(
                 Ok(bytes) => bytes,
                 Err(err) => {
                     error!("Error reading upstream chunk: {}", err);
-                    yield Ok(encode_client_event(&ClientStreamEvent::Error {
-                        code: "PROVIDER_STREAM_ERROR".to_string(),
-                    }));
+                    yield Ok(upstream_failure(format!("上游流读取失败: {err}")));
                     return;
                 }
             };

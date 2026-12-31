@@ -50,7 +50,11 @@ tempfile = "3"
 zip = { version = "4.6", default-features = false }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+# 底部终端的伪终端：Windows 用 ConPTY，其余桌面系统用 openpty
+portable-pty = "0.9"
 tauri-plugin-global-shortcut = "2.4.1"
+# 窗口不在前台时，用系统通知提示任务完成或需要审批
+tauri-plugin-notification = "2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.60", features = [

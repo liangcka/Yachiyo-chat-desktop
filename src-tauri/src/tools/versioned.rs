@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 /// 每个工作区保留的界面写入备份条数
 const MAX_BACKUPS: usize = 200;
 const UTF8_BOM: &[u8] = &[0xef, 0xbb, 0xbf];
@@ -76,6 +76,22 @@ fn read_target(target: &Path) -> Result<FileSnapshot, String> {
 
 pub const VERSION_CONFLICT: &str = "FILE_VERSION_CONFLICT";
 
+fn version_conflict(path: &str) -> String {
+    format!("{VERSION_CONFLICT}: 文件 '{path}' 已在别处被修改，为避免覆盖他人的改动已停止写入。请重新加载后再操作。")
+}
+
+/// 用备好的文件替换目标，没有则删除目标。备份与写临时文件需要时间，网络盘上更久，
+/// 所以动手之前再核对一次，不覆盖这期间别处存入的内容
+fn replace(target: &Path, current: &FileSnapshot, temporary: Option<&Path>, path: &str) -> Result<(), String> {
+    if !read_target(target).is_ok_and(|now| now == *current) {
+        return Err(version_conflict(path));
+    }
+    match temporary {
+        Some(temporary) => fs::rename(temporary, target).map_err(|error| format!("写入文件失败: {error}")),
+        None => fs::remove_file(target).map_err(|error| format!("删除文件失败: {error}")),
+    }
+}
+
 /// 写入（或删除）文件：当前版本必须与调用方看到的版本一致，否则拒绝覆盖并报告冲突。
 /// 覆盖或删除之前，把原内容存入备份，界面可以据此恢复。返回写入后的摘要（删除时为 None）
 pub fn write_checked(
@@ -88,7 +104,7 @@ pub fn write_checked(
     let target = crate::tools::fs::resolve_tool_path(path, workspace)?;
     let current = read_target(&target)?;
     if current.digest().as_deref() != expected {
-        return Err(format!("{VERSION_CONFLICT}: 文件 '{path}' 已在别处被修改，为避免覆盖他人的改动已停止写入。请重新加载后再操作。"));
+        return Err(version_conflict(path));
     }
     if current.bytes.as_deref() == content {
         return Ok(current.digest());
@@ -108,16 +124,14 @@ pub fn write_checked(
                     let _ = fs::set_permissions(&temporary, metadata.permissions());
                 }
             }
-            fs::rename(&temporary, &target).map_err(|error| {
+            if let Err(error) = replace(&target, &current, Some(&temporary), path) {
                 let _ = fs::remove_file(&temporary);
-                format!("写入文件失败: {error}")
-            })?;
+                return Err(error);
+            }
             Ok(Some(digest(bytes)))
         }
         None => {
-            if current.bytes.is_some() {
-                fs::remove_file(&target).map_err(|e| format!("删除文件失败: {e}"))?;
-            }
+            replace(&target, &current, None, path)?;
             Ok(None)
         }
     }
@@ -198,4 +212,29 @@ pub fn normalize_relative(workspace: &Path, path: &str) -> Result<String, String
     let target = crate::tools::fs::resolve_tool_path(path, workspace)?;
     let root = canonical_workspace(workspace)?;
     relative_string(&target, &root)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 备份与写临时文件期间别处存入了新内容
+    #[test]
+    fn a_version_saved_during_the_write_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (target, temporary) = (dir.path().join("a.txt"), dir.path().join("临时"));
+        fs::write(&target, "旧").unwrap();
+        let seen = read_target(&target).unwrap();
+        fs::write(&temporary, "界面里的内容").unwrap();
+        fs::write(&target, "别处存入的内容").unwrap();
+
+        for replacement in [Some(temporary.as_path()), None] {
+            assert!(replace(&target, &seen, replacement, "a.txt").unwrap_err().starts_with(VERSION_CONFLICT));
+            assert_eq!(fs::read_to_string(&target).unwrap(), "别处存入的内容");
+        }
+
+        let seen = read_target(&target).unwrap();
+        replace(&target, &seen, Some(&temporary), "a.txt").unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "界面里的内容");
+    }
 }

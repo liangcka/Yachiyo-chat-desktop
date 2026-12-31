@@ -40,10 +40,13 @@ pub fn encode_client_event(event: &ClientStreamEvent) -> String {
         ClientStreamEvent::ToolOutput { id, stream, text } => {
             format!("event: tool_output\ndata: {}\n\n", json!({ "id": id, "stream": stream, "text": text }))
         }
-        ClientStreamEvent::ToolResult { id, name, output, is_error, duration_ms, command } => {
+        ClientStreamEvent::ToolResult { id, name, output, is_error, duration_ms, command, declined } => {
             let mut payload = json!({ "id": id, "name": name, "output": output, "isError": is_error, "durationMs": duration_ms });
             if let Some(command) = command {
                 payload["command"] = command.clone();
+            }
+            if *declined {
+                payload["declined"] = json!(true);
             }
             format!("event: tool_result\ndata: {}\n\n", payload)
         }

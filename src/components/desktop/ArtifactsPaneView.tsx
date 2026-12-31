@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useLocale } from "../../i18n/locale-context";
 import {
   AlertTriangle,
+  Ban,
   Check,
   CheckCircle2,
   Code2,
@@ -67,6 +68,8 @@ function StatusIcon({ projection, ja }: { projection: ToolProjection; ja: boolea
       return <XCircle size={12} className="artifact-card__status-icon artifact-card__status-icon--error" aria-label={ja ? "失敗" : "失败"} />;
     case "running":
       return <Loader2 size={12} className="artifact-card__status-icon artifact-card__status-icon--running" aria-label={ja ? "実行中" : "运行中"} />;
+    case "declined":
+      return <Ban size={12} className="artifact-card__status-icon" aria-label={ja ? "拒否しました" : "已拒绝"} />;
     case "cancelled":
     case "unknown":
       return (
@@ -167,7 +170,7 @@ function extractActivityArtifacts(
           ...(projection.path !== undefined ? { subtitle: projection.path, filePath: projection.path } : {}),
           step,
           projection,
-          ...(reviewTarget !== undefined ? { reviewTarget } : {}),
+          ...(reviewTarget !== undefined ? { reviewTarget: { ...reviewTarget, path: projection.path } } : {}),
         });
       } else if (projection.kind === "command") {
         items.push({

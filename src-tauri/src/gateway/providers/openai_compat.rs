@@ -14,12 +14,12 @@ pub fn is_openai_reasoning_model(model: &str) -> bool {
     model.starts_with("gpt-5") || model.starts_with("gpt-6")
 }
 
-/// 自定义端点校验，与 Web 端 validation 一致：https 起始、无空白、不超过 2048 字符
+/// 自定义端点校验：https 起始、无空白、不超过 2048 字符。Web 端的规则相同，
+/// 但桌面网关能访问本机，因此额外允许本机服务使用 http
 pub fn is_valid_base_url(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 2048
-        && value.starts_with("https://")
+    value.len() <= 2048
         && !value.chars().any(char::is_whitespace)
+        && (value.starts_with("https://") || (value.starts_with("http://") && compat_vendor::is_loopback_endpoint(value)))
 }
 
 /// 端点解析，与 Web 端 resolveEndpoint 一致：自定义 baseUrl 剥掉尾部斜杠后拼 /chat/completions
@@ -105,7 +105,7 @@ pub fn build_openai_compat_body_for(
     // reasoning_effort，官方规则只在未自定义 baseUrl 时生效。思考 token 计入输出预算，摘要预算与 Web 端对齐
     let openai_official = config.id == ProviderId::Openai && request.base_url.is_none();
     let max_tokens_field = if openai_official { "max_completion_tokens" } else { "max_tokens" };
-    if let Some(RequestMode::Summary) = request.mode {
+    if let Some(RequestMode::Summary | RequestMode::Commit) = request.mode {
         body[max_tokens_field] = json!(4096);
     } else if let Some(RequestMode::Title) = request.mode {
         body[max_tokens_field] = json!(512);
@@ -123,7 +123,7 @@ pub fn build_openai_compat_body_for(
 
     // 标题与摘要的输出预算很小，DeepSeek 默认开启的思考会先耗尽预算导致正文为空，
     // 辅助请求一律关闭思考（对齐 DSH 辅助调用的 thinking.disabled）
-    let auxiliary = matches!(request.mode, Some(RequestMode::Summary | RequestMode::Title));
+    let auxiliary = request.mode.is_some_and(RequestMode::is_auxiliary);
     if deepseek && auxiliary {
         body["thinking"] = json!({ "type": "disabled" });
     }

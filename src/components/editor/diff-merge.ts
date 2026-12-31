@@ -1,61 +1,4 @@
-import { applyPatch, reversePatch, structuredPatch } from "diff";
-
-/* ── git status --short 解析 ─────────────────────────────── */
-
-export type GitChangeStatus = "modified" | "added" | "deleted";
-
-export interface GitChangeEntry {
-  /** 仓库相对路径（`/` 分隔） */
-  path: string;
-  status: GitChangeStatus;
-}
-
-/**
- * 解析 `git status --short` 输出。
- * XY 两列（X=index / Y=worktree）取信息量更高的一侧：
- * D > A > M；`??` 归入 added（新文件），`!!` ignored 与 rename 详情跳过。
- */
-export function parseGitStatusShort(output: string): GitChangeEntry[] {
-  const entries: GitChangeEntry[] = [];
-  for (const rawLine of output.split("\n")) {
-    const line = rawLine.trimEnd();
-    if (line.length === 0) continue;
-
-    const x = line[0];
-    const y = line[1];
-    if (x === undefined || y === undefined || x === "!" || y === "!") continue;
-
-    const pathPart = line.slice(3);
-    if (pathPart.length === 0) continue;
-
-    // rename 记录 `old -> new`：本期按新路径的 modified 处理
-    const arrowIndex = pathPart.indexOf(" -> ");
-    const path = (arrowIndex >= 0 ? pathPart.slice(arrowIndex + 4) : pathPart)
-      .replace(/\\/g, "/")
-      .replace(/^"|"$/g, "");
-
-    // 未跟踪（??）单独判级；其余按 XY 列取信息量更高的一侧
-    const status = x === "?" || y === "?" ? "added" : pickStatus(x) ?? pickStatus(y);
-    if (status === undefined || path.length === 0) continue;
-    entries.push({ path, status });
-  }
-  return entries;
-}
-
-function pickStatus(code: string): GitChangeStatus | undefined {
-  switch (code) {
-    case "D":
-      return "deleted";
-    case "A":
-      return "added";
-    case "M":
-    case "R":
-    case "C":
-      return "modified";
-    default:
-      return undefined;
-  }
-}
+import { applyPatch, diffLines, reversePatch, structuredPatch } from "diff";
 
 /* ── hunk 模型与计算 ─────────────────────────────────────── */
 
@@ -75,10 +18,13 @@ export interface ReviewHunk {
 }
 
 const HUNK_CONTEXT = 3;
+/** 逐行比较最多占用界面这么久（毫秒） */
+const HUNK_TIMEOUT = 800;
 
-export function toReviewHunks(original: string, modified: string): ReviewHunk[] {
-  const patch = structuredPatch("", "", original, modified, "", "", { context: HUNK_CONTEXT });
-  return patch.hunks.map((hunk) => ({
+/** 逐块差异。整份重新生成的大文件（锁文件、数据文件）可能算不完，此时返回 undefined，调用方只提供整个文件的操作 */
+export function toReviewHunks(original: string, modified: string): ReviewHunk[] | undefined {
+  const patch = structuredPatch("", "", original, modified, "", "", { context: HUNK_CONTEXT, timeout: HUNK_TIMEOUT });
+  return patch?.hunks.map((hunk) => ({
     oldStart: hunk.oldStart,
     newStart: hunk.newStart,
     // `\ No newline at end of file` 为 jsdiff 的元信息行，不属于内容，直接丢弃
@@ -89,6 +35,30 @@ export function toReviewHunks(original: string, modified: string): ReviewHunk[] 
         text: line.slice(1),
       })),
   }));
+}
+
+export interface LineCount {
+  readonly added: number;
+  readonly removed: number;
+}
+
+/** 差异过大时放弃计算，不占住界面 */
+const COUNT_LIMITS = { maxEditLength: 1500, timeout: 50 };
+
+/** 统计增删行数；差异过大、算不完时返回 undefined，调用方不得当作零 */
+export function countChangedLines(before: string, after: string): LineCount | undefined {
+  const lineCount = (text: string): number => (text === "" ? 0 : text.split("\n").length - (text.endsWith("\n") ? 1 : 0));
+  // 整份新增或删除不必比较
+  if (before === "" || after === "") return { added: lineCount(after), removed: lineCount(before) };
+  const parts = diffLines(before, after, COUNT_LIMITS);
+  if (parts === undefined) return undefined;
+  let added = 0;
+  let removed = 0;
+  for (const part of parts) {
+    if (part.added) added += part.count;
+    else if (part.removed) removed += part.count;
+  }
+  return { added, removed };
 }
 
 /* ── 按块撤销 ─────────────────────────────────────────── */

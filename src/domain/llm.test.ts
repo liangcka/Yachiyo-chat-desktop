@@ -9,6 +9,7 @@ import {
   getProviderMeta,
   isProviderId,
   isValidApiKey,
+  isValidBaseUrl,
   lookupModelContextWindow,
   resolveModelContextWindow,
   customModelRequestOptions,
@@ -100,6 +101,20 @@ describe("isValidApiKey", () => {
     expect(isValidApiKey("含中文的key-abcdefghij")).toBe(false);
     // 内部会 trim，两侧空格不影响判定
     expect(isValidApiKey("  " + "a".repeat(20) + "  ")).toBe(true);
+  });
+});
+
+describe("isValidBaseUrl", () => {
+  it("本机之外必须使用 https，桌面版的本机服务可以使用 http", () => {
+    expect(isValidBaseUrl("https://api.example.com/v1", false)).toBe(true);
+    for (const url of ["http://localhost:11434/v1", "http://127.0.0.1:1234/v1", "http://[::1]:8080/v1"]) {
+      expect(isValidBaseUrl(url, true)).toBe(true);
+      expect(isValidBaseUrl(url, false)).toBe(false);
+    }
+    for (const url of [
+      "http://192.168.1.5:11434/v1", "http://localhost.example.com/v1", "http://localhost@example.com/v1",
+      "http://127.0.0.1.example.com/v1", "ftp://localhost/v1", "localhost:11434/v1", "http://localhost /v1", "",
+    ]) expect(isValidBaseUrl(url, true)).toBe(false);
   });
 });
 

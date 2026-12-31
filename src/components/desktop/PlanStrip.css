@@ -1,9 +1,10 @@
 /* 待办清单栏 PlanStrip（对齐 DSH todo-write 任务呈现） */
 
+/* 宽度与输入框一致：输入区左右各留 24px，窗口变窄时两者一起收 */
 .plan-strip {
-  width: 100%;
+  width: calc(100% - 48px);
   max-width: var(--dsh-composer-card-max-width);
-  margin: 0 auto 0.5rem;
+  margin: 0 auto;
   border: 1px solid var(--dsw-alias-border-l1, rgba(255, 255, 255, 0.1));
   border-radius: var(--radius-card, 8px);
   background: var(--dsw-alias-bg-layer-2);
@@ -27,29 +28,40 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
-.plan-strip__icon-badge {
+.plan-strip__moon {
+  position: relative;
   display: flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--text-primary);
 }
 
-.plan-strip__spinner {
-  animation: plan-strip-spin 1.2s linear infinite;
-  color: var(--text-muted);
+/* 进行中轻微呼吸；全部完成时月晕亮起一次 */
+.plan-strip__moon--active {
+  animation: plan-strip-breathe 2.8s var(--ease-in-out) infinite alternate;
 }
 
-@keyframes plan-strip-spin {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+.plan-strip__moon--full::before {
+  position: absolute;
+  inset: -5px;
+  border-radius: 50%;
+  background: radial-gradient(circle, var(--moon-lit) 30%, transparent 70%);
+  content: "";
+  opacity: 0;
+  animation: plan-strip-glow 1.8s var(--ease-out);
 }
 
-.plan-strip__icon--done {
-  color: #34d399;
+@keyframes plan-strip-breathe {
+  from { opacity: 1; }
+  to { opacity: 0.55; }
 }
 
-.plan-strip__icon--pending {
-  color: var(--text-dim);
+@keyframes plan-strip-glow {
+  35% { opacity: 0.45; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .plan-strip__moon--active,
+  .plan-strip__moon--full::before {
+    animation: none;
+  }
 }
 
 .plan-strip__summary {
@@ -75,7 +87,7 @@
 }
 
 .plan-strip__completed-label {
-  color: #34d399;
+  color: var(--diff-add-text);
   font-size: 0.78rem;
 }
 

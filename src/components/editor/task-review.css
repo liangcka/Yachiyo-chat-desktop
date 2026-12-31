@@ -1,0 +1,312 @@
+/* 本次任务的改动审阅。按面板自身宽度排布：窄时文件列表在上、差异占满宽度，宽时左右两栏 */
+.task-review {
+  container: task-review / inline-size;
+}
+
+.task-review__summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 42px;
+  box-sizing: border-box;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.task-review__summary > .moon-phase {
+  flex: none;
+}
+
+.task-review__done {
+  color: var(--diff-add-text);
+  font-weight: 600;
+}
+
+.task-review__conflicts {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.task-review__overall {
+  display: flex;
+  gap: 6px;
+  margin-left: auto;
+  white-space: nowrap;
+}
+
+.task-review__body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.task-review__body > .review-content {
+  flex: 1;
+}
+
+.task-review > .task-review__notice {
+  flex: none;
+  margin: 0;
+  padding: 8px 12px;
+  border-width: 1px 0 0;
+  border-radius: 0;
+}
+
+.task-review__files {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  max-height: 38%;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.task-review__toggle {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 12px;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-review__toggle:hover {
+  color: var(--dsw-alias-label-primary);
+}
+
+.task-review__toggle > svg:first-child {
+  transition: transform var(--motion-duration-fast) var(--ease-out);
+}
+
+.task-review__toggle[aria-expanded="false"] > svg:first-child {
+  transform: rotate(-90deg);
+}
+
+.task-review__list {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+}
+
+.task-review__file {
+  display: grid;
+  grid-template-columns: 17px minmax(0, auto) minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 2px 8px;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 5px 6px;
+  border: 0;
+  border-radius: var(--yx-radius-sm);
+  background: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: inherit;
+  font-size: 11.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.task-review__file:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.task-review__file[aria-current="true"] {
+  background: var(--yx-alias-interactive-bg-hover-accent);
+}
+
+.task-review__toggle:focus-visible,
+.task-review__file:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+.task-review__name,
+.task-review__directory,
+.task-review__directory > span {
+  overflow: hidden;
+  font-family: var(--ds-font-family-code);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.task-review__name {
+  color: var(--dsw-alias-label-primary);
+  font-size: 12px;
+}
+
+/* 放不下几个字时整段目录换到看不见的第二行，不留一两个残缺的字母 */
+.task-review__directory {
+  display: flex;
+  flex-wrap: wrap;
+  height: 1.5em;
+  line-height: 1.5;
+}
+
+.task-review__directory::before {
+  content: "";
+  height: 100%;
+}
+
+.task-review__directory > span {
+  flex: 1 1 3.5em;
+  min-width: 0;
+}
+
+/* 已撤销的改动不再存在于工作区 */
+.task-review__file[data-state="reverted"] .task-review__name {
+  color: var(--dsw-alias-label-tertiary);
+  text-decoration: line-through;
+}
+
+.task-review__count {
+  justify-self: end;
+  white-space: nowrap;
+}
+
+.task-review__state {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 52px;
+  white-space: nowrap;
+}
+
+.task-review__file[data-state="reviewed"] .task-review__state {
+  color: var(--diff-add-text);
+}
+
+.task-review__file[data-state="conflict"] .task-review__state {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.task-review__head {
+  flex: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--dsw-alias-border-l1);
+}
+
+.task-review__path {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 12px;
+}
+
+.task-review__source {
+  flex: none;
+  margin-left: auto;
+  font-size: 11.5px;
+}
+
+.task-review__tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-left: -6px;
+}
+
+.task-review__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.task-review__actions button {
+  white-space: nowrap;
+}
+
+.task-review .review-primary-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: progress;
+}
+
+.task-review__pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font-family: var(--dsw-font-family);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.task-review__pick input {
+  margin: 0;
+  accent-color: var(--dsw-alias-state-error-primary);
+}
+
+/* 读取很快时不闪一下转圈 */
+.task-review__loading {
+  animation: task-review-appear 160ms 240ms both;
+}
+
+@keyframes task-review-appear {
+  from {
+    opacity: 0;
+  }
+}
+
+.task-review__conflict {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 8px 12px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.task-review__conflict > svg {
+  flex: none;
+  margin-top: 3px;
+}
+
+@container task-review (width >= 640px) {
+  .task-review__body[data-files="open"] {
+    flex-direction: row;
+  }
+
+  .task-review__body[data-files="open"] > .task-review__files {
+    width: 250px;
+    max-height: none;
+    border-right: 1px solid var(--dsw-alias-border-l1);
+    border-bottom: 0;
+  }
+
+  /* 分两行：文件名与行数，目录与状态 */
+  .task-review__body[data-files="open"] .task-review__file {
+    grid-template-columns: 17px minmax(0, 1fr) auto;
+    padding-block: 7px;
+  }
+
+  .task-review__body[data-files="open"] .task-review__count {
+    grid-area: 1 / 3;
+  }
+
+  .task-review__body[data-files="open"] .task-review__directory {
+    grid-area: 2 / 2;
+  }
+
+  .task-review__body[data-files="open"] .task-review__state {
+    grid-area: 2 / 3;
+    justify-content: flex-end;
+  }
+}

@@ -2,6 +2,9 @@ import { useContext, useEffect, useState } from "react";
 import type { AgentRunRecord, Locale } from "../../domain/chat";
 import { listRunChanges, type RunFileChange } from "../../services/desktop-bridge";
 import { subscribeWorkspaceFilesChanged } from "../../services/workspace-events";
+import { LineCounts } from "../editor/LineCounts";
+import { PathLabel } from "../editor/PathLabel";
+import { totalLineCount, useRunLineCounts } from "../editor/run-line-counts";
 import { OpenReviewContext } from "./review-context";
 import { runChangeStateLabel } from "./run-change-state";
 import "../../styles/agent-tools.css";
@@ -47,6 +50,8 @@ export function FileChangeSummary({ paths, locale, run, settled }: {
     };
   }, [ledgerKey, runId, workspace]);
 
+  const counts = useRunLineCounts(workspace, runId, ledger);
+
   if (!settled) return null;
   const entries: ReadonlyArray<{ path: string; change?: RunFileChange }> = ledger !== undefined && ledger.length > 0
     ? ledger.map((change) => ({ path: change.path, change }))
@@ -56,11 +61,17 @@ export function FileChangeSummary({ paths, locale, run, settled }: {
   const title = ja ? `${entries.length} 個のファイルを変更` : `修改了 ${entries.length} 个文件`;
   const target = runId !== undefined && workspace !== null && ledger !== undefined && ledger.length > 0 ? { runId, workspace } : undefined;
   return <section className="file-change-summary" aria-label={title}>
-    <p className="file-change-summary__title">{title}</p>
+    <p className="file-change-summary__title">
+      {title}
+      {ledger !== undefined && ledger.length > 1 ? <LineCounts count={totalLineCount(ledger, counts)} ja={ja} /> : null}
+    </p>
     <ul>{entries.map(({ path, change }) => <li key={path}>
-      <code>{path}</code>
+      {target !== undefined && openReview !== undefined
+        ? <button type="button" className="file-change-summary__path" title={path} onClick={() => openReview({ ...target, path })}><PathLabel path={path} /></button>
+        : <code className="file-change-summary__path" title={path}><PathLabel path={path} /></code>}
+      <LineCounts count={counts.get(path) ?? undefined} ja={ja} />
       {change !== undefined && change.state !== "agent"
-        ? <span className={`file-change-summary__state file-change-summary__state--${change.state}`}>{runChangeStateLabel(change.state, ja)}</span>
+        ? <span className={`file-change-summary__state file-change-summary__state--${change.state}`}>{runChangeStateLabel(change, ja)}</span>
         : null}
       {change?.source === "command" ? <span className="file-change-summary__source">{ja ? "コマンド" : "命令产生"}</span> : null}
     </li>)}</ul>

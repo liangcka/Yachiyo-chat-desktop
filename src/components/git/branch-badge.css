@@ -1,0 +1,51 @@
+.branch-badge {
+  display: inline-flex;
+  flex: 0 1 auto;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+  max-width: 200px;
+  padding: 3px 6px;
+  border: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-muted);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background var(--ds-transition-duration-fast) var(--ds-ease-hover);
+}
+
+.branch-badge:hover {
+  background: var(--interactive-hover);
+  color: var(--text-primary);
+}
+
+.branch-badge svg {
+  flex: none;
+}
+
+.branch-badge__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.branch-badge__count {
+  flex: none;
+  min-width: 16px;
+  padding: 0 5px;
+  border-radius: 8px;
+  background: var(--interactive-hover);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 16px;
+  text-align: center;
+}
+
+/* 窗口很窄时先让出标题的位置，工作区 Git 仍可从右侧面板打开 */
+@media (max-width: 760px) {
+  .branch-badge {
+    display: none;
+  }
+}

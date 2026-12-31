@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import type { ChatMessage } from "../../domain/chat";
 import { FollowUpContext, OpenReviewContext } from "./review-context";
@@ -51,6 +51,31 @@ describe("运行恢复提示", () => {
     fireEvent.click(screen.getByRole("button", { name: "取消" }));
     expect(onRegenerate).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "重新尝试" }));
+    fireEvent.click(screen.getAllByRole("button", { name: "重新尝试" }).at(-1)!);
+    expect(onRegenerate).toHaveBeenCalledOnce();
+  });
+
+  it("写入和命令都已成功时，重新尝试也要先说明会再执行一遍；只读步骤和测试命令不用确认", () => {
+    const done = (id: string, name: string, args: object, command?: string): NonNullable<ChatMessage["toolSteps"]>[number] => ({
+      id, name, argumentsJson: JSON.stringify(args),
+      result: {
+        output: "", isError: false, durationMs: 1,
+        ...(command !== undefined ? { command: { executionId: id, command, cwd: "D:/alpha", exitCode: 0, exitConfirmed: true, endReason: "exited" as const, durationMs: 1, outputBytes: 1, truncated: false } } : {}),
+      },
+    });
+    const readOnly = [done("r1", "read_file", { path: "src/a.ts" }), done("t1", "run_command", { command: "npm test" }, "npm test")];
+    const first = renderNotice({ ...interrupted, toolSteps: readOnly });
+    fireEvent.click(screen.getByRole("button", { name: "重新尝试" }));
+    expect(first.onRegenerate).toHaveBeenCalledOnce();
+    cleanup();
+
+    const { onRegenerate } = renderNotice({
+      ...interrupted,
+      toolSteps: [...readOnly, done("w1", "write_file", { path: "src/a.ts" }), done("w2", "edit_file", { path: "src/a.ts" }), done("c1", "run_command", { command: "npm test && npm publish" }, "npm test && npm publish")],
+    });
+    fireEvent.click(screen.getByRole("button", { name: "重新尝试" }));
+    expect(onRegenerate).not.toHaveBeenCalled();
+    expect(screen.getByRole("alertdialog")).toHaveTextContent("已经完成的写入和命令会再执行一遍：src/a.ts、npm test && npm publish。");
     fireEvent.click(screen.getAllByRole("button", { name: "重新尝试" }).at(-1)!);
     expect(onRegenerate).toHaveBeenCalledOnce();
   });

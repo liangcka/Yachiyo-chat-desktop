@@ -1,0 +1,26 @@
+.path-label {
+  display: inline-flex;
+  min-width: 0;
+  max-width: 100%;
+  font-family: var(--ds-font-family-code);
+  white-space: nowrap;
+}
+
+.path-label__directory,
+.path-label__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* 只压缩目录；文件名自己就放不下时才会被截断 */
+.path-label__directory {
+  flex: 0 1 auto;
+  min-width: 0;
+  opacity: 0.8;
+}
+
+.path-label__name {
+  flex: none;
+  max-width: 100%;
+  color: var(--text-primary);
+}

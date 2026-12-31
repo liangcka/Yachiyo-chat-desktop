@@ -173,12 +173,9 @@ pub fn build_anthropic_body(
         request.current_time.as_deref(),
     );
 
-    let auxiliary = matches!(
-        request.mode,
-        Some(crate::types::RequestMode::Summary | crate::types::RequestMode::Title)
-    );
+    let auxiliary = request.mode.is_some_and(crate::types::RequestMode::is_auxiliary);
     // 思考 token 计入 max_tokens，辅助请求也需留出 low 档位的思考空间
-    let max_tokens = if let Some(crate::types::RequestMode::Summary) = request.mode {
+    let max_tokens = if let Some(crate::types::RequestMode::Summary | crate::types::RequestMode::Commit) = request.mode {
         4096
     } else if let Some(crate::types::RequestMode::Title) = request.mode {
         1024

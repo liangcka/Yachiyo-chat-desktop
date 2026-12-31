@@ -26,6 +26,7 @@ import { McpPanel } from "./McpPanel";
 import { PluginsPanel } from "./PluginsPanel";
 import { DesktopDiagnosticsSettings } from "./DesktopDiagnosticsSettings";
 import { QuickEntrySettings } from "./QuickEntrySettings";
+import { RunNoticeSettings } from "./RunNoticeSettings";
 import { SKILLS } from "../../skills";
 import { PROVIDER_METADATA } from "../../domain/llm";
 import {
@@ -863,6 +864,8 @@ export function SettingsModal({
                 </div>
               </div>
 
+              {desktop && <RunNoticeSettings locale={shared.controller.locale} />}
+
               {/* 3. 系统运行状态速览 */}
               <div className="settings-card-group">
                 <h4 className="settings-card-group__title">{t.statusGroup}</h4>
@@ -1361,9 +1364,17 @@ export function SettingsModal({
                     [
                       [t.scNewChat, "Ctrl + N"],
                       [t.scSwitchView, "Ctrl + 1 / 2"],
+                      ...(desktop ? [
+                        [shared.controller.locale === "ja-JP" ? "ターミナルの切り替え" : "切换终端", "Ctrl + `"],
+                        [shared.controller.locale === "ja-JP" ? "ターミナル外でパネルを切り替え" : "在终端外切换面板", "Ctrl + J"],
+                      ] : []),
                       [t.scToggleRightPane, "Ctrl + B"],
                       [t.scToggleSidebar, "Ctrl + ["],
                       [t.scPalette, "Ctrl + K"],
+                      ...(desktop ? [
+                        [shared.controller.locale === "ja-JP" ? "ファイル名で開く" : "按名字打开文件", "Ctrl + P"],
+                        [shared.controller.locale === "ja-JP" ? "プロジェクト内を検索" : "搜索项目内容", "Ctrl + Shift + F"],
+                      ] : []),
                       [t.scOpenSettings, "Ctrl + ,"],
                       [t.scEscape, "Esc"],
                     ] as const
@@ -1375,6 +1386,23 @@ export function SettingsModal({
                   ))}
                 </div>
               </div>
+
+              {desktop ? (
+                <div className="settings-card-group">
+                  <h4 className="settings-card-group__title">{shared.controller.locale === "ja-JP" ? "エディター" : "编辑器"}</h4>
+                  <div className="settings-shortcut-table">
+                    {(shared.controller.locale === "ja-JP"
+                      ? [["保存", "Ctrl + S"], ["タブを閉じる", "Ctrl + W"], ["選択したコードを会話に引用", "Ctrl + L"]] as const
+                      : [["保存", "Ctrl + S"], ["关闭标签页", "Ctrl + W"], ["把选中的代码引用到对话", "Ctrl + L"]] as const
+                    ).map(([name, keys]) => (
+                      <div className="settings-shortcut-row" key={keys}>
+                        <span className="settings-shortcut-name">{name}</span>
+                        <kbd className="settings-kbd">{keys}</kbd>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              ) : null}
 
               <div className="settings-card-group">
                 <h4 className="settings-card-group__title">{t.inputGroup}</h4>

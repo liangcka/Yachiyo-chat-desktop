@@ -50,7 +50,7 @@
 | B1 | ✅   | **无代码编辑器**。全项目无 Monaco/CodeMirror，无文件打开/查看/编辑 UI；`write_file` 只能模型盲写，用户无法审阅修改 —— **已实施（2026-09-02 阶段二落地，Monaco 多文件 Tab + Ctrl+S 保存 + 状态栏，`src/components/editor/EditorView.tsx`）** | `src/components/desktop/` 仅 2 个组件               |
 | B2 | ✅   | **无 diff 审阅**。`git_diff` 原始文本倒入日志区；无行级 diff、无逐块 accept/reject —— **已实施（2026-09-02 阶段二落地，hunk 卡片流逐块采纳 + Monaco DiffEditor 对比，`src/components/editor/DiffReviewPanel.tsx`）**         | `WorkspacePanel.tsx` L86-L92                    |
 | B3 | ✅   | **文件浏览仅一层平铺**。只列根目录，无递归树、无工作区搜索、无 `@` 文件引用 —— **已实施（2026-09-02 阶段二落地，递归懒加载文件树 + @ 引用注入对话，`src/components/desktop/FileTree.tsx`）**（工作区搜索仍缺，归阶段三增强）                                  | `WorkspacePanel.tsx` L29                        |
-| B4 | 🟠  | **终端非 PTY**。为"日志窗 + 单命令输入"，交互式命令不可用，无会话保持与命令历史                                                                                                                                     | `WorkspacePanel.tsx` L63-L76                    |
+| B4 | ✅ | **交互终端**。原生桌面使用 PTY 与 xterm.js，支持多会话、刷新重连、输出背压和引用到对话。 | `src-tauri/src/terminal/`、`src/components/terminal/` |
 | B5 | 🟠  | **布局是聊天应用三栏，非 IDE 骨架**。缺活动栏、面板 dock 体系、状态栏、命令面板（Ctrl+K/Ctrl+P）                                                                                                                     | `src/views/desktop/DesktopLayout.tsx` L196-L281 |
 | B6 | — | **Live2D 挂件已退出当前范围**。历史方案曾通过 React 动态加载；当前已移除加载组件和设置入口，不再作为待实施项。 | 见 [桌面使用指南](DESKTOP_GUIDE.md) |
 

@@ -2,7 +2,7 @@
 //!
 //! - 工具循环：按轮记录工具调用签名，末尾出现周期为 1～3 轮的完整重复即判定为循环。
 //!   调用与结果都相同说明模型看到的信息没有变化，重复 3 个周期即触发；结果在变（例如轮询）
-//!   时只看调用本身，放宽到 5 个周期。
+//!   时只看调用本身，放宽到 20 个周期。
 //! - 复读：流式思考或正文在近期窗口内反复出现同一段文本，属于解码退化，立即中断该轮。
 
 use std::collections::hash_map::DefaultHasher;
@@ -21,7 +21,8 @@ pub const TOOL_LOOP_NUDGE: &str = "\n\n[循环提醒] 你已连续多次执行�
 
 const MAX_PERIOD: usize = 3;
 const REPEATS_WITH_SAME_RESULT: usize = 3;
-const REPEATS_CALL_ONLY: usize = 5;
+const REPEATS_CALL_ONLY: usize = 20;
+const POLL_NUDGE: &str = "\n\n[等待提醒] 进度仍在变化，请拉长轮询间隔。电脑控制可用 wait 并增大 duration_ms，命令行可设置更长的超时，等待任务完成后再查询。";
 
 /// 判定结果
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,16 +40,15 @@ pub struct ToolLoopDetector {
     calls_only: Vec<u64>,
     consecutive_parse_failures: usize,
     nudged: bool,
+    polling: bool,
+    recent: Vec<(u64, u64)>,
 }
 
-fn fingerprint(calls: &[ToolInvocation], outputs: Option<&[String]>) -> u64 {
+fn fingerprint(calls: &[ToolInvocation]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    for (index, call) in calls.iter().enumerate() {
+    for call in calls {
         call.name.hash(&mut hasher);
         call.arguments.to_string().hash(&mut hasher);
-        if let Some(outputs) = outputs {
-            outputs.get(index).hash(&mut hasher);
-        }
     }
     hasher.finish()
 }
@@ -77,23 +77,60 @@ impl ToolLoopDetector {
         outputs: &[String],
         parse_failures: usize,
     ) -> ToolLoopVerdict {
+        self.record_observation(calls, outputs, parse_failures, parse_failures == 0, &[])
+    }
+
+    pub(super) fn nudge(&self) -> &'static str {
+        if self.polling { POLL_NUDGE } else { TOOL_LOOP_NUDGE }
+    }
+
+    pub(super) fn record_observation(
+        &mut self,
+        calls: &[ToolInvocation],
+        outputs: &[String],
+        parse_failures: usize,
+        succeeded: bool,
+        screens: &[Vec<u8>],
+    ) -> ToolLoopVerdict {
         if parse_failures > 0 {
             self.consecutive_parse_failures += 1;
         } else {
             self.consecutive_parse_failures = 0;
         }
-        self.with_results.push(fingerprint(calls, Some(outputs)));
-        self.calls_only.push(fingerprint(calls, None));
-        let looping = ends_with_cycle(&self.with_results, REPEATS_WITH_SAME_RESULT)
-            || ends_with_cycle(&self.calls_only, REPEATS_CALL_ONLY)
+        let call = fingerprint(calls);
+        let mut hasher = DefaultHasher::new();
+        outputs.hash(&mut hasher);
+        screens.hash(&mut hasher);
+        let result = hasher.finish();
+        // 进展要求成功执行近期周期之外的调用，并取得近期未见的结果。
+        // 提醒后仍保留这段基线，避免 A/B 交替或同一查询仅时间戳变化解开熔断。
+        if succeeded && parse_failures == 0 && self.recent.iter().all(|&(c, r)| c != call && r != result) {
+            self.nudged = false;
+        }
+        self.recent.push((call, result));
+        if self.recent.len() > MAX_PERIOD {
+            self.recent.remove(0);
+        }
+        let mut pair = DefaultHasher::new();
+        (call, result).hash(&mut pair);
+        self.with_results.push(pair.finish());
+        self.calls_only.push(call);
+        for history in [&mut self.with_results, &mut self.calls_only] {
+            if history.len() > MAX_PERIOD * REPEATS_CALL_ONLY {
+                history.remove(0);
+            }
+        }
+        let stalled = ends_with_cycle(&self.with_results, REPEATS_WITH_SAME_RESULT)
             || self.consecutive_parse_failures >= REPEATS_WITH_SAME_RESULT;
-        if !looping {
+        if !stalled && !ends_with_cycle(&self.calls_only, REPEATS_CALL_ONLY) {
             return ToolLoopVerdict::Progressing;
         }
-        if self.nudged {
+        // 排队后进度开始变化时，静止阶段的提醒不能取代首次延长等待的建议。
+        if self.nudged && (stalled || self.polling) {
             return ToolLoopVerdict::Stop;
         }
         self.nudged = true;
+        self.polling = !stalled;
         self.with_results.clear();
         self.calls_only.clear();
         self.consecutive_parse_failures = 0;
@@ -167,5 +204,23 @@ impl RepetitionDetector {
         distinct.sort_unstable();
         distinct.dedup();
         distinct.len() >= MIN_DISTINCT_CHARS && self.window.matches(sample).count() >= REPEAT_THRESHOLD
+    }
+}
+
+#[test]
+fn look_tracks_pixels_and_gives_wait_guidance() {
+    let mut detector = ToolLoopDetector::default();
+    let calls = [ToolInvocation {
+        id: "look".into(), name: "mcp__windows_mcp__look".into(), arguments: serde_json::json!({}),
+    }];
+    for i in 1..=20 {
+        let verdict = detector.record_observation(&calls, &["桌面".into()], 0, true, &[vec![i; 1024]]);
+        assert_eq!(verdict, if i == 20 { ToolLoopVerdict::Nudge } else { ToolLoopVerdict::Progressing });
+    }
+    assert!(detector.nudge().contains("duration_ms"));
+    assert!(detector.nudge().contains("超时"));
+    for i in 1..=3 {
+        let verdict = detector.record_observation(&calls, &["桌面".into()], 0, true, &[vec![20; 1024]]);
+        assert_eq!(verdict, if i == 3 { ToolLoopVerdict::Stop } else { ToolLoopVerdict::Progressing });
     }
 }

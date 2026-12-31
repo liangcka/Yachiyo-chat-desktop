@@ -1,4 +1,5 @@
-import type { Locale } from "../../domain/chat";
+import type { Locale, ToolStep } from "../../domain/chat";
+import { projectToolStep } from "../../domain/tool-projection";
 
 /**
  * 安全提取 URL 里的域名
@@ -11,6 +12,29 @@ function extractDomain(rawUrl: string): string {
   } catch {
     return rawUrl;
   }
+}
+
+/** 连续只读步骤合并后的一行摘要，例如“查看了 3 个文件，搜索 1 次”；反复读取同一个文件只算一个 */
+export function formatReadSummary(steps: ReadonlyArray<ToolStep>, locale: Locale): string {
+  const isJa = locale === "ja-JP";
+  const files = new Set<string>();
+  const directories = new Set<string>();
+  let searches = 0;
+  let git = 0;
+  for (const step of steps) {
+    const { kind, name, path } = projectToolStep(step);
+    if (kind === "search") searches += 1;
+    else if (kind === "git") git += 1;
+    else (name === "list_directory" ? directories : files).add(path ?? step.id);
+  }
+  const viewed = isJa
+    ? [files.size > 0 ? `${files.size} 個のファイル` : "", directories.size > 0 ? `${directories.size} 個のフォルダー` : ""].filter(Boolean).join("と ")
+    : [files.size > 0 ? `${files.size} 个文件` : "", directories.size > 0 ? `${directories.size} 个目录` : ""].filter(Boolean).join("和 ");
+  return [
+    viewed === "" ? "" : isJa ? `${viewed}を確認` : `查看了 ${viewed}`,
+    searches === 0 ? "" : isJa ? `${searches} 回検索` : `搜索 ${searches} 次`,
+    git === 0 ? "" : isJa ? `Git を ${git} 回確認` : `查看 Git ${git} 次`,
+  ].filter(Boolean).join(isJa ? "、" : "，");
 }
 
 /**

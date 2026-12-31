@@ -62,12 +62,6 @@ export interface WorkspaceEntry {
   isDir: boolean;
 }
 
-/** diff 审阅的 HEAD 基线（对应 Rust `HeadFile`；present=false 表示无 HEAD 或文件不在 HEAD） */
-export interface HeadFile {
-  present: boolean;
-  content: string;
-}
-
 /** 更新检查原始结果（对应 Rust `UpdateInfo`；仓库尚无正式版时 latestTag 为 null） */
 export interface DesktopUpdateInfo {
   currentVersion: string;
@@ -194,15 +188,64 @@ export async function searchWorkspaceFiles(
   }
 }
 
+export interface WorkspaceFileList {
+  files: string[];
+  /** 文件过多，清单不完整 */
+  truncated: boolean;
+}
 
-/** 读取文件在 git HEAD 的基线内容（diff 审阅 original 侧） */
-export async function readHeadFile(workspace: string, path: string): Promise<HeadFile | undefined> {
+/** 工作区文件清单（遵循忽略规则），供按名字打开文件时在界面侧即时筛选 */
+export async function listWorkspaceFiles(workspace: string): Promise<WorkspaceFileList | undefined> {
   if (!isDesktopApp()) return undefined;
   try {
     const { invoke } = await import("@tauri-apps/api/core");
-    return await invoke<HeadFile>("read_head_file", { workspace, path });
+    return await invoke<WorkspaceFileList>("list_workspace_files", { workspace });
   } catch {
     return undefined;
+  }
+}
+
+export interface ContentQuery {
+  text: string;
+  caseSensitive: boolean;
+  wholeWord: boolean;
+  regex: boolean;
+}
+
+/** 一处匹配：行列从 1 起算；start / end 是匹配在 text（该行摘录）中的位置 */
+export interface ContentMatch {
+  line: number;
+  column: number;
+  endColumn: number;
+  text: string;
+  start: number;
+  end: number;
+}
+
+export interface ContentFile {
+  path: string;
+  matches: ContentMatch[];
+}
+
+export interface ContentSummary {
+  matches: number;
+  files: number;
+  /** 达到上限，实际匹配可能更多 */
+  limited: boolean;
+}
+
+/** 搜索工作区内容，结果按文件逐批返回；再次调用会中止上一次搜索，空查询只用于中止 */
+export async function searchWorkspaceContent(
+  workspace: string,
+  query: ContentQuery,
+  onFiles: (files: ContentFile[]) => void,
+): Promise<ContentSummary | { error: string }> {
+  if (!isDesktopApp()) return { error: "仅桌面版支持搜索项目内容" };
+  try {
+    const { Channel, invoke } = await import("@tauri-apps/api/core");
+    return await invoke<ContentSummary>("search_workspace_content", { workspace, query, onFiles: new Channel(onFiles) });
+  } catch (error) {
+    return { error: String(error) };
   }
 }
 
@@ -218,12 +261,33 @@ export async function pickDesktopFolder(title = "Open workspace"): Promise<strin
   }
 }
 
-/** 安全退出并关闭桌面应用（在桌面端终止进程与窗口，在浏览器端优雅降级） */
-export async function exitDesktopApp(): Promise<boolean> {
+/** 有未保存的文件或正在运行的任务时打开：之后的退出请求会先通过 onExitRequested 交给界面确认 */
+export async function setExitGuard(active: boolean): Promise<void> {
+  if (!isDesktopApp()) return;
+  try {
+    await invokeDesktop("set_exit_guard", { active });
+  } catch {
+    /* 设置失败时按没有需要确认的内容处理 */
+  }
+}
+
+/** 守卫打开时，用户从标题栏、Alt+F4、任务栏或托盘请求退出 */
+export async function onExitRequested(callback: () => void): Promise<() => void> {
+  if (!isDesktopApp()) return () => {};
+  try {
+    const { listen } = await import("@tauri-apps/api/event");
+    return await listen("exit-requested", callback);
+  } catch {
+    return () => {};
+  }
+}
+
+/** 退出桌面应用；confirmed 表示用户已经确认，不再询问。浏览器端优雅降级 */
+export async function exitDesktopApp(confirmed = false): Promise<boolean> {
   if (isDesktopApp()) {
     try {
       const { invoke } = await import("@tauri-apps/api/core");
-      await invoke("exit_app");
+      await invoke("exit_app", { confirmed });
       return true;
     } catch {
       try {
@@ -597,6 +661,8 @@ export interface RunFileChange {
   source: "file_tool" | "command";
   calls: string[];
   baseline: { present: boolean; digest?: string };
+  /** 运行写入的版本 */
+  agent: { present: boolean; digest?: string };
   current: { present: boolean; digest?: string };
 }
 

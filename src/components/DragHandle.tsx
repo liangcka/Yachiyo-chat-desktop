@@ -2,8 +2,8 @@ import React, { useCallback, useEffect, useRef } from "react";
 import { useLocale } from "../i18n/locale-context";
 
 interface DragHandleProps {
-  position: "left" | "right";
-  onDrag: (dx: number) => void;
+  position: "left" | "right" | "bottom";
+  onDrag: (delta: number) => void;
   onDragStart?: () => void;
   onDragEnd?: () => void;
   disabled?: boolean;
@@ -18,8 +18,9 @@ const DragHandle = React.memo(function DragHandle({
   disabled = false,
 }: DragHandleProps) {
   const ja = useLocale() === "ja-JP";
-  const baseXRef = useRef(0);
-  const latestXRef = useRef(0);
+  const horizontal = position === "bottom";
+  const basePositionRef = useRef(0);
+  const latestPositionRef = useRef(0);
   const rafIdRef = useRef(0);
   const pointerIdRef = useRef<number | null>(null);
   const handleRef = useRef<HTMLDivElement>(null);
@@ -30,9 +31,9 @@ const DragHandle = React.memo(function DragHandle({
   }, []);
 
   const flushDrag = useCallback(() => {
-    const dx = latestXRef.current - baseXRef.current;
-    baseXRef.current = latestXRef.current;
-    if (dx !== 0) onDrag(dx);
+    const delta = latestPositionRef.current - basePositionRef.current;
+    basePositionRef.current = latestPositionRef.current;
+    if (delta !== 0) onDrag(delta);
   }, [onDrag]);
 
   const finishDrag = useCallback((element: HTMLDivElement) => {
@@ -54,28 +55,28 @@ const DragHandle = React.memo(function DragHandle({
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
     pointerIdRef.current = event.pointerId;
-    baseXRef.current = event.clientX;
-    latestXRef.current = event.clientX;
+    basePositionRef.current = horizontal ? event.clientY : event.clientX;
+    latestPositionRef.current = horizontal ? event.clientY : event.clientX;
     event.currentTarget.dataset.active = "";
     onDragStart?.();
-  }, [disabled, onDragStart]);
+  }, [disabled, horizontal, onDragStart]);
 
   const handlePointerMove = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerId !== pointerIdRef.current) return;
-    latestXRef.current = event.clientX;
+    latestPositionRef.current = horizontal ? event.clientY : event.clientX;
     if (!rafIdRef.current) {
       rafIdRef.current = requestAnimationFrame(() => {
         rafIdRef.current = 0;
         if (pointerIdRef.current !== null) flushDrag();
       });
     }
-  }, [flushDrag]);
+  }, [flushDrag, horizontal]);
 
   const handlePointerUp = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerId !== pointerIdRef.current) return;
-    latestXRef.current = event.clientX;
+    latestPositionRef.current = horizontal ? event.clientY : event.clientX;
     finishDrag(event.currentTarget);
-  }, [finishDrag]);
+  }, [finishDrag, horizontal]);
 
   const handlePointerCancel = useCallback((event: React.PointerEvent<HTMLDivElement>) => {
     if (event.pointerId === pointerIdRef.current) finishDrag(event.currentTarget);
@@ -83,13 +84,14 @@ const DragHandle = React.memo(function DragHandle({
 
   const handleKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     if (disabled) return;
-    const dx = event.key === "ArrowLeft" ? -10 : event.key === "ArrowRight" ? 10 : 0;
-    if (dx === 0) return;
+    const [decrease, increase] = horizontal ? ["ArrowUp", "ArrowDown"] : ["ArrowLeft", "ArrowRight"];
+    const delta = event.key === decrease ? -10 : event.key === increase ? 10 : 0;
+    if (delta === 0) return;
     event.preventDefault();
     onDragStart?.();
-    onDrag(dx);
+    onDrag(delta);
     onDragEnd?.();
-  }, [disabled, onDrag, onDragStart, onDragEnd]);
+  }, [disabled, horizontal, onDrag, onDragStart, onDragEnd]);
 
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
@@ -98,11 +100,11 @@ const DragHandle = React.memo(function DragHandle({
       className={`drag-handle drag-handle--${position}`}
       role="separator"
       aria-label={
-        position === "left"
+        horizontal ? (ja ? "ターミナルの高さを調整" : "调整终端高度") : position === "left"
           ? ja ? "サイドバーの幅を調整" : "调整侧栏宽度"
           : ja ? "パネルの幅を調整" : "调整审阅面板宽度"
       }
-      aria-orientation="vertical"
+      aria-orientation={horizontal ? "horizontal" : "vertical"}
       tabIndex={disabled ? -1 : 0}
       onPointerDown={handlePointerDown}
       onPointerMove={handlePointerMove}

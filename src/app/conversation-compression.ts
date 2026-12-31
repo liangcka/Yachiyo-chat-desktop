@@ -57,6 +57,9 @@ function describeStepStatus(step: ToolStep, locale: Locale): { label: string; is
       isFailureOrIncomplete: !succeeded,
     };
   }
+  if (step.result.declined === true) {
+    return { label: isJa ? "ユーザーが拒否、未実行" : "用户拒绝，未执行", isFailureOrIncomplete: true };
+  }
   if (step.result.isError) {
     return { label: isJa ? "失敗" : "失败", isFailureOrIncomplete: true };
   }
@@ -116,15 +119,22 @@ export function appendPreservedToolState(
   const fileStates = new Map<string, string>();
   const commandRecords: string[] = [];
   const alertSteps: string[] = [];
+  const declinedSteps: string[] = [];
   let completedCount = 0;
 
   for (const step of allSteps) {
     const target = extractToolStepTarget(step);
+    const title = `${step.name}${target !== undefined ? ` (${target})` : ""}`;
+    // 用户拒绝的操作没有执行，既不是失败，也没有改动文件
+    if (step.result?.declined === true) {
+      declinedSteps.push(title);
+      continue;
+    }
     const { label, isFailureOrIncomplete } = describeStepStatus(step, locale);
     if (!isFailureOrIncomplete) {
       completedCount += 1;
     } else {
-      alertSteps.push(`${step.name}${target !== undefined ? ` (${target})` : ""}: ${label}`);
+      alertSteps.push(`${title}: ${label}`);
     }
     if ((step.name === "edit_file" || step.name === "write_file") && target !== undefined) {
       fileStates.set(target.replace(/\\/gu, "/"), label);
@@ -136,8 +146,8 @@ export function appendPreservedToolState(
 
   const details: string[] = [
     isJa
-      ? `- ツール実行数: 全 ${allSteps.length} 件（完了 ${completedCount}、失敗/未完了 ${alertSteps.length}）`
-      : `- 工具调用统计：共 ${allSteps.length} 步（完成 ${completedCount}，失败/未完成 ${alertSteps.length}）`,
+      ? `- ツール実行数: 全 ${allSteps.length} 件（完了 ${completedCount}、失敗/未完了 ${alertSteps.length}${declinedSteps.length > 0 ? `、ユーザーが拒否 ${declinedSteps.length}` : ""}）`
+      : `- 工具调用统计：共 ${allSteps.length} 步（完成 ${completedCount}，失败/未完成 ${alertSteps.length}${declinedSteps.length > 0 ? `，用户拒绝 ${declinedSteps.length}` : ""}）`,
   ];
   if (fileStates.size > 0) {
     const filesText = [...fileStates.entries()]
@@ -153,6 +163,10 @@ export function appendPreservedToolState(
   if (alertSteps.length > 0) {
     const alertsText = [...new Set(alertSteps)].slice(-8).join("；");
     details.push(isJa ? `- 要確認・失敗ステップ: ${alertsText}` : `- 失败/未完成步骤：${alertsText}`);
+  }
+  if (declinedSteps.length > 0) {
+    const declinedText = [...new Set(declinedSteps)].slice(-8).join("；");
+    details.push(isJa ? `- ユーザーが拒否し、実行していない操作: ${declinedText}` : `- 用户拒绝、没有执行的操作：${declinedText}`);
   }
   const latestTodos = extractLatestTodos(compressedMessages);
   const openTodos = latestTodos?.filter((item) => item.status !== "completed") ?? [];

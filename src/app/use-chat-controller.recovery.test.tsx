@@ -81,7 +81,7 @@ describe("断线重连与恢复", () => {
       repository: repo, streamChat: halfThenDisconnect, resumeRun, listActiveRuns: async () => [], reconnectDelaysMs: [0], autoAiTitle: false, runId: () => "run-1",
     }));
     await waitFor(() => expect(result.current.phase).toBe("idle"));
-    let sending: Promise<void> | undefined;
+    let sending: Promise<unknown> | undefined;
     act(() => { sending = result.current.send("修复测试"); });
 
     await waitFor(() => expect(result.current.messages.at(-1)?.reconnecting).toBe(true));

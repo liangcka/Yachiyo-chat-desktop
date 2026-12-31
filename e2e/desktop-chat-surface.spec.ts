@@ -132,7 +132,9 @@ test("生成中可以直接发送补充要求，并保留上一轮中断记录",
     const request = route.request().postDataJSON() as { mode?: string };
     if (request.mode !== "title") requests += 1;
     if (requests === 1) await firstGate;
-    await route.fulfill({ contentType: "text/event-stream", body: 'event: delta\ndata: {"text":"按补充要求回答"}\n\nevent: done\ndata: {"truncated":false}\n\n' }).catch(() => undefined);
+    // 标题与回答用不同的文字，否则标题先到时页面上会有两处同样的内容
+    const text = request.mode === "title" ? "补充要求" : "按补充要求回答";
+    await route.fulfill({ contentType: "text/event-stream", body: `event: delta\ndata: {"text":"${text}"}\n\nevent: done\ndata: {"truncated":false}\n\n` }).catch(() => undefined);
   });
   await enterApp(page);
   const input = page.getByRole("textbox", { name: "想问什么都可以，@ 引用文件，/ 执行动作" });

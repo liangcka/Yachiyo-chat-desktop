@@ -6,7 +6,9 @@ import {
   CUSTOM_MODEL_LIMITS,
   DEFAULT_MAX_TOOL_ROUNDS,
   KEYSTORE_MANAGED_API_KEY,
+  LOCAL_SERVICE_API_KEY,
   MODEL_FAMILIES,
+  isLoopbackEndpoint,
   isValidApiKey,
   isValidBaseUrl,
   type ApiFormat,
@@ -16,6 +18,7 @@ import {
 } from "../../domain/llm";
 import type { Locale } from "../../domain/chat";
 import { useLocale } from "../../i18n/locale-context";
+import { isDesktopApp } from "../../services/app-platform";
 import { fetchModelList } from "../../services/model-list";
 import type { LlmEntryDraft, LlmProviderEntry } from "../LlmSettingsPanel";
 import { FormSelect } from "./FormSelect";
@@ -95,6 +98,10 @@ const zhCopy = {
   testing: "测试连通性…",
   required: "此项为必填项",
   baseUrlInvalid: "请求地址需为 https:// 开头且不含空格",
+  baseUrlInvalidDesktop: "请求地址需为 https:// 开头且不含空格；http:// 只能用于本机服务",
+  localServices: "本机服务",
+  localKeyPlaceholder: "本机服务通常不需要，可以留空",
+  localKeyInvalid: "API Key 只能包含可打印字符，最多 512 位",
   baseUrlTrailingSlash: "请求地址不要以斜杠结尾",
   apiKeyInvalid: "API Key 需为 20～512 位可打印字符",
   rangeInvalid: (min: string, max: string) => `请输入 ${min} ~ ${max} 之间的数值`,
@@ -179,6 +186,10 @@ const jaCopy: FormCopy = {
   testing: "接続をテスト中…",
   required: "必須項目です",
   baseUrlInvalid: "URL は https:// で始まり、空白を含まない必要があります",
+  baseUrlInvalidDesktop: "URL は https:// で始まり、空白を含まない必要があります。http:// はこの PC 上のサービスにのみ使用できます",
+  localServices: "この PC のサービス",
+  localKeyPlaceholder: "この PC のサービスでは通常不要です。空欄にできます",
+  localKeyInvalid: "API キーに使えるのは印字可能な文字のみ、最大 512 文字です",
   baseUrlTrailingSlash: "URL の末尾にスラッシュを付けないでください",
   apiKeyInvalid: "API キーは 20～512 文字の印字可能な文字で入力してください",
   rangeInvalid: (min, max) => `${min} ~ ${max} の数値を入力してください`,
@@ -200,6 +211,12 @@ const OUTPUT_PRESETS = [
   { label: "16k", value: 16_384 },
   { label: "32k", value: 32_768 },
   { label: "128k", value: 131_072 },
+] as const;
+
+/** 常见本机服务的 OpenAI 兼容地址（默认端口） */
+const LOCAL_SERVICES = [
+  { name: "Ollama", baseUrl: "http://localhost:11434/v1" },
+  { name: "LM Studio", baseUrl: "http://localhost:1234/v1" },
 ] as const;
 
 interface FormState {
@@ -307,12 +324,19 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
     setTestError(undefined);
   };
 
+  const desktop = isDesktopApp();
   const baseUrl = form.baseUrl.trim();
   // 桌面网关把已存 Key 绑定在保存时的地址上，地址改了就不能再沿用
   const hasStoredKey = entry?.apiKey === KEYSTORE_MANAGED_API_KEY;
   const endpointChanged = hasStoredKey && baseUrl !== entry?.baseUrl;
   const canReuseStoredKey = hasStoredKey && !endpointChanged;
-  const keyToSave = canReuseStoredKey && form.apiKey.trim() === "" ? KEYSTORE_MANAGED_API_KEY : form.apiKey;
+  const localService = desktop && isLoopbackEndpoint(baseUrl);
+  const keyToSave =
+    form.apiKey.trim() !== "" ? form.apiKey
+      : canReuseStoredKey ? KEYSTORE_MANAGED_API_KEY
+        : localService ? LOCAL_SERVICE_API_KEY : "";
+  // 本机服务的 Key 由用户自己设定，没有最短长度
+  const keyValid = localService ? /^[\x20-\x7E]{1,512}$/u.test(keyToSave.trim()) : isValidApiKey(keyToSave);
 
   const numbers = {
     contextWindow: parseNumber(form.contextWindow, "contextWindow"),
@@ -328,8 +352,8 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
     baseUrl:
       baseUrl.length === 0
         ? submitted ? t.required : undefined
-        : !isValidBaseUrl(baseUrl)
-          ? t.baseUrlInvalid
+        : !isValidBaseUrl(baseUrl, desktop)
+          ? desktop ? t.baseUrlInvalidDesktop : t.baseUrlInvalid
           : !form.fullUrl && baseUrl.endsWith("/")
             ? t.baseUrlTrailingSlash
             : undefined,
@@ -337,8 +361,8 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
     apiKey:
       keyToSave.trim().length === 0
         ? submitted ? t.required : undefined
-        : !isValidApiKey(keyToSave)
-          ? t.apiKeyInvalid
+        : !keyValid
+          ? localService ? t.localKeyInvalid : t.apiKeyInvalid
           : undefined,
   };
   const numberError = (field: NumberField) => {
@@ -536,6 +560,25 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
             onChange={(e) => update("baseUrl", e.target.value)}
           />
           {fieldError(errors.baseUrl)}
+          {desktop && (
+            <div className="model-form-local-services">
+              <span className="model-form-hint">{t.localServices}</span>
+              {LOCAL_SERVICES.map((service) => (
+                <button
+                  key={service.name}
+                  type="button"
+                  className="model-form-quick-value"
+                  aria-label={t.quickValue(service.name)}
+                  onClick={() => {
+                    setForm((prev) => ({ ...prev, apiFormat: "chat_completions", baseUrl: service.baseUrl, fullUrl: false }));
+                    setTestError(undefined);
+                  }}
+                >
+                  {service.name}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
         <div className="model-form-field">
@@ -558,7 +601,7 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
                   modelsStatus === "loading" ||
                   baseUrl.length === 0 ||
                   errors.baseUrl !== undefined ||
-                  !isValidApiKey(keyToSave)
+                  !keyValid
                 }
                 onClick={() => void handleFetchModels()}
               >
@@ -609,13 +652,13 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
         </div>
 
         <div className="model-form-field">
-          <label htmlFor="custom-model-api-key" className="model-form-label model-form-label--required">{t.apiKey}</label>
+          <label htmlFor="custom-model-api-key" className={`model-form-label ${localService ? "" : "model-form-label--required"}`}>{t.apiKey}</label>
           <div className="model-form-input-wrap">
             <input
               id="custom-model-api-key"
               type={showKey ? "text" : "password"}
               className="model-form-input"
-              placeholder={canReuseStoredKey ? t.storedKeyPlaceholder : t.apiKeyPlaceholder}
+              placeholder={canReuseStoredKey ? t.storedKeyPlaceholder : localService ? t.localKeyPlaceholder : t.apiKeyPlaceholder}
               value={form.apiKey}
               aria-invalid={errors.apiKey !== undefined}
               onChange={(e) => update("apiKey", e.target.value)}
@@ -631,7 +674,7 @@ export function CustomModelForm({ entry, busy, onBack, onClose, onSubmit, onTest
               {showKey ? <Eye size={16} /> : <EyeOff size={16} />}
             </button>
           </div>
-          {endpointChanged && form.apiKey.trim() === "" && <span className="model-form-hint">{t.endpointChangedNeedsKey}</span>}
+          {endpointChanged && keyToSave === "" && <span className="model-form-hint">{t.endpointChangedNeedsKey}</span>}
           {fieldError(errors.apiKey)}
         </div>
 

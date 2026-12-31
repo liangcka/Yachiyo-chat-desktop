@@ -169,7 +169,7 @@ describe("ArtifactsPaneView", () => {
     expect(screen.getByLabelText("结果未知")).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: /查看改动/ }));
-    expect(onOpenReview).toHaveBeenCalledWith({ runId: "run-1", workspace: "D:/alpha" });
+    expect(onOpenReview).toHaveBeenCalledWith({ runId: "run-1", workspace: "D:/alpha", path: "src/a.ts" });
   });
 
   it("流式生成期间默认显示源码视图以防闪烁，闭合后自动无缝切入实时预览", () => {

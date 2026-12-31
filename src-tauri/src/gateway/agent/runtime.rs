@@ -4,11 +4,10 @@ use crate::gateway::agent::checkpoint::CheckpointStore;
 use crate::gateway::providers::compat_vendor::CompatVendor;
 use crate::gateway::agent::loop_guard::{
     RepetitionDetector, ToolLoopDetector, ToolLoopVerdict, DONE_REASON_LOOP_DETECTED, REPETITION_LOOP_DETECTED,
-    TOOL_LOOP_NUDGE,
 };
 use crate::gateway::agent::messages::{history_to_agent_messages, AgentMessage};
 use crate::gateway::agent::permission::{approval_key, ApprovalRegistry, ApprovalRuleMeta, ApprovalScope};
-use crate::gateway::agent::context_budget::{compact_to_budget, estimate_messages, estimate_tokens, ContextBudget, RunProgress};
+use crate::gateway::agent::context_budget::{compact_to_budget, estimate_messages, estimate_tokens, CallOutcome, ContextBudget, RunProgress};
 use crate::gateway::agent::delivery_check::{DeliveryCheck, DeliveryReminder};
 use crate::gateway::agent::run_records::RunEndStatus;
 use crate::gateway::agent::run_registry::{
@@ -714,8 +713,11 @@ pub async fn run_agent_loop_ext(
         let mut turn_outputs: Vec<String> = Vec::with_capacity(outcome.tool_calls.len());
         // look 截图：工具结果只回填文字，图片在本轮工具结果之后作为一条带图消息交给模型
         let mut turn_image: Option<String> = None;
+        let mut screens = Vec::new();
+        let mut succeeded = true;
         let spill_root = if config.execution_mode == AgentExecutionMode::Readonly { None } else { workspace_root };
         let mut record_result = |call: &ToolInvocation, output: String, is_error: bool, duration_ms: u64, command: Option<&CommandOutcome>| {
+            let declined = output == DENIED_TOOL_RESULT;
             // 失败命令的输出同样可能很长，统一按上限落盘，避免撑爆上下文
             let model_output = process_tool_output(&call.name, &output, spill_root);
             sink(LoopEmit::Event(ClientStreamEvent::ToolResult {
@@ -725,9 +727,12 @@ pub async fn run_agent_loop_ext(
                 is_error,
                 duration_ms,
                 command: command.and_then(|outcome| serde_json::to_value(outcome).ok()),
+                declined,
             }));
-            progress.record_result(&call.id, is_error, &model_output);
+            let result = if declined { CallOutcome::Declined } else if is_error { CallOutcome::Failed } else { CallOutcome::Succeeded };
+            progress.record_result(&call.id, result, &model_output);
             delivery.observe(call, is_error, command);
+            succeeded &= !is_error;
             turn_outputs.push(model_output.clone());
             messages.push(AgentMessage::ToolResult {
                 tool_call_id: call.id.clone(),
@@ -1123,6 +1128,12 @@ pub async fn run_agent_loop_ext(
                                     } else {
                                         None
                                     };
+                                    // look 的文字不含像素，复用停滞检测的采样网格，忽略快照序号和时间戳。
+                                    if !is_err {
+                                        if let Some(fp) = latest_snapshot.as_ref().and_then(|s| s.fingerprint.as_ref()) {
+                                            screens.push(fp.grid.clone());
+                                        }
+                                    }
                                     match handle_computer_tool_post_exec(
                                         call,
                                         text,
@@ -1180,6 +1191,7 @@ pub async fn run_agent_loop_ext(
                                 call_id: Some(&call.id),
                                 observer: Some(&observer),
                                 log_root: spill_root,
+                                ..Default::default()
                             })
                             .await;
                             let text = format_for_model(&outcome, Some(timeout));
@@ -1234,15 +1246,31 @@ pub async fn run_agent_loop_ext(
             attach_screenshot(&mut messages, image);
         }
 
-        match loop_detector.record_turn(&outcome.tool_calls, &turn_outputs, turn_parse_errors) {
+        match loop_detector.record_observation(&outcome.tool_calls, &turn_outputs, turn_parse_errors, succeeded, &screens) {
             ToolLoopVerdict::Progressing => {}
             ToolLoopVerdict::Nudge => {
                 // 提醒附在工具结果末尾而不是另起一条用户消息，各家协议的消息交替约束都不受影响
-                if let Some(AgentMessage::ToolResult { content, .. }) = messages.last_mut() {
-                    content.push_str(TOOL_LOOP_NUDGE);
+                if let Some(AgentMessage::ToolResult { content, .. }) = messages.iter_mut().rev()
+                    .find(|m| matches!(m, AgentMessage::ToolResult { .. }))
+                {
+                    content.push_str(loop_detector.nudge());
                 }
             }
-            ToolLoopVerdict::Stop => return Ok(LoopOutcome::LoopDetected { usage }),
+            ToolLoopVerdict::Stop => {
+                let prompt = "工具循环已停止。请用用户的语言简短总结已经完成的工作、卡住的原因和建议的下一步。只输出正文，不再调用工具，不要将未完成的工作说成已完成。";
+                if let Some(summary) = executor.fork(prompt.into(), Vec::new()) {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancelled_or_stopped(cancelled, config.control_gate.as_deref()) => {}
+                        result = summary.execute(&messages, sink) => {
+                            if let Ok(turn) = result {
+                                accumulate_usage(&mut usage, &turn.usage);
+                            }
+                        }
+                    }
+                }
+                return Ok(LoopOutcome::LoopDetected { usage });
+            }
         }
     }
 }
@@ -1326,6 +1354,9 @@ pub fn attach_screenshot(messages: &mut Vec<AgentMessage>, image_data_url: Strin
     messages.push(AgentMessage::User { text: SCREENSHOT_MESSAGE.to_string(), image_data_url: Some(image_data_url) });
 }
 
+#[path = "recovery.rs"]
+mod recovery;
+
 /// 真实执行器：走上游 HTTP 流式接口，透传 thought/delta/sources 事件
 #[derive(Clone)]
 pub struct HttpTurnExecutor {
@@ -1342,13 +1373,19 @@ pub struct HttpTurnExecutor {
     pub reasoning_effort: Option<&'static str>,
     /// 上游拒绝过该档位后置位，本次运行（含子 Agent）后续轮次不再携带强度字段
     pub effort_rejected: Arc<AtomicBool>,
+    /// 只在相同端点的本次运行和派生执行器间共享。
+    pub markerless: Arc<AtomicBool>,
+    /// 收尾请求保留历史调用所需的定义，但禁止发起新调用。
+    pub tools_disabled: bool,
     /// 自定义模型的线路协议与采样参数；仅与 base_url 同时生效
     pub custom_model: Option<crate::types::CustomModelOptions>,
 }
 
 impl TurnExecutor for HttpTurnExecutor {
     fn fork(&self, system_prompt: String, tools_schema: Vec<serde_json::Value>) -> Option<Box<dyn TurnExecutor>> {
-        Some(Box::new(HttpTurnExecutor { system_prompt, tools_schema, ..self.clone() }))
+        let tools_disabled = tools_schema.is_empty();
+        let tools_schema = if tools_disabled { self.tools_schema.clone() } else { tools_schema };
+        Some(Box::new(HttpTurnExecutor { system_prompt, tools_schema, tools_disabled, ..self.clone() }))
     }
 
     fn execute(
@@ -1366,14 +1403,16 @@ impl TurnExecutor for HttpTurnExecutor {
         sink: &EventSink,
     ) -> futures::future::BoxFuture<'_, Result<CheckedTurnOutcome, String>> {
         let client = self.client.clone();
-        let fallback_client = self.fallback_client.clone();
+        let summary = self.tools_disabled;
+        let markerless = self.markerless.clone();
+        let fallback_client = if summary { None } else { self.fallback_client.clone() };
         let provider_id = self.provider_id;
         let base_url = self.base_url.clone();
         let api_key = self.api_key.clone();
         let model = self.model.clone();
         let system_prompt = self.system_prompt.clone();
         let tools_schema = self.tools_schema.clone();
-        let reasoning_effort = self.reasoning_effort.filter(|_| !self.effort_rejected.load(Ordering::Relaxed));
+        let reasoning_effort = self.reasoning_effort;
         let effort_rejected = Arc::clone(&self.effort_rejected);
         let custom_model = self.custom_model.clone().filter(|_| base_url.is_some());
         let messages = messages.to_vec();
@@ -1390,19 +1429,19 @@ impl TurnExecutor for HttpTurnExecutor {
                 _ => CompatVendor::resolve(base_url.as_deref(), config.endpoint),
             };
 
-            let (url, mut body) = if let (Some(options), Some(base)) = (custom_model.as_ref(), base_url.as_deref()) {
+            let build_request = |messages: &[AgentMessage]| if let (Some(options), Some(base)) = (custom_model.as_ref(), base_url.as_deref()) {
                 let mut body = match protocol {
                     WireProtocol::Responses => crate::gateway::providers::openai_responses::build_openai_responses_agent_body(
-                        &model, &messages, &system_prompt, &tools_schema,
+                        &model, messages, &system_prompt, &tools_schema,
                     ),
                     WireProtocol::Anthropic => crate::gateway::providers::anthropic::build_anthropic_agent_body(
-                        &model, &messages, &system_prompt, &tools_schema,
+                        &model, messages, &system_prompt, &tools_schema,
                     ),
                     WireProtocol::ChatCompletions | WireProtocol::Gemini => {
                         crate::gateway::providers::openai_compat::build_openai_agent_body_for(
                             vendor,
                             options.family == Some(crate::types::ModelFamily::Deepseek),
-                            &model, &messages, &system_prompt, &tools_schema,
+                            &model, messages, &system_prompt, &tools_schema,
                         )
                     }
                 };
@@ -1413,36 +1452,29 @@ impl TurnExecutor for HttpTurnExecutor {
                 WireProtocol::ChatCompletions => (
                     crate::gateway::providers::openai_compat::resolve_chat_endpoint(base_url.as_deref(), config.endpoint),
                     crate::gateway::providers::openai_compat::build_openai_agent_body(
-                        provider_id, base_url.as_deref(), &model, &messages, &system_prompt, &tools_schema,
+                        provider_id, base_url.as_deref(), &model, messages, &system_prompt, &tools_schema,
                     ),
                 ),
                 WireProtocol::Responses => (
                     crate::gateway::providers::openai_responses::OPENAI_RESPONSES_ENDPOINT.to_string(),
                     crate::gateway::providers::openai_responses::build_openai_responses_agent_body(
-                        &model, &messages, &system_prompt, &tools_schema,
+                        &model, messages, &system_prompt, &tools_schema,
                     ),
                 ),
                 WireProtocol::Anthropic => (
                     config.endpoint.to_string(),
                     crate::gateway::providers::anthropic::build_anthropic_agent_body(
-                        &model, &messages, &system_prompt, &tools_schema,
+                        &model, messages, &system_prompt, &tools_schema,
                     ),
                 ),
                 WireProtocol::Gemini => (
                     format!("{}/models/{}:streamGenerateContent?alt=sse", config.endpoint, model),
                     crate::gateway::providers::gemini::build_gemini_agent_body(
-                        &model, &messages, &system_prompt, &tools_schema,
+                        &model, messages, &system_prompt, &tools_schema,
                     ),
                 ),
                 }
             };
-
-            // 保留不带强度字段的原始请求体：档位被上游拒绝时用它重发
-            let mut body_without_effort = reasoning_effort.map(|effort| {
-                let original = body.clone();
-                crate::gateway::providers::reasoning::apply_agent_effort(&mut body, protocol, effort);
-                original
-            });
 
             let mut headers = reqwest::header::HeaderMap::new();
             headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
@@ -1453,10 +1485,24 @@ impl TurnExecutor for HttpTurnExecutor {
                 .flatten();
             crate::gateway::insert_auth_headers(&mut headers, protocol, &api_key, anthropic_beta)?;
 
-            let mut attempt: u32 = 0;
+            let mut attempt = 0;
+            let mut full_text = String::new();
+            let mut text_repetition = RepetitionDetector::default();
+            let mut total_usage = None;
+            let mut probing = false;
+            let mut requested_answer = false;
+            let mut retry_note: Option<ClientStreamEvent> = None;
             'attempts: loop {
                 attempt += 1;
-                let can_retry = attempt < UPSTREAM_MAX_ATTEMPTS;
+                let can_retry = !summary && attempt < UPSTREAM_MAX_ATTEMPTS;
+                let (url, mut body) = build_request(&recovery::history(&messages, &full_text, requested_answer));
+                if summary {
+                    recovery::disable_tools(&mut body, protocol);
+                }
+                let effort = reasoning_effort.filter(|_| !effort_rejected.load(Ordering::Relaxed));
+                if let Some(level) = effort {
+                    crate::gateway::providers::reasoning::apply_agent_effort(&mut body, protocol, level);
+                }
                 let first_attempt = client
                     .post(&url)
                     .headers(headers.clone())
@@ -1490,7 +1536,7 @@ impl TurnExecutor for HttpTurnExecutor {
                 };
                 let res = match res {
                     Ok(res) => res,
-                    Err(error) if can_retry => {
+                    Err(error) if can_retry && is_transient_send_error(&error, &url) => {
                         let delay = compute_retry_delay(attempt, None)
                             .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
                         tracing::warn!(
@@ -1527,10 +1573,10 @@ impl TurnExecutor for HttpTurnExecutor {
                     let text = res.text().await.unwrap_or_default();
                     // 档位取值或字段不被该模型接受时去掉强度字段重发，而不是让整个运行失败
                     if matches!(status.as_u16(), 400 | 422) {
-                        if let Some(original) = body_without_effort.take() {
+                        if !summary && effort.is_some() {
                             tracing::warn!("上游拒绝了思考档位参数 ({}): {}，去掉后重发", status, text);
                             effort_rejected.store(true, Ordering::Relaxed);
-                            body = original;
+                            attempt -= 1;
                             sink(LoopEmit::Event(ClientStreamEvent::Notice {
                                 code: NOTICE_REASONING_EFFORT_REJECTED.to_string(),
                             }));
@@ -1541,49 +1587,28 @@ impl TurnExecutor for HttpTurnExecutor {
                 }
 
                 let mut agg = crate::gateway::agent::stream_agg::ToolCallAggregator::new();
+                let mut pending = recovery::PendingArguments::default();
                 let mut native = NativeTurnCollector::for_protocol(protocol, vendor);
                 let mut openai_parser = crate::gateway::stream::OpenAiDeltaParser::default();
-                let mut full_text = String::new();
+                let mut join = recovery::Continuation::new(&full_text);
+                let prefix_len = full_text.len();
                 let mut reasoning = String::new();
                 let mut thought_repetition = RepetitionDetector::default();
-                let mut text_repetition = RepetitionDetector::default();
                 let mut usage: Option<TokenUsage> = None;
                 let mut sse = crate::gateway::stream::SseDecoder::default();
                 let mut byte_stream = res.bytes_stream();
-                // 仅在纯 thought（尚未产出正文、来源或工具调用）且未越过可恢复边界时允许整轮重试
-                let mut emitted_thought = false;
-                let mut has_irreversible_output = false;
+                let mut stream_error = None;
+                let mut saw_text = false;
                 let mut saw_stream_end = false;
                 let mut truncated = false;
 
                 while let Some(chunk_res) = byte_stream.next().await {
                     let bytes = match chunk_res {
                         Ok(bytes) => bytes,
-                        Err(error) if can_retry && !has_irreversible_output => {
-                            let delay = compute_retry_delay(attempt, None)
-                                .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
-                            if emitted_thought {
-                                tracing::warn!(
-                                    "Agent 上游流在纯思考阶段中断，等待 {}ms 后第 {} 次重试: {}",
-                                    delay.as_millis(),
-                                    attempt,
-                                    error
-                                );
-                                sink(LoopEmit::Event(ClientStreamEvent::Thought {
-                                    text: "\n[连接中断，正在重试…]\n".to_string(),
-                                }));
-                            } else {
-                                tracing::warn!(
-                                    "Agent 上游流在输出前中断，等待 {}ms 后第 {} 次重试: {}",
-                                    delay.as_millis(),
-                                    attempt,
-                                    error
-                                );
-                            }
-                            tokio::time::sleep(delay).await;
-                            continue 'attempts;
+                        Err(error) => {
+                            stream_error = Some(error);
+                            break;
                         }
-                        Err(error) => return Err(format!("上游流读取失败: {}", error)),
                     };
                     for data_str in sse.push(&bytes) {
                         if data_str == "[DONE]" {
@@ -1602,9 +1627,15 @@ impl TurnExecutor for HttpTurnExecutor {
                             WireProtocol::Gemini => crate::gateway::providers::gemini::extract_gemini_delta(&data_str),
                         };
                         let Some(delta) = delta else { continue };
+                        let has_output = !delta.tool_calls.is_empty()
+                            || [&delta.content, &delta.thought].into_iter().flatten().any(|text| !text.is_empty());
+                        if has_output {
+                            if let Some(note) = retry_note.take() {
+                                sink(LoopEmit::Event(note));
+                            }
+                        }
                         if let Some(sources) = delta.sources {
                             if !sources.is_empty() {
-                                has_irreversible_output = true;
                                 sink(LoopEmit::Event(ClientStreamEvent::Sources { sources }));
                             }
                         }
@@ -1615,7 +1646,6 @@ impl TurnExecutor for HttpTurnExecutor {
                             if !thought.is_empty() {
                                 reasoning.push_str(&thought);
                                 let repeating = thought_repetition.push(&thought);
-                                emitted_thought = true;
                                 sink(LoopEmit::Event(ClientStreamEvent::Thought { text: thought }));
                                 // 丢弃响应流即断开上游连接，不再为退化输出继续计费
                                 if repeating {
@@ -1625,48 +1655,86 @@ impl TurnExecutor for HttpTurnExecutor {
                         }
                         if let Some(content) = delta.content {
                             if !content.is_empty() {
-                                full_text.push_str(&content);
-                                let repeating = text_repetition.push(&content);
-                                has_irreversible_output = true;
-                                sink(LoopEmit::Event(ClientStreamEvent::Delta { text: content }));
-                                if repeating {
-                                    return Err(REPETITION_LOOP_DETECTED.to_string());
+                                saw_text |= !content.trim().is_empty();
+                                if let Some(text) = join.push(content) {
+                                    recovery::emit(text, &mut full_text, &mut text_repetition, &sink)?;
                                 }
                             }
                         }
-                        if !delta.tool_calls.is_empty() {
-                            has_irreversible_output = true;
-                            for tc in &delta.tool_calls {
-                                agg.push(tc);
-                            }
+                        for tc in &delta.tool_calls {
+                            pending.observe(tc);
+                            agg.push(tc);
                         }
                     }
                 }
 
-                // 若连接在纯思考阶段无结束标记提前断开，未产出正文或工具调用时允许按瞬断重发
-                if !saw_stream_end && emitted_thought && !has_irreversible_output {
-                    if can_retry {
-                        let delay = compute_retry_delay(attempt, None)
-                            .unwrap_or_else(|| Duration::from_millis(RETRY_BASE_DELAY_MS));
-                        tracing::warn!(
-                            "Agent 上游流在纯思考阶段提前结束（缺少结束标记），等待 {}ms 后第 {} 次重试",
-                            delay.as_millis(),
-                            attempt
-                        );
-                        sink(LoopEmit::Event(ClientStreamEvent::Thought {
-                            text: "\n[流提前中断，正在重试…]\n".to_string(),
-                        }));
+                // 暂存的文字与已有正文重合，还分不清是不是重发。要再次续写时丢弃它，由下一次响应重新给出；
+                // 先输出的话，重发到一半又断开就会在正文里出现两遍
+                let held = join.finish();
+                if truncated {
+                    if let Some(held) = held {
+                        recovery::emit(held.text, &mut full_text, &mut text_repetition, &sink)?;
+                    }
+                    return Err(OUTPUT_TRUNCATED.to_string());
+                }
+                if usage.is_some() {
+                    accumulate_usage(total_usage.get_or_insert_with(TokenUsage::default), &usage);
+                }
+                let (mut native, collected_calls) = native.finish(agg)?;
+                let has_calls = !collected_calls.is_empty();
+                let invalid_call = collected_calls.iter().any(|item| item.parse_error.is_some());
+                // 正常 EOF 与传输层读错分开处理，只有连续两次带正文的正常 EOF 才记为端点特性。
+                if !saw_stream_end && !summary {
+                    let clean_eof = stream_error.is_none() && !has_calls;
+                    let probe = clean_eof && saw_text;
+                    // 试探性的续写没有得到新内容，说明上一段已是完整答复，端点只是不发结束标记
+                    let nothing_to_add = probing && clean_eof && !saw_text && !full_text.trim().is_empty();
+                    // 试探时上游从头重发，却没有重发到上次断开的地方：两次都没有说完，不是端点的特性
+                    let cut_again = probing && clean_eof && held.as_ref().is_some_and(|held| held.resent);
+                    let retry = stream_error.is_some()
+                        || pending.incomplete()
+                        || invalid_call
+                        || (!has_calls && !saw_text && !nothing_to_add)
+                        || (probe && !probing && !markerless.load(Ordering::Relaxed))
+                        || (cut_again && can_retry);
+                    if retry {
+                        if !can_retry {
+                            return Err(match stream_error {
+                                Some(err) => format!("上游流读取失败，重试已用尽: {err}"),
+                                None => "上游流提前结束，重试后仍未收到完整回复或工具调用".into(),
+                            });
+                        }
+                        probing |= probe;
+                        if !reasoning.is_empty() && !saw_text {
+                            sink(LoopEmit::Event(ClientStreamEvent::Thought {
+                                text: "\n[连接中断，正在重试…]\n".into(),
+                            }));
+                        }
+                        retry_note = Some(recovery::resumed_note(attempt));
+                        let delay = compute_retry_delay(attempt, None).unwrap_or(Duration::from_millis(RETRY_BASE_DELAY_MS));
                         tokio::time::sleep(delay).await;
                         continue 'attempts;
                     }
-                    return Err("上游流在思考阶段提前结束，未返回正文或工具调用".to_string());
+                    if (probe && probing && !cut_again) || nothing_to_add {
+                        markerless.store(true, Ordering::Relaxed);
+                    }
                 }
-
-                // 截断的轮次里工具参数可能不完整，不能照常执行，整轮按截断结束
-                if truncated {
-                    return Err(OUTPUT_TRUNCATED.to_string());
+                // 没有说完的重发片段不是新内容，接上去正文就重复了
+                if let Some(held) = held.filter(|held| saw_stream_end || !held.resent) {
+                    recovery::emit(held.text, &mut full_text, &mut text_repetition, &sink)?;
                 }
-                let (native, collected_calls) = native.finish(agg)?;
+                if saw_stream_end && !has_calls && full_text.trim().is_empty() && !requested_answer && can_retry {
+                    requested_answer = true;
+                    retry_note = Some(recovery::answer_requested_note());
+                    continue 'attempts;
+                }
+                // 原生块优先于通用正文回放。续写片段不能代替完整正文，未封口的签名也不能回传。
+                if prefix_len > 0 || !saw_stream_end {
+                    native.clear();
+                }
+                if !saw_stream_end {
+                    reasoning.clear();
+                }
                 let mut tool_calls = Vec::with_capacity(collected_calls.len());
                 let mut tool_errors = std::collections::HashMap::new();
                 for (idx, item) in collected_calls.into_iter().enumerate() {
@@ -1676,7 +1744,7 @@ impl TurnExecutor for HttpTurnExecutor {
                     }
                 }
                 return Ok(CheckedTurnOutcome {
-                    outcome: TurnOutcome { text: full_text, reasoning, tool_calls, usage, native },
+                    outcome: TurnOutcome { text: full_text, reasoning, tool_calls, usage: total_usage, native },
                     tool_errors,
                 });
             }
@@ -1809,7 +1877,7 @@ impl NativeTurnCollector {
     }
 }
 
-/// 单轮上游请求的最多尝试次数；可在输出前或纯 thought（无正文、来源与工具调用）阶段重试
+/// 单轮共享重试预算，续写和空答补发也消耗一次尝试。
 pub const UPSTREAM_MAX_ATTEMPTS: u32 = 3;
 const RETRY_BASE_DELAY_MS: u64 = 1_500;
 const RETRY_MAX_BACKOFF_MS: u64 = 30_000;
@@ -1819,6 +1887,11 @@ pub const UPSTREAM_MAX_RETRY_AFTER_SECS: u64 = 60;
 /// 限流、过载与网关类错误通常几秒内恢复，值得原样重发
 pub fn is_transient_status(status: reqwest::StatusCode) -> bool {
     matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504 | 529)
+}
+
+/// 没能发出请求时是否值得重试。本机服务拒绝连接说明它没有启动，重试只会让用户多等十秒才知道原因
+pub fn is_transient_send_error(error: &reqwest::Error, url: &str) -> bool {
+    !(error.is_connect() && crate::gateway::providers::compat_vendor::is_loopback_endpoint(url))
 }
 
 /// 协议层是否已经收到明确的一轮流结束标记（用于区分正常结束与纯思考阶段意外断流）
@@ -2115,6 +2188,8 @@ pub fn run_agent_chat_stream(
             tools_schema,
             reasoning_effort,
             effort_rejected: Arc::new(AtomicBool::new(false)),
+            markerless: Arc::default(),
+            tools_disabled: false,
             custom_model,
         };
 
@@ -2208,7 +2283,7 @@ pub fn run_agent_chat_stream(
             // 租约与运行登记归执行任务持有，SSE 断开后也不能提前允许恢复或复用同一运行编号。
             let _workspace_lease = workspace_lease;
             let run_handle = run_handle;
-            let outcome = run_agent_loop_ext(
+            let agent_loop = run_agent_loop_ext(
                 loop_messages,
                 exec.tools_schema.clone(),
                 agent_config,
@@ -2220,8 +2295,8 @@ pub fn run_agent_chat_stream(
                 root_for_task.as_deref(),
                 &exec.client,
                 Some(&mcp_for_loop),
-            )
-            .await;
+            );
+            let outcome = crate::computer::FOCUS_CANCELLED.scope(Arc::clone(&cancelled), agent_loop).await;
             // 运行结束后不再接受补充；未送达的补充由界面以“未送达”呈现
             supplements.close();
             let (event, status, reason) = terminal_event(outcome);

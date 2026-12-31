@@ -90,6 +90,17 @@ describe("conversation-compression", () => {
     expect(merged).toContain("npm run typecheck -> 失败(exit=1)");
     expect(merged).toContain("[in_progress] 修复 typecheck 报错");
 
+    // 用户拒绝的操作没有执行：单独列出，不算失败，也不算改动过文件
+    const message = assistantWithTools();
+    const declined = appendPreservedToolState(memory, [{
+      ...message,
+      toolSteps: [message.toolSteps![0]!, { id: "step-4", name: "write_file", argumentsJson: JSON.stringify({ path: "src/app/router.ts" }), result: { output: "用户拒绝了本次操作。", isError: true, declined: true, durationMs: 0 } }],
+    }], "zh-CN");
+    expect(declined).toContain("共 2 步（完成 1，失败/未完成 0，用户拒绝 1）");
+    expect(declined).toContain("用户拒绝、没有执行的操作：write_file (src/app/router.ts)");
+    expect(declined).toContain("src/app/router.ts [完成]");
+    expect(declined).not.toContain("失败/未完成步骤");
+
     // 纯文本对话不追加工具快照，保持既有摘要原文不变
     const plainMessage: ChatMessage = {
       id: "a-plain",

@@ -1,0 +1,199 @@
+/* 差异区：本次任务审阅与工作区 Git 共用。纵横两个方向都由这一层滚动，横向滚动条因此始终在面板底部 */
+.hunk-list {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  background: var(--yx-alias-markdown-code-block);
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 20px;
+  tab-size: 4;
+  scrollbar-width: thin;
+  scrollbar-color: var(--dsw-alias-scrollbar-bg-l2) transparent;
+}
+
+.hunk-list:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
+/* 与最宽的一行同宽，增删行的底色才能铺满 */
+.hunk-list__canvas {
+  width: max-content;
+  min-width: 100%;
+  padding-bottom: 24px;
+}
+
+.hunk-list--wrap .hunk-list__canvas {
+  width: 100%;
+}
+
+.hunk + .hunk {
+  margin-top: 14px;
+}
+
+.hunk__head {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  border-block: 1px solid var(--dsw-alias-border-l1);
+  background: var(--dsw-alias-bg-layer-1);
+}
+
+.hunk:first-child .hunk__head {
+  border-top: 0;
+}
+
+.hunk__bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  height: 28px;
+  padding: 0 12px;
+}
+
+/* 标题栏与代码同宽，其中的内容贴着可见区域的两侧，不随代码横向移动 */
+.hunk__bar > * {
+  position: sticky;
+  left: 12px;
+  right: 12px;
+}
+
+.hunk__range {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+}
+
+.hunk--picked .hunk__head {
+  box-shadow: inset 3px 0 var(--dsw-alias-state-error-primary);
+}
+
+.hunk-line {
+  --line-tint: transparent;
+  display: flex;
+  min-height: 20px;
+  background: var(--line-tint);
+}
+
+.hunk-line--add {
+  --line-tint: var(--diff-add-bg);
+}
+
+.hunk-line--del {
+  --line-tint: var(--diff-del-bg);
+}
+
+/* 行号固定在左侧，底色必须不透明，代码从下面滑过时才不会透出来 */
+.hunk-line__gutter {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding: 0 8px 0 10px;
+  background: linear-gradient(var(--line-tint), var(--line-tint)), var(--yx-alias-markdown-code-block);
+  user-select: none;
+}
+
+.hunk-line__gutter i,
+.hunk-line__gutter b {
+  color: var(--dsw-alias-label-tertiary);
+  font-size: 11px;
+  font-style: normal;
+  font-weight: 400;
+}
+
+.hunk-line__gutter i {
+  width: calc(var(--line-digits) * 1ch);
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.hunk-line__gutter b {
+  width: 1ch;
+  font-size: 12px;
+}
+
+.hunk-line--add .hunk-line__gutter b {
+  color: var(--diff-add-text);
+}
+
+.hunk-line--del .hunk-line__gutter b {
+  color: var(--diff-del-text);
+}
+
+.hunk-line code {
+  flex: 1 0 auto;
+  padding-right: 16px;
+  color: var(--dsw-alias-label-primary);
+  white-space: pre;
+}
+
+.hunk-list--wrap .hunk-line code {
+  flex: 1;
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.hunk-list__more {
+  position: sticky;
+  left: 0;
+  padding: 10px 12px;
+  border: 0;
+  background: none;
+  color: var(--dsw-alias-label-secondary);
+  font: inherit;
+  font-family: var(--dsw-font-family);
+  cursor: pointer;
+}
+
+.hunk-list__more:hover {
+  color: var(--dsw-alias-label-primary);
+  text-decoration: underline;
+  text-underline-offset: 0.2em;
+}
+
+.hunk-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.hunk-controls button {
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
+  border: 0;
+  border-radius: var(--yx-radius-sm);
+  background: none;
+  color: inherit;
+  cursor: pointer;
+}
+
+.hunk-controls button:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+  color: var(--dsw-alias-label-primary);
+}
+
+.hunk-controls button[aria-pressed="true"] {
+  background: var(--yx-alias-interactive-bg-hover-accent);
+  color: var(--dsw-alias-label-primary);
+}
+
+.hunk-controls button:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -1px;
+}
+
+.hunk-controls__position {
+  min-width: 3ch;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}

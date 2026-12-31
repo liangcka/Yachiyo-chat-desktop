@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { useLocale } from "../../i18n/locale-context";
-import { ChevronRight, FolderGit2, GitCompareArrows, Play, RefreshCw } from "lucide-react";
+import { ChevronRight, FolderGit2, GitCompareArrows, SquareTerminal, RefreshCw } from "lucide-react";
 import type { UiCopy } from "../../i18n/messages";
 import { executeDesktopAgentTool } from "../../services/desktop-bridge";
 import { useProjectState } from "../../services/project-manager";
@@ -16,6 +16,7 @@ export interface WorkspacePanelProps {
   onOpenFile?: (path: string) => void;
   /** @ 引用文件到对话输入框 */
   onReferenceFile?: (path: string) => void;
+  onOpenTerminal?: () => void;
   /** 打开 diff 审阅（编辑器视图的变更审阅 tab） */
   onOpenReview?: () => void;
   isAgentRunning?: boolean;
@@ -26,47 +27,30 @@ export function WorkspacePanel({
   copy,
   onOpenFile,
   onReferenceFile,
+  onOpenTerminal,
   onOpenReview,
   isAgentRunning = false,
   onCheckpointRestored,
 }: WorkspacePanelProps) {
   const ja = useLocale() === "ja-JP";
   const { activeProject } = useProjectState();
-  const [terminalOutput, setTerminalOutput] = useState<string>("");
+  const [gitOutput, setGitOutput] = useState<string>("");
   const [isLoading, setIsLoading] = useState(false);
-  const [commandInput, setCommandInput] = useState("");
   /** 递增以强制 FileTree 全树重载 */
   const [treeRefreshKey, setTreeRefreshKey] = useState(0);
   const [checkpointRefreshKey, setCheckpointRefreshKey] = useState(0);
 
   const [isTreeOpen, setIsTreeOpen] = useState(true);
   const [isCheckpointsOpen, setIsCheckpointsOpen] = useState(true);
-  const [isTerminalOpen, setIsTerminalOpen] = useState(true);
 
   const refreshWorkspace = useCallback(() => {
     setTreeRefreshKey((key) => key + 1);
   }, []);
 
-  const handleRunCommand = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!commandInput.trim() || isLoading || isAgentRunning) return;
-
-    const cmd = commandInput.trim();
-    setCommandInput("");
-    setIsLoading(true);
-    setTerminalOutput((prev) => `${prev}\n$ ${cmd}\n`);
-
-    const res = await executeDesktopAgentTool("run_command", { command: cmd }, activeProject);
-    setTerminalOutput((prev) => `${prev}${res.output}\n`);
-    setIsLoading(false);
-    refreshWorkspace();
-  };
-
   const handleGitStatus = async () => {
     setIsLoading(true);
-    setTerminalOutput((prev) => `${prev}\n$ git status --short\n`);
     const res = await executeDesktopAgentTool("git_status", {}, activeProject);
-    setTerminalOutput((prev) => `${prev}${res.output}\n`);
+    setGitOutput(res.output || (ja ? "変更なし" : "没有变更"));
     setIsLoading(false);
   };
 
@@ -196,29 +180,18 @@ export function WorkspacePanel({
         ) : null}
       </div>
 
-      {/* 4. 可折叠分区：终端 */}
       <div className="workspace-panel__collapsible">
         <div className="workspace-panel__section-header">
-          <button
-            type="button"
-            className="workspace-panel__section-toggle"
-            aria-expanded={isTerminalOpen}
-            onClick={() => setIsTerminalOpen((prev) => !prev)}
-          >
-            <ChevronRight
-              size={12}
-              className={`workspace-panel__section-chevron ${
-                isTerminalOpen ? "workspace-panel__section-chevron--open" : ""
-              }`}
-            />
-            <span className="workspace-panel__section-title">
-              {copy?.terminalTitle ?? "终端"}
-            </span>
-          </button>
+          {onOpenTerminal ? (
+            <button type="button" className="workspace-panel__btn workspace-panel__btn--xs" onClick={onOpenTerminal}>
+              <SquareTerminal size={13} /> {ja ? "ターミナルを開く" : "打开终端"}
+            </button>
+          ) : null}
           <div className="workspace-panel__section-actions">
             <button
               type="button"
               className="workspace-panel__btn workspace-panel__btn--xs"
+              disabled={isLoading}
               onClick={() => void handleGitStatus()}
             >
               <FolderGit2 size={12} /> Status
@@ -236,36 +209,7 @@ export function WorkspacePanel({
           </div>
         </div>
 
-        {isTerminalOpen ? (
-          <div className="workspace-panel__section workspace-panel__section--terminal">
-            <pre className="workspace-panel__terminal-output">
-              {terminalOutput ||
-                (ja
-                  ? "準備完了。下にコマンドを入力するか、八千代に実行を任せてください。"
-                  : "就绪。可在下方输入命令或由八千代自动执行。")}
-            </pre>
-
-            <form onSubmit={handleRunCommand} className="workspace-panel__cmd-form">
-              <input
-                type="text"
-                className="workspace-panel__input workspace-panel__cmd-input"
-                value={commandInput}
-                onChange={(e) => setCommandInput(e.target.value)}
-                placeholder={ja ? "ターミナルコマンドを入力 (例: npm test)…" : "输入终端命令 (如 npm test)..."}
-                disabled={isLoading || isAgentRunning}
-              />
-              <button
-                type="submit"
-                className="workspace-panel__btn workspace-panel__btn--send"
-                disabled={isLoading || isAgentRunning || !commandInput.trim()}
-                title={ja ? "コマンドを実行" : "执行命令"}
-                aria-label={ja ? "コマンドを実行" : "执行命令"}
-              >
-                <Play size={12} />
-              </button>
-            </form>
-          </div>
-        ) : null}
+        {gitOutput ? <pre className="workspace-panel__terminal-output">{gitOutput}</pre> : null}
       </div>
     </div>
   );

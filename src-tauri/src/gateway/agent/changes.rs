@@ -321,16 +321,19 @@ impl ChangeLedger {
         Ok(())
     }
 
-    /// 用户在审阅中处理完某个文件后记录处理后的版本，区分“已处理”与“之后被外部修改”
-    pub fn mark_reviewed(&mut self, path: &str) -> Result<(), String> {
-        let (current, bytes) = self.current(path)?;
+    /// 用户在审阅中处理完某个文件后记录处理后的版本，区分“已处理”与“之后被外部修改”。
+    /// bytes 是刚写入或刚核对过的内容，不重新读盘：其间别处写入的内容不能算作用户处理过的版本
+    pub fn mark_reviewed(&mut self, path: &str, bytes: Option<&[u8]>) -> Result<RunFileChange, String> {
         self.prepare_directory()?;
-        if let Some(bytes) = bytes.as_deref() {
+        if let Some(bytes) = bytes {
             self.store_blob(bytes)?;
         }
+        let current = FileVersion::of(bytes);
         let entry = self.file.entries.get_mut(path).ok_or("该文件不是本次运行的改动")?;
-        entry.reviewed = Some(current);
-        self.save()
+        entry.reviewed = Some(current.clone());
+        let change = describe(entry, current);
+        self.save()?;
+        Ok(change)
     }
 }
 
@@ -352,7 +355,7 @@ pub fn tool_target(workspace: &Path, arguments: &serde_json::Value) -> Option<St
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChangeState {
-    /// 当前内容就是本次运行写入的版本
+    /// 当前内容就是本次运行写入的版本，用户还没有处理
     Agent,
     /// 用户已在审阅中处理，当前内容就是处理后的版本
     Reviewed,
@@ -379,16 +382,20 @@ pub struct RunFileChange {
     pub source: ChangeSource,
     pub calls: Vec<String>,
     pub baseline: FileVersion,
+    /// 本次运行写入的版本；已处理的文件据此区分整体保留与部分撤销
+    pub agent: FileVersion,
     pub current: FileVersion,
 }
 
 pub fn classify(entry: &LedgerEntry, current: &FileVersion) -> ChangeState {
-    if *current == entry.agent {
-        ChangeState::Agent
-    } else if *current == entry.baseline {
+    if *current == entry.baseline {
         ChangeState::Reverted
     } else if entry.reviewed.as_ref() == Some(current) {
+        // 先于 agent 判断：整体保留时两者是同一个版本，用户的决定优先，
+        // 否则保留过的文件仍算待处理，会被“撤销全部待处理”一并撤销
         ChangeState::Reviewed
+    } else if *current == entry.agent {
+        ChangeState::Agent
     } else {
         ChangeState::Conflict
     }
@@ -403,22 +410,22 @@ pub fn kind_of(baseline: &FileVersion, current: &FileVersion, agent: &FileVersio
     }
 }
 
+fn describe(entry: &LedgerEntry, current: FileVersion) -> RunFileChange {
+    RunFileChange {
+        path: entry.path.clone(),
+        kind: kind_of(&entry.baseline, &current, &entry.agent),
+        state: classify(entry, &current),
+        source: entry.source,
+        calls: entry.calls.clone(),
+        baseline: entry.baseline.clone(),
+        agent: entry.agent.clone(),
+        current,
+    }
+}
+
 /// 列出某次运行的全部改动及其当前状态
 pub fn list_changes(ledger: &ChangeLedger) -> Result<Vec<RunFileChange>, String> {
-    let mut changes = Vec::new();
-    for entry in ledger.entries() {
-        let (current, _) = ledger.current(&entry.path)?;
-        changes.push(RunFileChange {
-            path: entry.path.clone(),
-            kind: kind_of(&entry.baseline, &current, &entry.agent),
-            state: classify(entry, &current),
-            source: entry.source,
-            calls: entry.calls.clone(),
-            baseline: entry.baseline.clone(),
-            current,
-        });
-    }
-    Ok(changes)
+    ledger.entries().map(|entry| Ok(describe(entry, ledger.current(&entry.path)?.0))).collect()
 }
 
 /// 某个改动文件的审阅内容：改动前与当前的文本视图
@@ -445,16 +452,7 @@ pub fn run_changes(workspace: &Path, storage_base: &Path, run_id: &str) -> Resul
 fn change_for(ledger: &ChangeLedger, path: &str) -> Result<(LedgerEntry, RunFileChange, crate::tools::versioned::FileSnapshot), String> {
     let entry = ledger.entry(path).cloned().ok_or("该文件不是本次运行的改动")?;
     let snapshot = crate::tools::versioned::read_snapshot(ledger.workspace(), path)?;
-    let current = FileVersion::of(snapshot.bytes.as_deref());
-    let change = RunFileChange {
-        path: entry.path.clone(),
-        kind: kind_of(&entry.baseline, &current, &entry.agent),
-        state: classify(&entry, &current),
-        source: entry.source,
-        calls: entry.calls.clone(),
-        baseline: entry.baseline.clone(),
-        current,
-    };
+    let change = describe(&entry, FileVersion::of(snapshot.bytes.as_deref()));
     Ok((entry, change, snapshot))
 }
 
@@ -473,6 +471,7 @@ pub fn run_change_content(workspace: &Path, storage_base: &Path, run_id: &str, p
 /// 撤销本次运行对某个文件的改动。content 为 None 时整体恢复改动前的版本（新建的文件被删除），
 /// 否则写入界面按所选块合并出的文本（只撤销所选块，其余保持现状）。
 /// 运行写入之后又被他人修改的文件不允许撤销；当前版本与 expected 不一致时拒绝覆盖。
+/// 返回的是写入后的版本，界面据此反悔时同样会核对，不会盖掉随后别处写入的内容。
 pub fn revert_run_change(
     workspace: &Path,
     storage_base: &Path,
@@ -502,8 +501,7 @@ pub fn revert_run_change(
         }
     };
     crate::tools::versioned::write_checked(workspace, storage_base, &path, bytes.as_deref(), expected)?;
-    ledger.mark_reviewed(&path)?;
-    Ok(change_for(&ledger, &path)?.1)
+    ledger.mark_reviewed(&path, bytes.as_deref())
 }
 
 /// 批量撤销时的处理顺序：先恢复修改过的文件，再恢复被删除的文件，最后删除新建的文件。
@@ -546,19 +544,22 @@ pub fn revert_run_changes(
     }
     plan.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
-    let mut reverted: Vec<String> = Vec::new();
+    let mut reverted: Vec<RunFileChange> = Vec::with_capacity(plan.len());
     for (_, path, entry, expected) in &plan {
-        let result = ledger
-            .read_blob(&entry.baseline)
-            .and_then(|bytes| crate::tools::versioned::write_checked(workspace, storage_base, path, bytes.as_deref(), expected.as_deref()))
-            .and_then(|_| ledger.mark_reviewed(path));
-        if let Err(error) = result {
-            let done = if reverted.is_empty() { "没有撤销任何文件".to_string() } else { format!("已撤销 {}", reverted.join("、")) };
-            return Err(format!("{error}（{done}；'{path}' 及之后的文件未处理）"));
+        let result = ledger.read_blob(&entry.baseline).and_then(|bytes| {
+            crate::tools::versioned::write_checked(workspace, storage_base, path, bytes.as_deref(), expected.as_deref())?;
+            ledger.mark_reviewed(path, bytes.as_deref())
+        });
+        match result {
+            Ok(change) => reverted.push(change),
+            Err(error) => {
+                let paths: Vec<&str> = reverted.iter().map(|change| change.path.as_str()).collect();
+                let done = if paths.is_empty() { "没有撤销任何文件".to_string() } else { format!("已撤销 {}", paths.join("、")) };
+                return Err(format!("{error}（{done}；'{path}' 及之后的文件未处理）"));
+            }
         }
-        reverted.push(path.clone());
     }
-    plan.iter().map(|(_, path, _, _)| change_for(&ledger, path).map(|(_, change, _)| change)).collect()
+    Ok(reverted)
 }
 
 /// 保留本次运行对某个文件的改动：记录用户已处理，之后被修改会以冲突呈现
@@ -572,8 +573,7 @@ pub fn keep_run_change(workspace: &Path, storage_base: &Path, run_id: &str, path
     if change.state == ChangeState::Conflict {
         return Err(format!("{}: 文件 '{path}' 在本次运行写入后又被修改。", crate::tools::versioned::VERSION_CONFLICT));
     }
-    ledger.mark_reviewed(&path)?;
-    Ok(change_for(&ledger, &path)?.1)
+    ledger.mark_reviewed(&path, snapshot.bytes.as_deref())
 }
 
 /// 把文件恢复为本次运行写入的版本（撤销之后反悔时使用），同样核对当前版本
@@ -583,5 +583,5 @@ pub fn restore_agent_version(workspace: &Path, storage_base: &Path, run_id: &str
     let entry = ledger.entry(&path).cloned().ok_or("该文件不是本次运行的改动")?;
     let bytes = ledger.read_blob(&entry.agent)?;
     crate::tools::versioned::write_checked(workspace, storage_base, &path, bytes.as_deref(), expected)?;
-    Ok(change_for(&ledger, &path)?.1)
+    Ok(describe(&entry, entry.agent.clone()))
 }

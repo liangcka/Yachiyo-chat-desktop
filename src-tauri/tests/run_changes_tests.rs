@@ -1,6 +1,7 @@
 //! 任务级改动审阅：运行基线、文件工具与命令改动的归属、保留/撤销、版本冲突与并发运行的写入协调。
 //! 模型由脚本替身驱动，文件写入、命令执行、检查点与账本走真实执行路径。
-#![cfg(unix)]
+
+mod support;
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
@@ -19,6 +20,7 @@ use yachiyo_desktop_lib::gateway::agent::runtime::{
 use yachiyo_desktop_lib::tools::versioned::{self, BackupStore, VERSION_CONFLICT};
 use yachiyo_desktop_lib::tools::get_agent_tools_schema;
 use yachiyo_desktop_lib::types::{AgentExecutionMode, ClientStreamEvent, ToolInvocation};
+use support::shell;
 
 struct Workspace {
     _directory: tempfile::TempDir,
@@ -121,7 +123,7 @@ async fn task_review_keeps_user_edits_and_reverts_only_selected_agent_changes() 
         turn(vec![("e1", "edit_file", serde_json::json!({ "path": "app.ts", "old_string": "line 2\n", "new_string": "line 2 Agent 改动一\n" }))]),
         turn(vec![("r2", "read_file", serde_json::json!({ "path": "app.ts" }))]),
         turn(vec![("e2", "edit_file", serde_json::json!({ "path": "app.ts", "old_string": "line 38\n", "new_string": "line 38 Agent 改动二\n" }))]),
-        turn(vec![("c1", "run_command", serde_json::json!({ "command": "echo generated > generated.txt && rm obsolete.txt" }))]),
+        turn(vec![("c1", "run_command", serde_json::json!({ "command": shell("echo generated > generated.txt && rm obsolete.txt", "Set-Content generated.txt generated; Remove-Item obsolete.txt") }))]),
         // 改了代码却没运行验证：交付前提醒一次，模型随后给出最终回复
         done(),
         done(),
@@ -149,6 +151,7 @@ async fn task_review_keeps_user_edits_and_reverts_only_selected_agent_changes() 
     assert!(stale.unwrap_err().starts_with(VERSION_CONFLICT), "版本不一致时拒绝覆盖");
     let reverted = revert_run_change(&ws.root, &ws.storage, "run-review", "app.ts", Some(&merged), content.current.digest.as_deref()).unwrap();
     assert_eq!(reverted.state, ChangeState::Reviewed);
+    assert_ne!(reverted.agent, reverted.current, "部分撤销后与运行写入的版本不同");
     let after = read(&ws, "app.ts");
     assert!(after.contains("line 20 用户的修改"), "用户已有的修改必须保留");
     assert!(after.contains("Agent 改动二"), "未选择的改动保持现状");
@@ -173,9 +176,45 @@ async fn task_review_keeps_user_edits_and_reverts_only_selected_agent_changes() 
     assert!(refused.unwrap_err().starts_with(VERSION_CONFLICT));
     assert_eq!(read(&ws, "generated.txt"), "外部编辑器的修改\n");
 
-    // 保留：记录已处理；之后再被修改会重新以冲突呈现
+    // 保留：记录已处理且不改动文件，重新读取后仍是已处理；之后再被修改会重新以冲突呈现
+    let before_keep = read(&ws, "app.ts");
     let kept = keep_run_change(&ws.root, &ws.storage, "run-review", "app.ts", digest_of(&ws, "app.ts").as_deref()).unwrap();
-    assert_eq!(kept.state, ChangeState::Agent);
+    assert_eq!(kept.state, ChangeState::Reviewed);
+    assert_eq!(kept.agent, kept.current, "整体保留时当前内容就是运行写入的版本");
+    assert_eq!(read(&ws, "app.ts"), before_keep);
+    let state_of = |path: &str| {
+        run_changes(&ws.root, &ws.storage, "run-review").unwrap().into_iter().find(|change| change.path == path).unwrap().state
+    };
+    assert_eq!(state_of("app.ts"), ChangeState::Reviewed, "保留过的文件不再是待处理");
+
+    // 保留之后仍可反悔：整体撤销，再恢复运行写入的版本，恢复后重新等待处理
+    let undone = revert_run_change(&ws.root, &ws.storage, "run-review", "app.ts", None, digest_of(&ws, "app.ts").as_deref()).unwrap();
+    assert_eq!(undone.state, ChangeState::Reverted);
+    let again = restore_agent_version(&ws.root, &ws.storage, "run-review", "app.ts", digest_of(&ws, "app.ts").as_deref()).unwrap();
+    assert_eq!(again.state, ChangeState::Agent);
+
+    keep_run_change(&ws.root, &ws.storage, "run-review", "app.ts", digest_of(&ws, "app.ts").as_deref()).unwrap();
+    write(&ws, "app.ts", "保留之后又被修改\n");
+    assert_eq!(state_of("app.ts"), ChangeState::Conflict);
+}
+
+#[test]
+fn a_write_from_elsewhere_right_after_a_decision_is_not_counted_as_decided() {
+    let ws = workspace();
+    let mut ledger = ChangeLedger::open(&ws.root, &ws.storage, "run-race").unwrap();
+    write(&ws, "app.ts", "Agent 写入\n");
+    ledger.record_file_tool("app.ts", Some("改动前\n".as_bytes()), "call-1").unwrap();
+
+    // 撤销写入之后、登记之前，别的程序又写入了新内容
+    write(&ws, "app.ts", "别处写入\n");
+    let handled = ledger.mark_reviewed("app.ts", Some("只撤销了一块\n".as_bytes())).unwrap();
+    assert_eq!(handled.state, ChangeState::Reviewed);
+    assert_eq!(run_changes(&ws.root, &ws.storage, "run-race").unwrap()[0].state, ChangeState::Conflict, "别处写入的内容不算处理过");
+
+    // 界面用返回的版本反悔：版本对不上，别处写入的内容保持不变
+    let refused = restore_agent_version(&ws.root, &ws.storage, "run-race", "app.ts", handled.current.digest.as_deref());
+    assert!(refused.unwrap_err().starts_with(VERSION_CONFLICT));
+    assert_eq!(read(&ws, "app.ts"), "别处写入\n");
 }
 
 #[tokio::test]
@@ -207,13 +246,13 @@ async fn concurrent_runs_in_one_workspace_take_turns_and_attribute_their_own_cha
     let ws = workspace();
     let lock = Arc::new(tokio::sync::Mutex::new(()));
     let first = run(&ws, "run-a", vec![
-        turn(vec![("a1", "run_command", serde_json::json!({ "command": "sleep 0.6; echo a > a.txt" }))]),
+        turn(vec![("a1", "run_command", serde_json::json!({ "command": shell("sleep 0.6; echo a > a.txt", "Start-Sleep -Milliseconds 600; Set-Content a.txt a") }))]),
         done(),
     ], Arc::clone(&lock));
     let second = async {
         tokio::time::sleep(Duration::from_millis(150)).await;
         run(&ws, "run-b", vec![
-            turn(vec![("b1", "run_command", serde_json::json!({ "command": "echo b > b.txt" }))]),
+            turn(vec![("b1", "run_command", serde_json::json!({ "command": shell("echo b > b.txt", "Set-Content b.txt b") }))]),
             done(),
         ], Arc::clone(&lock))
         .await

@@ -28,7 +28,7 @@ describe("ToolCard", () => {
         locale="zh-CN"
       />,
     );
-    expect(screen.getByText("运行 `cargo check`")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "运行 cargo check" })).toBeInTheDocument();
     expect(container.querySelector(".tool-card__spinner")).toBeInTheDocument();
     expect(screen.queryByText("执行中")).not.toBeInTheDocument();
     expect(screen.queryByText("実行中")).not.toBeInTheDocument();
@@ -64,7 +64,7 @@ describe("ToolCard", () => {
     expect(screen.queryByText("total 42")).not.toBeInTheDocument();
 
     // 点击展开
-    fireEvent.click(screen.getByRole("button", { name: /运行 `ls -la`/ }));
+    fireEvent.click(screen.getByRole("button", { name: /运行 ls -la/ }));
     expect(screen.getByText("total 42")).toBeInTheDocument();
 
     // 输出区域与详情折叠
@@ -117,7 +117,7 @@ describe("ToolCard", () => {
 
   it("失败步骤展开后默认显示错误输出，参数仍收在详情内", () => {
     render(<ToolCard toolName="run_command" args={{ command: "check" }} isError output="配置缺失" />);
-    fireEvent.click(screen.getByRole("button", { name: /运行 `check`/ }));
+    fireEvent.click(screen.getByRole("button", { name: /运行 check/ }));
     expect(screen.getByText("配置缺失")).toBeVisible();
     expect(screen.getByText(/"command": "check"/)).not.toBeVisible();
   });
@@ -172,7 +172,7 @@ describe("ToolCard", () => {
     rerender(<ToolCard toolName="run_command" args={{ command: "npm test" }} isError output="[结果] 失败：退出码 1" command={record} />);
     expect(screen.getByText("退出码 1 · 3.2 秒")).toHaveClass("tool-card__status--error");
     expect(screen.queryByRole("button", { name: /停止命令/ })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByRole("button", { name: /运行 `npm test`/ }));
+    fireEvent.click(screen.getByRole("button", { name: /运行 npm test/ }));
     expect(screen.getByText("完整日志：.yachiyo/spill/command-1.log")).toBeVisible();
   });
 

@@ -6,16 +6,24 @@ function formatTokens(tokens: number): string {
   return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
 }
 
-function noteText(note: RunNoteRecord, ja: boolean): string {
+function noteText(note: RunNoteRecord, ja: boolean, resumed: number): string {
   switch (note.kind) {
+    case "upstream_resumed":
+      return ja
+        ? `モデルとの接続が切れた後、自動的に再接続しました${resumed > 1 ? `（${resumed} 回）` : ""}。`
+        : `与模型服务的连接中断后已自动恢复${resumed > 1 ? `（${resumed} 次）` : ""}。`;
+    case "answer_requested":
+      return ja
+        ? "モデルが本文を返さずに終了したため、最終回答を自動で求め直しました。"
+        : "模型没有给出正文就结束了，已自动请它补上最终答复。";
     case "context_compacted":
       return ja
         ? `文脈を圧縮しました：以前の ${note.foldedTurns} ステップを折りたたみました（約 ${formatTokens(note.beforeTokens)} → ${formatTokens(note.afterTokens)} tokens）。目的・追加の指示・変更ファイル・失敗の記録はまとめに残しています。`
         : `上下文已压缩：折叠了 ${note.foldedTurns} 轮较早的步骤（约 ${formatTokens(note.beforeTokens)} → ${formatTokens(note.afterTokens)} tokens），目标、补充要求、改动文件与失败记录保留在摘要中。`;
     case "context_overflow":
       return ja
-        ? `文脈がモデルのウィンドウに収まらないため停止しました（約 ${formatTokens(note.tokens)} tokens、上限 ${formatTokens(note.budgetTokens)}）。`
-        : `上下文超出模型窗口，任务已停止（约 ${formatTokens(note.tokens)} tokens，预算 ${formatTokens(note.budgetTokens)}）。`;
+        ? `文脈がモデルのウィンドウに収まらないため停止しました（約 ${formatTokens(note.tokens)} tokens、上限 ${formatTokens(note.budgetTokens)}）。文脈を圧縮するか、新しい会話を始めてください。`
+        : `上下文超出模型窗口，任务已停止（约 ${formatTokens(note.tokens)} tokens，预算 ${formatTokens(note.budgetTokens)}）。请压缩上下文或新建对话。`;
     case "verification_reminder":
       return note.reason === "not_verified"
         ? ja
@@ -32,12 +40,21 @@ export function RunNotes({ notes, locale, latest }: { notes: ReadonlyArray<RunNo
   const followUp = useContext(FollowUpContext);
   if (notes.length === 0) return null;
   const ja = locale === "ja-JP";
+  const visible: RunNoteRecord[] = [];
+  let resumed = 0;
+  for (const note of notes) {
+    if (note.kind === "upstream_resumed") {
+      resumed += 1;
+      if (resumed > 1) continue;
+    }
+    visible.push(note);
+  }
   const overflow = notes.some((note) => note.kind === "context_overflow");
   return (
     <section className="run-notes" aria-label={ja ? "実行中の通知" : "运行提示"}>
       <ul>
-        {notes.map((note, index) => (
-          <li key={index} className={`run-notes__item run-notes__item--${note.kind}`}>{noteText(note, ja)}</li>
+        {visible.map((note, index) => (
+          <li key={index} className={`run-notes__item run-notes__item--${note.kind}`}>{noteText(note, ja, resumed)}</li>
         ))}
       </ul>
       {overflow && latest && followUp !== undefined ? (

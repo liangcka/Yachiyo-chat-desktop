@@ -2,8 +2,11 @@ import { useContext, useEffect, useRef, useState, type ReactNode } from "react";
 import { ChevronRight } from "lucide-react";
 import type { ChatMessage, Locale, MessageContentSegment, ToolStep } from "../../domain/chat";
 import { collectModifiedFiles } from "../../domain/file-changes";
+import { stripCitationMarkers } from "../../domain/markdown-code";
+import { isFailedStep, projectToolStep, toolKind } from "../../domain/tool-projection";
 import { summarizeMessageVerification } from "../../domain/verification";
 import { ToolCard } from "../tools/ToolCard";
+import { formatReadSummary } from "../tools/tool-description";
 import { FileChangeSummary } from "./FileChangeSummary";
 import { RunNotes } from "./RunNotes";
 import { RunResultSummary } from "./RunResultSummary";
@@ -79,11 +82,22 @@ function isCommandTool(name: string): boolean {
   return name === "run_command";
 }
 
+/** 计划条已经在显示任务清单，时间线里只保留更新失败的那次 */
+function isRoutinePlanUpdate(step: ToolStep): boolean {
+  return toolKind(step.name) === "plan" && !step.result?.isError;
+}
+
+/** 已成功的读取、查找与 Git 查询可以合并成一行；进行中、待批准和失败的始终单独可见 */
+function isSettledRead(step: ToolStep): boolean {
+  const { kind, status } = projectToolStep(step);
+  return status === "succeeded" && (kind === "file_read" || kind === "search" || kind === "git");
+}
+
 function StepCard({ step, live, locale, pendingStepId }: { step: ToolStep; live: boolean; locale: Locale; pendingStepId?: string }) {
   const stopCommand = useContext(StopCommandContext);
   const running = live && step.result === undefined;
   return <ToolCard toolName={step.name} args={parseArguments(step.argumentsJson)} output={step.result?.output}
-    isError={step.result?.isError} isRunning={running}
+    isError={isFailedStep(step)} declined={step.result?.declined} isRunning={running}
     isWaitingForApproval={step.id === pendingStepId} locale={locale}
     command={step.result?.command} liveOutput={step.liveOutput}
     onStop={running && step.name === "run_command" && stopCommand !== undefined ? () => stopCommand(step.id) : undefined} />;
@@ -105,7 +119,7 @@ function ToolGroup({ steps, streaming, locale, pendingStepId }: {
     prevRunningRef.current = running;
   }, [running]);
 
-  const failed = steps.filter((step) => step.result?.isError).length;
+  const failed = steps.filter(isFailedStep).length;
   const label = running
     ? (locale === "ja-JP" ? `${steps.length} ステップを実行中` : `正在运行 ${steps.length} 步`)
     : (locale === "ja-JP" ? `${steps.length} ステップを実行` : `已运行 ${steps.length} 步`);
@@ -123,6 +137,20 @@ function ToolGroup({ steps, streaming, locale, pendingStepId }: {
       </summary>
       <div className="message-tool-group__details">
         {steps.map((step) => <StepCard key={step.id} step={step} live={streaming} locale={locale} pendingStepId={pendingStepId} />)}
+      </div>
+    </details>
+  );
+}
+
+function ReadGroup({ steps, locale }: { steps: ReadonlyArray<ToolStep>; locale: Locale }) {
+  return (
+    <details className="message-tool-group message-tool-group--read">
+      <summary className="message-tool-group__summary">
+        <span>{formatReadSummary(steps, locale)}</span>
+        <ChevronRight size={13} aria-hidden="true" />
+      </summary>
+      <div className="message-tool-group__details">
+        {steps.map((step) => <StepCard key={step.id} step={step} live={false} locale={locale} />)}
       </div>
     </details>
   );
@@ -188,27 +216,37 @@ export function MessageContent({ message, locale, hideCitations, pendingPermissi
     return run[0]?.type === "thought" ? [thinking, ...toolNodes] : [...toolNodes, thinking];
   }
 
-  /** 连续的命令步骤收进同一个「已运行 N 步」组，其余步骤各占一行，保持原有先后顺序 */
+  /** 连续的命令收进「已运行 N 步」，连续的只读步骤收进一行摘要，其余各占一行，保持原有先后顺序 */
   function renderToolSteps(steps: ReadonlyArray<ToolStep>, live: boolean): ReactNode[] {
     const nodes: ReactNode[] = [];
     let commands: ToolStep[] = [];
-    const flushCommands = () => {
+    let reads: ToolStep[] = [];
+    const pushStep = (step: ToolStep) => nodes.push(<div key={step.id} className="message-tool-step">
+      <StepCard step={step} live={live} locale={locale} pendingStepId={pendingStepId} />
+    </div>);
+    const flush = () => {
       if (commands.length) {
         nodes.push(<ToolGroup key={`group-${commands[0]!.id}`} steps={commands} locale={locale} streaming={live} pendingStepId={pendingStepId} />);
       }
+      if (reads.length > 1) nodes.push(<ReadGroup key={`reads-${reads[0]!.id}`} steps={reads} locale={locale} />);
+      else reads.forEach(pushStep);
       commands = [];
+      reads = [];
     };
     for (const step of steps) {
+      if (isRoutinePlanUpdate(step)) continue;
       if (isCommandTool(step.name)) {
+        if (reads.length) flush();
         commands.push(step);
-        continue;
+      } else if (isSettledRead(step)) {
+        if (commands.length) flush();
+        reads.push(step);
+      } else {
+        flush();
+        pushStep(step);
       }
-      flushCommands();
-      nodes.push(<div key={step.id} className="message-tool-step">
-        <StepCard step={step} live={live} locale={locale} pendingStepId={pendingStepId} />
-      </div>);
     }
-    flushCommands();
+    flush();
     return nodes;
   }
 
@@ -242,7 +280,7 @@ export function MessageContent({ message, locale, hideCitations, pendingPermissi
         content.push(
           <MarkdownContent
             key={index}
-            text={hideCitations ? text.replace(/\[(\d{1,2})\]/gu, "") : text}
+            text={hideCitations ? stripCitationMarkers(text) : text}
             isAssistant={message.role === "assistant"}
             messageId={message.id}
             isStreaming={streaming}
@@ -262,19 +300,20 @@ export function MessageContent({ message, locale, hideCitations, pendingPermissi
 
   const processSteps = processSegments.flatMap((segment) => {
     const step = segment.type === "tool" ? tools.get(segment.toolId) : undefined;
-    return step ? [step] : [];
+    return step && !isRoutinePlanUpdate(step) ? [step] : [];
   });
-  const failed = processSteps.filter((step) => step.result?.isError).length;
+  const failed = processSteps.filter(isFailedStep).length;
   const durationMs = processDurationMs(processSegments, message.toolSteps, message.contentStartedAtMs);
   const duration = durationMs === undefined ? "" : locale === "ja-JP"
-    ? (durationMs < 1000 ? "1 秒未満で処理 · " : `${Math.round(durationMs / 1000)} 秒で処理 · `)
-    : (durationMs < 1000 ? "已处理不到 1 秒 · " : `已处理 ${Math.round(durationMs / 1000)} 秒 · `);
-  const stepsLabel = locale === "ja-JP" ? `${processSteps.length} ステップを実行` : `运行 ${processSteps.length} 步`;
+    ? (durationMs < 1000 ? "1 秒未満で処理" : `${Math.round(durationMs / 1000)} 秒で処理`)
+    : (durationMs < 1000 ? "已处理不到 1 秒" : `已处理 ${Math.round(durationMs / 1000)} 秒`);
+  const stepsLabel = processSteps.length === 0 ? "" : locale === "ja-JP" ? `${processSteps.length} ステップを実行` : `运行 ${processSteps.length} 步`;
+  const summary = [duration, stepsLabel].filter(Boolean).join(" · ") || (locale === "ja-JP" ? "計画を更新" : "更新了计划");
 
   return <>
     <details className="message-process">
       <summary className="message-process__summary">
-        <span>{duration}{stepsLabel}</span>
+        <span>{summary}</span>
         {failed > 0 ? <span className="message-process__error">{locale === "ja-JP" ? `· ${failed} ステップ失敗` : `· ${failed} 步失败`}</span> : null}
         <ChevronRight size={13} aria-hidden="true" />
       </summary>

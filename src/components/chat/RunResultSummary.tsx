@@ -32,7 +32,8 @@ function describeIssue(issue: UnresolvedIssue, locale: Locale): string {
 export function RunResultSummary({ message, locale, latest }: { message: ChatMessage; locale: Locale; latest: boolean }) {
   const followUp = useContext(FollowUpContext);
   // 运行没能正常结束时，未确认结果的操作由恢复提示说明，这里不重复列出
-  const issues = collectUnresolvedIssues(message).filter((issue) => message.recovery === undefined || issue.kind !== "unknown_operation");
+  const hasNotice = message.recovery !== undefined || message.status === "failed" || message.loopStopped === true;
+  const issues = collectUnresolvedIssues(message).filter((issue) => !hasNotice || issue.kind !== "unknown_operation");
   if (issues.length === 0) return null;
   const ja = locale === "ja-JP";
   const lines = issues.map((issue) => describeIssue(issue, locale));

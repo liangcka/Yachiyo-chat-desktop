@@ -1,0 +1,56 @@
+.message-bubble__run-note.run-failure {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding-inline-start: 0.75rem;
+  border-inline-start: 2px solid var(--yx-alias-border-l1);
+  color: var(--yx-alias-label-secondary);
+  overflow-wrap: anywhere;
+  line-height: 1.55;
+}
+
+.run-failure__reason {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.4rem;
+  color: var(--yx-alias-label-primary);
+}
+
+.run-failure__reason svg {
+  flex-shrink: 0;
+  margin-top: 0.15rem;
+}
+
+.run-failure__detail {
+  flex-basis: 100%;
+  min-width: 0;
+  white-space: pre-wrap;
+  font-weight: 400;
+}
+
+.run-failure__detail summary {
+  cursor: pointer;
+}
+
+.run-failure__detail:not([open]) summary,
+.run-failure__preview {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+
+.run-failure__detail .run-recovery__actions {
+  margin-top: 0.35rem;
+  align-items: center;
+  white-space: normal;
+}
+
+.run-failure .run-failure__detail button {
+  border: 0;
+  padding-inline: 0;
+  margin-inline-end: 0.4rem;
+  text-decoration: underline;
+  text-underline-offset: 0.18em;
+}

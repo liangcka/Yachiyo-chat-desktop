@@ -1,5 +1,5 @@
 import { useContext, useState } from "react";
-import { BookOpen, Bot, Check, ChevronDown, ChevronRight, Copy, FileCode, Globe, Play, Search, Server, Square, Terminal } from "lucide-react";
+import { BookOpen, Bot, Check, ChevronDown, ChevronRight, Copy, FileCode, FolderOpen, GitBranch, GitCompare, Globe, ListTodo, Play, Search, Server, Square, Terminal } from "lucide-react";
 import type { CommandRecord, Locale } from "../../domain/chat";
 import { commandStatusLabel } from "./command-status";
 import { formatToolDescription } from "./tool-description";
@@ -13,6 +13,8 @@ export interface ToolCardProps {
   args?: Record<string, unknown>;
   output?: string;
   isError?: boolean;
+  /** 用户拒绝了这次操作 */
+  declined?: boolean;
   isRunning?: boolean;
   isWaitingForApproval?: boolean;
   locale?: Locale;
@@ -27,7 +29,14 @@ export interface ToolCardProps {
 /** 折叠状态下展示的输出末尾行数 */
 const LIVE_TAIL_LINES = 6;
 
-export function ToolCard({ toolName, args, output, isError, isRunning, isWaitingForApproval, locale = "zh-CN", command, liveOutput, onStop }: ToolCardProps) {
+/** 命令与搜索词按代码显示。标签里最外层的反引号只表示边界，内容自带的反引号照原样保留 */
+function ToolLabel({ toolName, text }: { toolName: string; text: string }) {
+  const match = toolName === "run_command" || toolName === "grep" ? /^([^`]*)`([\s\S]+)`([^`]*)$/u.exec(text) : null;
+  if (match === null) return <>{text}</>;
+  return <>{match[1]}<code className="tool-card__label-code">{match[2]}</code>{match[3]}</>;
+}
+
+export function ToolCard({ toolName, args, output, isError, declined, isRunning, isWaitingForApproval, locale = "zh-CN", command, liveOutput, onStop }: ToolCardProps) {
   const [expanded, setExpanded] = useState(false);
   const [copied, setCopied] = useState(false);
   const [stopping, setStopping] = useState(false);
@@ -43,8 +52,15 @@ export function ToolCard({ toolName, args, output, isError, isRunning, isWaiting
       case "read_file":
       case "write_file":
       case "edit_file":
-      case "list_directory":
         return <FileCode size={14} className="tool-card__icon" aria-hidden="true" />;
+      case "list_directory":
+        return <FolderOpen size={14} className="tool-card__icon" aria-hidden="true" />;
+      case "git_status":
+        return <GitBranch size={14} className="tool-card__icon" aria-hidden="true" />;
+      case "git_diff":
+        return <GitCompare size={14} className="tool-card__icon" aria-hidden="true" />;
+      case "todo_write":
+        return <ListTodo size={14} className="tool-card__icon" aria-hidden="true" />;
       case "glob":
       case "grep":
         return <Search size={14} className="tool-card__icon" aria-hidden="true" />;
@@ -81,7 +97,7 @@ export function ToolCard({ toolName, args, output, isError, isRunning, isWaiting
             {expanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
           </span>
           {getToolIcon()}
-          <span className="tool-card__description">{description}</span>
+          <span className="tool-card__description"><ToolLabel toolName={toolName} text={description} /></span>
         </div>
         {isWaitingForApproval ? (
           <span className="tool-card__waiting" role="status">{locale === "ja-JP" ? "承認待ち" : "等待批准"}</span>
@@ -89,6 +105,8 @@ export function ToolCard({ toolName, args, output, isError, isRunning, isWaiting
           <span className="tool-card__spinner" aria-hidden="true" />
         ) : status !== undefined ? (
           <span className={`tool-card__status tool-card__status--${status.tone}`}>{status.text}</span>
+        ) : declined ? (
+          <span className="tool-card__status">{ja ? "拒否しました" : "已拒绝"}</span>
         ) : null}
       </button>
 

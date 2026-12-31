@@ -1,5 +1,6 @@
 //! 命令执行、取消与审批绑定的循环级测试：模型由脚本替身驱动，命令、取消与进程终止走真实执行路径
-#![cfg(unix)]
+
+mod support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,6 +14,7 @@ use yachiyo_desktop_lib::gateway::agent::runtime::{
 use yachiyo_desktop_lib::tools::get_agent_tools_schema;
 use yachiyo_desktop_lib::tools::process::ProcessTable;
 use yachiyo_desktop_lib::types::{AgentExecutionMode, ClientStreamEvent, PermissionOutcome, ProviderId, ToolInvocation};
+use support::{process_alive, read_pid, shell, spawn_child, wait_child};
 
 struct ScriptedExecutor {
     turns: Mutex<Vec<TurnOutcome>>,
@@ -65,17 +67,11 @@ fn full_auto() -> AgentLoopConfig {
     AgentLoopConfig { execution_mode: AgentExecutionMode::FullAuto, ..AgentLoopConfig::default() }
 }
 
-fn process_alive(pid: i32) -> bool {
-    match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat.rsplit(')').next().map(|rest| !rest.trim_start().starts_with('Z')).unwrap_or(false),
-        Err(_) => false,
-    }
-}
-
 #[tokio::test]
 async fn failing_test_command_is_reported_as_failure_to_ui_and_model() {
     let dir = tempfile::tempdir().unwrap();
-    let executor = ScriptedExecutor::new(vec![command_turn("t1", "echo 'FAIL: 1 test failed' >&2; exit 1"), final_turn("测试失败了")]);
+    let failing = shell("echo 'FAIL: 1 test failed' >&2; exit 1", "[Console]::Error.WriteLine('FAIL: 1 test failed'); exit 1");
+    let executor = ScriptedExecutor::new(vec![command_turn("t1", &failing), final_turn("测试失败了")]);
     let (sink, events) = collector();
     let outcome = run_agent_loop(
         vec![AgentMessage::User { text: "运行测试".to_string(), image_data_url: None }],
@@ -123,7 +119,8 @@ async fn failing_test_command_is_reported_as_failure_to_ui_and_model() {
 #[tokio::test]
 async fn long_command_streams_output_before_its_result() {
     let dir = tempfile::tempdir().unwrap();
-    let executor = ScriptedExecutor::new(vec![command_turn("t1", "echo 开始构建; sleep 0.8; echo 构建完成"), final_turn("完成")]);
+    let build = shell("echo 开始构建; sleep 0.8; echo 构建完成", "echo 开始构建; Start-Sleep -Milliseconds 800; echo 构建完成");
+    let executor = ScriptedExecutor::new(vec![command_turn("t1", &build), final_turn("完成")]);
     let (sink, events) = collector();
     run_agent_loop(
         vec![AgentMessage::User { text: "构建".to_string(), image_data_url: None }],
@@ -158,7 +155,7 @@ async fn cancelling_a_run_terminates_the_running_command_before_finishing() {
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("child.pid");
     let executor = ScriptedExecutor::new(vec![
-        command_turn("t1", &format!("sleep 30 & echo $! > '{}'; wait", pid_file.display())),
+        command_turn("t1", &spawn_child(&pid_file, &wait_child())),
         final_turn("不应到达"),
     ]);
     let (sink, events) = collector();
@@ -167,15 +164,10 @@ async fn cancelling_a_run_terminates_the_running_command_before_finishing() {
     let watcher = (Arc::clone(&processes), Arc::clone(&cancelled), pid_file.clone());
     let observed = tokio::spawn(async move {
         // 命令登记到运行的进程表且后台子进程已启动后再请求取消，模拟用户在命令运行中点击停止
-        for _ in 0..100 {
-            let started = std::fs::read_to_string(&watcher.2).is_ok_and(|text| !text.trim().is_empty());
-            if let (Some(info), true) = (watcher.0.list().first().cloned(), started) {
-                watcher.1.store(true, Ordering::SeqCst);
-                return Some(info);
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        None
+        read_pid(&watcher.2).await;
+        let info = watcher.0.list().first().cloned();
+        watcher.1.store(true, Ordering::SeqCst);
+        info
     });
     let started = Instant::now();
     let outcome = run_agent_loop(
@@ -195,7 +187,7 @@ async fn cancelling_a_run_terminates_the_running_command_before_finishing() {
     let info = observed.await.unwrap().expect("命令出现在运行的进程表中");
     assert_eq!(info.call_id.as_deref(), Some("t1"));
     assert!(matches!(outcome, LoopOutcome::Cancelled { ref unknown } if unknown.is_empty()));
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(20));
     assert_eq!(executor.calls(), 1, "取消后不再调度新的模型轮次");
     assert!(processes.list().is_empty());
 
@@ -209,8 +201,7 @@ async fn cancelling_a_run_terminates_the_running_command_before_finishing() {
         .expect("取消的命令仍有结构化结果");
     assert_eq!(command["endReason"], "cancelled");
     assert_eq!(command["exitConfirmed"], true);
-    let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-    assert!(!process_alive(pid), "受管命令的子进程必须随取消结束");
+    assert!(!process_alive(read_pid(&pid_file).await), "受管命令的子进程必须随取消结束");
 }
 
 #[tokio::test]
@@ -246,7 +237,8 @@ async fn approval_timeout_is_distinguished_from_denial() {
 async fn approval_arriving_after_cancellation_never_executes() {
     let dir = tempfile::tempdir().unwrap();
     let marker = dir.path().join("executed.txt");
-    let executor = ScriptedExecutor::new(vec![command_turn("t1", &format!("touch '{}'", marker.display())), final_turn("不应到达")]);
+    let touch = shell(&format!("touch '{}'", marker.display()), &format!("New-Item -ItemType File '{}'", marker.display()));
+    let executor = ScriptedExecutor::new(vec![command_turn("t1", &touch), final_turn("不应到达")]);
     let gate = Arc::new(ApprovalRegistry::new());
     let cancelled = Arc::new(AtomicBool::new(false));
     let (inner_sink, _events) = collector();

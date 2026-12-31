@@ -97,6 +97,13 @@ pub fn is_domestic_endpoint(base_url: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 端点是否在本机上（Ollama、LM Studio 等）。除 `localhost` 外只认回环地址字面量，不解析域名
+pub fn is_loopback_endpoint(base_url: &str) -> bool {
+    endpoint_host(base_url).is_some_and(|host| {
+        host == "localhost" || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    })
+}
+
 /// 请求用途：聊天正文、标题摘要与联网判定等小预算辅助请求，或 Agent 工具循环
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RequestPurpose {

@@ -1,0 +1,87 @@
+/* 语法配色：深色取夜空靛蓝的邻近色，浅色压低明度。两套在代码底色与增删行底色上的对比度都不低于 4.5:1 */
+:root {
+  --code-comment: #8f94b2;
+  --code-keyword: #b9a5ff;
+  --code-string: #9ed6a6;
+  --code-number: #f0b37e;
+  --code-title: #8fb4ff;
+  --code-type: #7dd0d6;
+  --code-attr: #c9b6e8;
+  --code-tag: #f296a4;
+  --code-meta: #dcc588;
+}
+
+[data-theme="light"] {
+  --code-comment: #62656f;
+  --code-keyword: #6f3cc3;
+  --code-string: #1b6b38;
+  --code-number: #96480a;
+  --code-title: #2450b5;
+  --code-type: #0c636c;
+  --code-attr: #6d3f86;
+  --code-tag: #a82c46;
+  --code-meta: #725500;
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--code-comment);
+}
+
+.hljs-keyword,
+.hljs-literal,
+.hljs-doctag,
+.hljs-selector-pseudo {
+  color: var(--code-keyword);
+}
+
+.hljs-string,
+.hljs-char,
+.hljs-regexp,
+.hljs-addition {
+  color: var(--code-string);
+}
+
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet,
+.hljs-link {
+  color: var(--code-number);
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-selector-id {
+  color: var(--code-title);
+}
+
+.hljs-type,
+.hljs-built_in,
+.hljs-title.class_,
+.hljs-selector-class {
+  color: var(--code-type);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-property,
+.hljs-template-variable,
+.hljs-variable.language_ {
+  color: var(--code-attr);
+}
+
+.hljs-tag .hljs-name,
+.hljs-name,
+.hljs-selector-tag,
+.hljs-deletion {
+  color: var(--code-tag);
+}
+
+.hljs-meta,
+.hljs-variable.constant_ {
+  color: var(--code-meta);
+}
+
+.hljs-strong {
+  font-weight: 600;
+}

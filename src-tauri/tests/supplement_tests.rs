@@ -1,6 +1,5 @@
 //! 运行中的补充要求：排队、在下一次调用模型前送达、最终回复时到达的补充让循环继续、运行结束后拒绝。
 //! 模型由脚本替身驱动，命令走真实执行路径。
-#![cfg(unix)]
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};

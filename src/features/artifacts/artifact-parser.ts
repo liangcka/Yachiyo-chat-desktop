@@ -289,10 +289,23 @@ interface TagMatch {
   readonly afterNameIndex: number;
 }
 
+/** 写在行内代码里的标签是示例文字，不是产物 */
+function isInsideInlineCode(text: string, index: number): boolean {
+  const lineStart = text.lastIndexOf("\n", index - 1) + 1;
+  const lineEnd = text.indexOf("\n", index);
+  const line = text.slice(lineStart, lineEnd === -1 ? text.length : lineEnd);
+  for (const span of line.matchAll(/(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)/gu)) {
+    const start = lineStart + span.index;
+    if (start < index && index < start + span[0].length) return true;
+  }
+  return false;
+}
+
 function findNextArtifactTag(text: string, fromIndex: number): TagMatch | undefined {
   const regex = /<(antartifact|artifact)(?=[\s>/]|$)/giu;
   regex.lastIndex = fromIndex;
-  const match = regex.exec(text);
+  let match = regex.exec(text);
+  while (match && isInsideInlineCode(text, match.index)) match = regex.exec(text);
   if (!match) return undefined;
   return {
     index: match.index,

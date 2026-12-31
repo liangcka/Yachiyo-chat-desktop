@@ -1,11 +1,16 @@
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { useChatController } from "../../app/use-chat-controller";
+import type { EditorWorkspaceController } from "../../app/use-editor-workspace";
+import { chatReducer, initialChatState } from "../../app/chat-reducer";
 import type { ChatMessage, Conversation } from "../../domain/chat";
 import { copyFor } from "../../i18n/messages";
 import { defaultWebSearchSettings } from "../../services/web-search-settings";
+import type { WorkspaceFileView } from "../../services/desktop-bridge";
+import type { GitState } from "../../services/git-client";
 import { projectManager } from "../../services/project-manager";
+import { subscribeWorkspaceFilesChanged } from "../../services/workspace-events";
 import type { SharedViewProps } from "../layout-types";
 import { DesktopLayout } from "./DesktopLayout";
 
@@ -32,7 +37,22 @@ const runChangesBridge = vi.hoisted(() => ({
     baseline: { present: true, digest: "a" },
     current: { present: true, digest: "b" },
   }]),
+  /** 项目里只有 src/login.ts 能读到 */
+  read: vi.fn(async (_workspace: string, path: string): Promise<WorkspaceFileView | { error: string }> => path === "src/login.ts"
+    ? { present: true, content: "一\n二\n三\n", digest: "a", lossless: true, bom: false }
+    : { present: false, content: "", lossless: true, bom: false }),
 }));
+
+/** 布局正在使用的编辑器状态，用来模拟在编辑器里输入 */
+const editorState = vi.hoisted(() => ({ current: undefined as EditorWorkspaceController | undefined }));
+
+vi.mock("../../app/use-editor-workspace", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../../app/use-editor-workspace")>();
+  return {
+    ...actual,
+    useEditorWorkspace: (workspace: string | null) => (editorState.current = actual.useEditorWorkspace(workspace)),
+  };
+});
 
 vi.mock("../../services/desktop-bridge", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../../services/desktop-bridge")>();
@@ -41,6 +61,7 @@ vi.mock("../../services/desktop-bridge", async (importOriginal) => {
     showControlOverlay: overlayBridge.show,
     hideControlOverlay: overlayBridge.hide,
     listRunChanges: runChangesBridge.list,
+    readWorkspaceFile: runChangesBridge.read,
     readRunChange: vi.fn(async (_workspace: string, runId: string, path: string) => ({
       change: (await runChangesBridge.list("", runId))[0]!,
       baseline: { present: true, content: `${path} 改动前\n`, digest: "a", lossless: true, bom: false },
@@ -49,11 +70,38 @@ vi.mock("../../services/desktop-bridge", async (importOriginal) => {
   };
 });
 
+const repositoryBridge = vi.hoisted(() => ({ state: vi.fn<(workspace: string) => Promise<GitState>>() }));
+
+vi.mock("../../services/git-client", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../services/git-client")>()),
+  readGitState: repositoryBridge.state,
+  readGitLineCounts: vi.fn(async () => []),
+  listGitCommits: vi.fn(async () => []),
+}));
+
+const runNotices = vi.hoisted(() => ({
+  opened: undefined as ((conversationId: string) => void) | undefined,
+}));
+
+vi.mock("../../services/run-notices", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../../services/run-notices")>()),
+  onRunNoticeOpened: vi.fn(async (handler: (conversationId: string) => void) => {
+    runNotices.opened = handler;
+    return () => undefined;
+  }),
+}));
+
+vi.mock("../../components/terminal/TerminalPanel", () => ({
+  default: ({ open, onReference }: { open: boolean; onReference: (text: string) => void }) =>
+    <section hidden={!open} data-terminal=""><button onClick={() => onReference("终端输出")}>引用到对话</button></section>,
+}));
+
 describe("DesktopLayout", () => {
   const copy = copyFor("zh-CN");
 
   beforeEach(() => {
     platform.desktop = false;
+    repositoryBridge.state.mockReset().mockResolvedValue({ kind: "notRepository" });
     // 右侧面板的展开状态与标签持久化在 localStorage，用例之间不得互相影响
     localStorage.clear();
   });
@@ -142,6 +190,22 @@ describe("DesktopLayout", () => {
     webSearchSettings: defaultWebSearchSettings,
   });
 
+  it("消息已有运行错误时不重复显示横幅，随后独立的存储错误仍显示", () => {
+    const props = createMockProps();
+    const assistant: ChatMessage = {
+      id: "a", conversationId: "conv-1", role: "assistant", status: "streaming", text: "", createdAt: now,
+    };
+    const state = chatReducer({ ...initialChatState, messages: [assistant] }, {
+      type: "failed", messageId: "a", failure: { code: "PROVIDER_ERROR", detail: "上游网络错误: 连接断开", at: now },
+    });
+    const { rerender } = render(<DesktopLayout {...props} controller={{ ...props.controller, ...state }} />);
+    expect(screen.queryByText(copy.genericFailure)).toBeNull();
+    expect(screen.getByText("上游网络错误: 连接断开")).toBeVisible();
+    const storage = chatReducer(state, { type: "load-failed", errorCode: "STORAGE_ERROR" });
+    rerender(<DesktopLayout {...props} controller={{ ...props.controller, ...storage }} />);
+    expect(screen.getByText(copy.storageFull)).toBeVisible();
+  });
+
   it("renders desktop sidebar with conversations and main chat workspace", () => {
     const props = createMockProps();
     render(<DesktopLayout {...props} />);
@@ -163,6 +227,25 @@ describe("DesktopLayout", () => {
     await user.click(newBtn);
 
     expect(props.onNewChat).toHaveBeenCalledTimes(1);
+  });
+
+  it("停在编辑器视图时，新建或选择对话会切回对话；新建后可以直接输入", async () => {
+    const props = createMockProps();
+    render(<DesktopLayout {...props} />);
+    const fromEditor = (act: () => void) => {
+      fireEvent.keyDown(window, { ctrlKey: true, key: "2" });
+      expect(screen.getByTitle(`${copy.editorViewTab} (Ctrl+1)`)).toBeInTheDocument();
+      act();
+      expect(screen.getByTitle(`${copy.editorTab} (Ctrl+2)`)).toBeInTheDocument();
+    };
+
+    fromEditor(() => fireEvent.click(screen.getByRole("button", { name: /新建对话/u })));
+    fromEditor(() => fireEvent.keyDown(window, { ctrlKey: true, key: "n" }));
+    expect(props.onNewChat).toHaveBeenCalledTimes(2);
+    await act(async () => {});
+    expect(screen.getByRole("textbox", { name: copy.inputHint })).toHaveFocus();
+    fromEditor(() => fireEvent.click(screen.getByRole("button", { name: /第二次探索/u })));
+    expect(props.controller.selectConversation).toHaveBeenCalledExactlyOnceWith("conv-2");
   });
 
   it("通过侧栏的独立设置入口打开设置并切换分类", async () => {
@@ -388,6 +471,180 @@ describe("DesktopLayout", () => {
     expect(within(pane).getByRole("note")).toHaveTextContent(copy.webCapabilityNote);
   });
 
+  it("桌面终端保留快捷键，引用追加到草稿且不发送", async () => {
+    platform.desktop = true;
+    const props = { ...createMockProps(), composerValue: "分析错误" };
+    render(<DesktopLayout {...props} />);
+    const input = screen.getByRole("textbox", { name: copy.inputHint });
+    input.focus();
+    fireEvent.keyDown(input, { ctrlKey: true, key: "j" });
+    const quote = await screen.findByRole("button", { name: "引用到对话" });
+    quote.focus();
+    fireEvent.keyDown(quote, { ctrlKey: true, key: "n" });
+    expect(props.onNewChat).not.toHaveBeenCalled();
+    input.focus();
+    fireEvent.keyDown(input, { ctrlKey: true, code: "Backquote" });
+    expect(quote).toBeVisible();
+    quote.focus();
+    fireEvent.keyDown(quote, { ctrlKey: true, code: "Backquote" });
+    expect(quote).not.toBeVisible();
+    expect(input).toHaveFocus();
+    fireEvent.click(screen.getByRole("button", { name: "切换终端" }));
+    fireEvent.click(quote);
+    expect(props.setComposerValue).toHaveBeenCalledWith("分析错误\n\n终端输出");
+    expect(props.controller.send).not.toHaveBeenCalled();
+    expect(input).toHaveFocus();
+  });
+
+  it("快捷键打开命令面板的各个模式，同一个再按一次收起，终端内的按键不受影响", async () => {
+    platform.desktop = true;
+    render(<DesktopLayout {...createMockProps()} />);
+    const input = screen.getByRole("textbox", { name: copy.inputHint });
+    input.focus();
+    const press = (key: string, shiftKey: boolean) => fireEvent.keyDown(document.activeElement!, { ctrlKey: true, key, shiftKey });
+    expect(press("p", false)).toBe(false);
+    expect(screen.getByRole("combobox")).toHaveAccessibleName("按名字打开文件");
+    press("P", true);
+    expect(screen.getByRole("combobox")).toHaveAccessibleName("搜索命令、对话、模型或设置");
+    press("F", true);
+    expect(screen.getByRole("combobox")).toHaveAccessibleName("搜索项目内容");
+    press("F", true);
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+    expect(input).toHaveFocus();
+
+    fireEvent.keyDown(input, { ctrlKey: true, key: "j" });
+    const terminal = await screen.findByRole("button", { name: "引用到对话" });
+    terminal.focus();
+    press("p", false);
+    expect(screen.queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("浏览器版的 Ctrl+P 仍是打印，Ctrl+K 只搜索命令", () => {
+    render(<DesktopLayout {...createMockProps()} />);
+    expect(fireEvent.keyDown(window, { ctrlKey: true, key: "p" })).toBe(true);
+    fireEvent.keyDown(window, { ctrlKey: true, key: "k" });
+    expect(screen.getByRole("option", { name: /新建对话/u })).toBeInTheDocument();
+    expect(screen.queryByRole("option", { name: /终端/u })).not.toBeInTheDocument();
+  });
+
+  it("点击回复里的文件路径在编辑器中打开，路径不完整时改为按文件名查找", async () => {
+    await projectManager.switchProject("D:/demo");
+    platform.desktop = true;
+    const props = createMockProps();
+    props.controller.activeConversation = { ...mockConversations[0], workspace: "D:/demo" };
+    props.controller.messages = [
+      { id: "u1", conversationId: "conv-1", role: "user", text: "登录报错", status: "complete", createdAt: now },
+      { id: "a1", conversationId: "conv-1", role: "assistant", text: "见 `src/login.ts:2` 与 `missing/session.ts:7`。", status: "complete", createdAt: now },
+    ] as ChatMessage[];
+    render(<DesktopLayout {...props} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /src\/login\.ts/u }));
+    expect(await screen.findByRole("tab", { name: /login\.ts/u })).toHaveAttribute("aria-selected", "true");
+    expect(runChangesBridge.read).toHaveBeenLastCalledWith("D:/demo", "src/login.ts");
+
+    fireEvent.click(screen.getByRole("button", { name: /missing\/session\.ts/u, hidden: true }));
+    expect(await screen.findByRole("combobox")).toHaveValue("session.ts:7");
+  });
+
+  it("从命令面板重新加载有未保存修改的文件时先询问，读取失败时内容保留并说明原因", async () => {
+    await projectManager.switchProject("D:/demo");
+    platform.desktop = true;
+    const props = createMockProps();
+    render(<DesktopLayout {...props} />);
+    await act(async () => { await editorState.current!.openFile("src/login.ts"); });
+    const content = () => editorState.current!.activeTab!.content;
+    const reload = () => {
+      fireEvent.keyDown(window, { ctrlKey: true, shiftKey: true, key: "P" });
+      // 用过一次之后还会列在“最近使用”里
+      fireEvent.click(screen.getAllByRole("option", { name: /从磁盘重新加载文件/u })[0]!);
+    };
+    act(() => editorState.current!.updateContent(editorState.current!.activeTab!.key, "我的修改"));
+
+    reload();
+    const dialog = screen.getByRole("alertdialog", { name: "放弃对 src/login.ts 的未保存修改？" });
+    const cancel = within(dialog).getByRole("button", { name: "取消" });
+    expect(cancel).toHaveFocus();
+    fireEvent.click(cancel);
+    expect(content()).toBe("我的修改");
+
+    runChangesBridge.read.mockResolvedValueOnce({ error: "网络路径不可用" });
+    reload();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "放弃并重新加载" })); });
+    expect(props.showToast).toHaveBeenCalledExactlyOnceWith("没能重新加载 src/login.ts：网络路径不可用", "error");
+    expect(content()).toBe("我的修改");
+
+    reload();
+    await act(async () => { fireEvent.click(screen.getByRole("button", { name: "放弃并重新加载" })); });
+    expect(content()).toBe("一\n二\n三\n");
+    // 没有未保存的修改时直接重新加载
+    reload();
+    expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument();
+    await act(async () => {});
+  });
+
+  it("切回窗口时刷新当前项目，其他程序的改动随之显示", async () => {
+    await projectManager.switchProject("D:/demo");
+    platform.desktop = true;
+    render(<DesktopLayout {...createMockProps()} />);
+    const changed = vi.fn();
+    const unsubscribe = subscribeWorkspaceFilesChanged(changed);
+    const later = vi.spyOn(Date, "now").mockReturnValue(Date.now() + 5000);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    later.mockRestore();
+    unsubscribe();
+    expect(changed).toHaveBeenCalledExactlyOnceWith({ workspace: "D:/demo" });
+  });
+
+  it("点击系统通知回到那个对话，已删除的对话不处理", () => {
+    platform.desktop = true;
+    const props = createMockProps();
+    render(<DesktopLayout {...props} />);
+    fireEvent.keyDown(window, { ctrlKey: true, key: "2" });
+    act(() => runNotices.opened!("conv-deleted"));
+    expect(screen.getByTitle(`${copy.editorViewTab} (Ctrl+1)`)).toBeInTheDocument();
+
+    act(() => runNotices.opened!("conv-1"));
+    expect(screen.getByTitle(`${copy.editorTab} (Ctrl+2)`)).toBeInTheDocument();
+    // 已经是当前对话时不重新加载
+    expect(props.controller.selectConversation).not.toHaveBeenCalled();
+    act(() => runNotices.opened!("conv-2"));
+    expect(props.controller.selectConversation).toHaveBeenCalledExactlyOnceWith("conv-2");
+  });
+
+  it("顶栏显示当前分支，点击直接打开工作区 Git，不停在本次任务", async () => {
+    await projectManager.switchProject("D:/demo");
+    platform.desktop = true;
+    repositoryBridge.state.mockResolvedValue({
+      kind: "ready", branch: "feature/moon", head: "1234567890".repeat(4), upstream: null, ahead: null, behind: null, operation: null,
+      files: [{ path: "src/moon.ts", unstaged: "modified", conflict: false, nested: false }], omitted: 0, stagedElsewhere: 0,
+    });
+    const props = createMockProps();
+    props.controller.messages = [
+      { id: "u1", conversationId: "conv-1", role: "user", status: "complete", text: "调整月相", createdAt: 1 },
+      {
+        id: "a1", conversationId: "conv-1", role: "assistant", status: "complete", text: "已调整。", createdAt: 2,
+        toolSteps: [{ id: "c1", name: "write_file", argumentsJson: '{"path":"src/moon.ts"}', result: { output: "ok", isError: false, durationMs: 1 } }],
+        run: { id: "run-1", workspace: "D:/demo", executionMode: "confirm", startedAt: 2 },
+      },
+    ] as ChatMessage[];
+    render(<DesktopLayout {...props} />);
+
+    fireEvent.click(await screen.findByRole("button", { name: /^分支 feature\/moon，1 个文件还没有提交/u }));
+    expect(await screen.findByRole("tab", { name: copy.reviewGitTab })).toHaveAttribute("aria-selected", "true");
+    expect(await screen.findByRole("checkbox", { name: "提交 src/moon.ts" })).toBeChecked();
+
+    // 面板已经打开并切到了本次任务时，再次点击同样切回来；与面板共用同一次读取
+    fireEvent.click(screen.getByRole("tab", { name: copy.reviewTaskTab }));
+    fireEvent.click(screen.getByRole("button", { name: /^分支 feature\/moon/u }));
+    expect(screen.getByRole("tab", { name: copy.reviewGitTab })).toHaveAttribute("aria-selected", "true");
+    expect(repositoryBridge.state).toHaveBeenCalledExactlyOnceWith("D:/demo");
+  });
+
+  it("浏览器隐藏终端入口", () => {
+    render(<DesktopLayout {...createMockProps()} />);
+    expect(screen.queryByRole("button", { name: "切换终端" })).toBeNull();
+  });
+
   it("从侧栏项目菜单打开工作区，不进入设置", async () => {
     const user = userEvent.setup();
     await projectManager.switchProject("D:\\projects\\Yachiyo-chat-desktop");
@@ -507,7 +764,7 @@ describe("DesktopLayout", () => {
   it("Agent 运行中按回车把输入作为补充要求排队，不中断任务，停止按钮仍可用", async () => {
     const user = userEvent.setup();
     const props = createMockProps();
-    const supplement = vi.fn(async () => "queued" as const);
+    const supplement = vi.fn<typeof props.controller.supplement>(async () => "queued");
     const stop = vi.fn();
     props.composerValue = "顺便把日志级别改成 debug";
     props.controller = {
@@ -530,6 +787,14 @@ describe("DesktopLayout", () => {
     expect(stop).not.toHaveBeenCalled();
     expect(props.onSend).not.toHaveBeenCalled();
     expect(props.setComposerValue).toHaveBeenCalledWith("");
+
+    // 没有排上时放回输入框，不覆盖其间又输入的内容
+    supplement.mockResolvedValueOnce("unavailable");
+    await user.type(input, "{Enter}");
+    await vi.waitFor(() => expect(props.setComposerValue).toHaveBeenLastCalledWith(expect.any(Function)));
+    const restore = vi.mocked(props.setComposerValue).mock.lastCall![0] as (current: string) => string;
+    expect(restore("")).toBe("顺便把日志级别改成 debug");
+    expect(restore("后来的草稿")).toBe("顺便把日志级别改成 debug\n后来的草稿");
   });
 
   it("toggles right artifacts and review pane via Ctrl+B and header button", async () => {

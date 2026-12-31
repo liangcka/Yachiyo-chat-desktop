@@ -270,6 +270,11 @@
   word-break: break-word;
 }
 
+/* 只有桌面布局提供返回最新内容的入口 */
+.conversation-view__latest {
+  display: none;
+}
+
 .message-list__end {
   width: 1px;
   height: 1px;

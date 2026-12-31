@@ -416,6 +416,7 @@ describe("agent 事件解析", () => {
         sse("turn", { index: 1 }) +
           sse("tool_call", { id: "call-1", name: "read_file", arguments: { path: "a.ts" } }) +
           sse("tool_result", { id: "call-1", name: "read_file", output: "hi", isError: false, durationMs: 12 }) +
+          sse("tool_result", { id: "call-2", name: "run_command", output: "用户拒绝了本次操作。", isError: true, durationMs: 3, declined: true }) +
           sse("done", { truncated: false }),
       ),
     );
@@ -435,6 +436,7 @@ describe("agent 事件解析", () => {
       { kind: "turn", turn: { index: 1 } },
       { kind: "tool_call", call: { id: "call-1", name: "read_file", arguments: { path: "a.ts" } } },
       { kind: "tool_result", result: { id: "call-1", name: "read_file", output: "hi", isError: false, durationMs: 12 } },
+      { kind: "tool_result", result: { id: "call-2", name: "run_command", output: "用户拒绝了本次操作。", isError: true, durationMs: 3, declined: true } },
     ]);
   });
 
@@ -582,6 +584,19 @@ describe("agent 事件解析", () => {
     expect(isStreamDisconnect(failed)).toBe(false);
   });
 
+  it("网关已报告的网络错误是终态，不重连已失败的运行", async () => {
+    serverFetch.mockResolvedValue(sseResponse(sse("error", { code: "NETWORK_ERROR" })));
+    const failure = await streamChat(sampleRequest, { fetcher: serverFetch, onDelta: vi.fn() }).catch((error: unknown) => error);
+    expect(failure).toMatchObject({ code: "NETWORK_ERROR" });
+    expect(isStreamDisconnect(failure)).toBe(false);
+  });
+
+  it.each(["WORKSPACE_BUSY", "INVALID_REQUEST", "NETWORK_ERROR"])("保留网关错误 %s 和说明", async (code) => {
+    serverFetch.mockResolvedValue(sseResponse(sse("error", { code, message: "具体说明" })));
+    await expect(streamChat(sampleRequest, { fetcher: serverFetch, onDelta: vi.fn() }))
+      .rejects.toMatchObject({ code, detail: "具体说明" });
+  });
+
   it("解析运行提示与上下文超限的结束原因，不认识的提示忽略", async () => {
     const notes: unknown[] = [];
     serverFetch.mockResolvedValue(sseResponse(
@@ -589,6 +604,9 @@ describe("agent 事件解析", () => {
         + sse("run_note", { kind: "verification_reminder", detail: { reason: "not_verified", files: ["src/a.ts"] } })
         + sse("run_note", { kind: "verification_reminder", detail: { reason: "verification_failed", command: "npm test" } })
         + sse("run_note", { kind: "future_kind", detail: {} })
+        + sse("run_note", { kind: "upstream_resumed", detail: { attempt: -1 } })
+        + sse("run_note", { kind: "upstream_resumed", detail: { attempt: 1 } })
+        + sse("run_note", { kind: "answer_requested", detail: {} })
         + sse("run_note", { kind: "context_overflow", detail: { tokens: 7000, budgetTokens: 5000 } })
         + sse("done", { truncated: false, reason: "context_overflow" }),
     ));
@@ -598,6 +616,8 @@ describe("agent 事件解析", () => {
       { kind: "context_compacted", foldedTurns: 2, beforeTokens: 9000, afterTokens: 4000 },
       { kind: "verification_reminder", reason: "not_verified", files: ["src/a.ts"] },
       { kind: "verification_reminder", reason: "verification_failed", command: "npm test" },
+      { kind: "upstream_resumed", attempt: 1 },
+      { kind: "answer_requested" },
       { kind: "context_overflow", tokens: 7000, budgetTokens: 5000 },
     ]);
   });
