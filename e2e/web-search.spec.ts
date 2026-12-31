@@ -1,10 +1,11 @@
 import { expect, test, type Page } from "@playwright/test";
-import { enterApp } from "./helpers";
+import { enterApp, openSidebar } from "./helpers";
 
 test.use({ serviceWorkers: "block" });
 
 /** 联网搜索配置位于设置中心，快捷菜单只负责启停。 */
 async function openSkillsPanel(page: Page): Promise<void> {
+  await openSidebar(page);
   await page.getByRole("button", { name: /^(打开设置|设置)$/ }).click();
   await page.getByRole("tab", { name: "联网搜索", exact: true }).click();
   await expect(page.getByRole("dialog", { name: "设置中心" })).toBeVisible();
